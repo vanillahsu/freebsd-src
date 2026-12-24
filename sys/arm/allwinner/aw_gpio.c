@@ -932,7 +932,7 @@ aw_gpio_pin_config_32(device_t dev, uint32_t first_pin, uint32_t num_pins,
     uint32_t *pin_flags)
 {
 	struct aw_gpio_softc *sc;
-	uint32_t pin;
+	uint32_t bank, i;
 	int err;
 
 	sc = device_get_softc(dev);
@@ -943,6 +943,21 @@ aw_gpio_pin_config_32(device_t dev, uint32_t first_pin, uint32_t num_pins,
 		return (EINVAL);
 
 	/*
+	 * The entries in pin_flags map to pins in the same way that bits are
+	 * mapped by pin_access_32(), so all the pins must exist and belong to
+	 * the same bank.  Some SoCs have gaps in the pin numbers of a bank;
+	 * reject ranges that span a gap, since the pins are not adjacent.
+	 */
+	if (num_pins > sc->conf->padconf->npins - first_pin)
+		return (EINVAL);
+	bank = sc->conf->padconf->pins[first_pin].port;
+	for (i = 0; i < num_pins; i++) {
+		if (sc->conf->padconf->pins[first_pin + i].port != bank ||
+		    sc->conf->padconf->pins[first_pin + i].pin != i)
+			return (EINVAL);
+	}
+
+	/*
 	 * The configuration for a bank of pins is scattered among several
 	 * registers; we cannot g'tee to simultaneously change the state of all
 	 * the pins in the flags array.  So just loop through the array
@@ -950,10 +965,13 @@ aw_gpio_pin_config_32(device_t dev, uint32_t first_pin, uint32_t num_pins,
 	 * be possible to support some limited simultaneous config, such as
 	 * adjacent groups of 8 pins that line up the same as the config regs.
 	 */
-	for (err = 0, pin = first_pin; err == 0 && pin < num_pins; ++pin) {
-		if (pin_flags[pin] & (GPIO_PIN_INPUT | GPIO_PIN_OUTPUT))
-			err = aw_gpio_pin_configure(sc, pin, pin_flags[pin]);
+	AW_GPIO_LOCK(sc);
+	for (err = 0, i = 0; err == 0 && i < num_pins; i++) {
+		if (pin_flags[i] & (GPIO_PIN_INPUT | GPIO_PIN_OUTPUT))
+			err = aw_gpio_pin_configure(sc, first_pin + i,
+			    pin_flags[i]);
 	}
+	AW_GPIO_UNLOCK(sc);
 
 	return (err);
 }
