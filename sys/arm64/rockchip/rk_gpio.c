@@ -251,10 +251,10 @@ rk_gpio_intr(void *arg)
 			RK_GPIO_LOCK(sc);
 			if (rk_gpio_read_bit(sc, RK_GPIO_EXT_PORTA, pin))
 				rk_gpio_write_bit(sc, RK_GPIO_INT_POLARITY,
-				    (1 << pin), 0);
+				    pin, 0);
 			else
 				rk_gpio_write_bit(sc, RK_GPIO_INT_POLARITY,
-				    (1 << pin), 1);
+				    pin, 1);
 			RK_GPIO_UNLOCK(sc);
 		}
 	}
