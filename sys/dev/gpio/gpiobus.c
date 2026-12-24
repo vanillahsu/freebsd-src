@@ -1104,7 +1104,7 @@ gpiobus_pin_getname(device_t dev, uint32_t pin, char *name)
 	struct gpiobus_softc *sc;
 
 	sc = GPIOBUS_SOFTC(dev);
-	if (pin > sc->sc_npins)
+	if (pin >= sc->sc_npins)
 		return (EINVAL);
 	/* Did we have a name for this pin ? */
 	if (sc->sc_pins[pin].name != NULL) {
@@ -1122,7 +1122,7 @@ gpiobus_pin_setname(device_t dev, uint32_t pin, const char *name)
 	struct gpiobus_softc *sc;
 
 	sc = GPIOBUS_SOFTC(dev);
-	if (pin > sc->sc_npins)
+	if (pin >= sc->sc_npins)
 		return (EINVAL);
 	if (name == NULL)
 		return (EINVAL);
