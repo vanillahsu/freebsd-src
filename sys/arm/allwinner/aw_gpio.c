@@ -440,7 +440,7 @@ aw_gpio_get_function(struct aw_gpio_softc *sc, uint32_t pin)
 	/* Must be called with lock held. */
 	AW_GPIO_LOCK_ASSERT(sc);
 
-	if (pin > sc->conf->padconf->npins)
+	if (pin >= sc->conf->padconf->npins)
 		return (0);
 	bank = sc->conf->padconf->pins[pin].port;
 	pin = sc->conf->padconf->pins[pin].pin;
@@ -562,7 +562,7 @@ aw_gpio_pin_configure(struct aw_gpio_softc *sc, uint32_t pin, uint32_t flags)
 	/* Must be called with lock held. */
 	AW_GPIO_LOCK_ASSERT(sc);
 
-	if (pin > sc->conf->padconf->npins)
+	if (pin >= sc->conf->padconf->npins)
 		return (EINVAL);
 
 	/* Manage input/output. */
@@ -702,7 +702,7 @@ aw_gpio_pin_setflags(device_t dev, uint32_t pin, uint32_t flags)
 	int err;
 
 	sc = device_get_softc(dev);
-	if (pin > sc->conf->padconf->npins)
+	if (pin >= sc->conf->padconf->npins)
 		return (EINVAL);
 
 	AW_GPIO_LOCK(sc);
@@ -720,7 +720,7 @@ aw_gpio_pin_set_locked(struct aw_gpio_softc *sc, uint32_t pin,
 
 	AW_GPIO_LOCK_ASSERT(sc);
 
-	if (pin > sc->conf->padconf->npins)
+	if (pin >= sc->conf->padconf->npins)
 		return (EINVAL);
 
 	bank = sc->conf->padconf->pins[pin].port;
@@ -755,13 +755,13 @@ static int
 aw_gpio_pin_get_locked(struct aw_gpio_softc *sc,uint32_t pin,
     unsigned int *val)
 {
-	uint32_t bank, reg_data;
+	uint32_t bank, bank_pin, reg_data;
 	int32_t func;
 	int err;
 
 	AW_GPIO_LOCK_ASSERT(sc);
 
-	if (pin > sc->conf->padconf->npins)
+	if (pin >= sc->conf->padconf->npins)
 		return (EINVAL);
 
 	func = aw_gpio_get_function(sc, pin);
@@ -772,10 +772,10 @@ aw_gpio_pin_get_locked(struct aw_gpio_softc *sc,uint32_t pin,
 	}
 
 	bank = sc->conf->padconf->pins[pin].port;
-	pin = sc->conf->padconf->pins[pin].pin;
+	bank_pin = sc->conf->padconf->pins[pin].pin;
 
 	reg_data = AW_GPIO_READ(sc, AW_GPIO_GP_DAT(sc, bank));
-	*val = (reg_data & (1 << pin)) ? 1 : 0;
+	*val = (reg_data & (1 << bank_pin)) ? 1 : 0;
 
 	if (func == sc->conf->padconf->pins[pin].eint_func)
 		(void)aw_gpio_set_function(sc, pin, func);
@@ -874,7 +874,7 @@ aw_gpio_pin_toggle(device_t dev, uint32_t pin)
 	uint32_t bank, data;
 
 	sc = device_get_softc(dev);
-	if (pin > sc->conf->padconf->npins)
+	if (pin >= sc->conf->padconf->npins)
 		return (EINVAL);
 
 	bank = sc->conf->padconf->pins[pin].port;
@@ -900,7 +900,7 @@ aw_gpio_pin_access_32(device_t dev, uint32_t first_pin, uint32_t clear_pins,
 	uint32_t bank, data, pin;
 
 	sc = device_get_softc(dev);
-	if (first_pin > sc->conf->padconf->npins)
+	if (first_pin >= sc->conf->padconf->npins)
 		return (EINVAL);
 
 	/*
@@ -936,7 +936,7 @@ aw_gpio_pin_config_32(device_t dev, uint32_t first_pin, uint32_t num_pins,
 	int err;
 
 	sc = device_get_softc(dev);
-	if (first_pin > sc->conf->padconf->npins)
+	if (first_pin >= sc->conf->padconf->npins)
 		return (EINVAL);
 
 	if (sc->conf->padconf->pins[first_pin].pin != 0)
