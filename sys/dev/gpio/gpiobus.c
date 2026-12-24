@@ -1054,7 +1054,9 @@ static bool
 gpiobus_pin_verify_32(struct gpiobus_ivar *devi, uint32_t first_pin,
     uint32_t num_pins)
 {
-	if (first_pin + num_pins > devi->npins)
+	/* Both values can come from userland, so avoid wrapping their sum. */
+	if (num_pins == 0 || num_pins > devi->npins ||
+	    first_pin > devi->npins - num_pins)
 		return (false);
 
 	/* Make sure the pins are consecutive. */
