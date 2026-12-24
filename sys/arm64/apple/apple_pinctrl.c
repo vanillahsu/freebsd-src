@@ -368,10 +368,11 @@ apple_pinctrl_pin_config_32(device_t dev, uint32_t first_pin, uint32_t num_pins,
     uint32_t *pin_flags)
 {
 	struct apple_pinctrl_softc *sc;
-	uint32_t pin;
+	uint32_t i;
 
 	sc = device_get_softc(dev);
-	if (first_pin >= sc->sc_ngpios)
+	if (first_pin >= sc->sc_ngpios ||
+	    num_pins > sc->sc_ngpios - first_pin)
 		return (EINVAL);
 
 	/*
@@ -383,9 +384,10 @@ apple_pinctrl_pin_config_32(device_t dev, uint32_t first_pin, uint32_t num_pins,
 	 * adjacent groups of 8 pins that line up the same as the config regs.
 	 */
 	APPLE_PINCTRL_LOCK(sc);
-	for (pin = first_pin; pin < num_pins; ++pin) {
-		if (pin_flags[pin] & (GPIO_PIN_INPUT | GPIO_PIN_OUTPUT))
-			apple_pinctrl_pin_configure(sc, pin, pin_flags[pin]);
+	for (i = 0; i < num_pins; i++) {
+		if (pin_flags[i] & (GPIO_PIN_INPUT | GPIO_PIN_OUTPUT))
+			apple_pinctrl_pin_configure(sc, first_pin + i,
+			    pin_flags[i]);
 	}
 	APPLE_PINCTRL_UNLOCK(sc);
 
