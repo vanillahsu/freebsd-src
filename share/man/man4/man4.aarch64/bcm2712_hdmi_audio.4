@@ -1,0 +1,111 @@
+.\"-
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions
+.\" are met:
+.\" 1. Redistributions of source code must retain the above copyright
+.\"    notice, this list of conditions and the following disclaimer.
+.\" 2. Redistributions in binary form must reproduce the above copyright
+.\"    notice, this list of conditions and the following disclaimer in the
+.\"    documentation and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+.\" ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+.\" ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+.\" OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+.\" HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+.\" LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+.\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+.\" SUCH DAMAGE.
+.\"
+.Dd December 25, 2026
+.Dt BCM2712_HDMI_AUDIO 4 aarch64
+.Os
+.Sh NAME
+.Nm bcm2712_hdmi_audio
+.Nd HDMI audio output of the Raspberry Pi 5
+.Sh SYNOPSIS
+To compile this driver into the kernel, place the following lines in your
+kernel configuration file:
+.Bd -ragged -offset indent
+.Cd "device sound"
+.Cd "device bcm2712_hdmi_audio"
+.Ed
+.Pp
+The driver is disabled by default.
+To enable it, place the following line in
+.Xr loader.conf 5 :
+.Bd -literal -offset indent
+hw.bcm2712_hdmi_audio.enable=1
+.Ed
+.Sh DESCRIPTION
+The
+.Nm
+driver adds audio to the HDMI ports of the Broadcom BCM2712, the SoC of the
+Raspberry Pi 5.
+There is one
+.Xr pcm 4
+device for each port that has a picture.
+Playback of two channels at 32, 44.1 and 48 kHz is supported,
+.Xr sound 4
+converts everything else and controls the volume.
+.Pp
+The display is set up by the firmware and the driver relies on that.
+The monitor has to be connected and switched on when the board is powered on,
+and it has to support HDMI, not only DVI.
+No support for Linux has to be enabled in
+.Pa config.txt ;
+in particular the overlay
+.Cm vc4-kms-v3d-pi5
+disables the frame buffer of the firmware.
+.Pp
+If a port cannot be used, a message during the boot tells the reason.
+.Sh LOADER TUNABLES
+.Bl -tag -width indent
+.It Va hw.bcm2712_hdmi_audio.enable
+Set to 1 to use the HDMI ports for audio.
+With the default of 0 no register of the ports is accessed.
+.It Va hw.bcm2712_hdmi_audio.%d.tmds_rate
+The clock rate of the link in Hz, for example 148500000 for 1920x1080 at 60 Hz.
+It is only needed if the driver cannot find out the rate.
+If a message says that the rate of the PLL does not fit the video mode, which
+is possible with deep colour, try the rate from that message.
+A wrong value gives no sound or one with dropouts.
+.El
+.Sh SYSCTL VARIABLES
+These variables are read-only:
+.Bl -tag -width indent
+.It Va dev.bcm2712_hdmi_audio.%d.regs
+The state of the clocks and the registers of the port.
+Please include it in problem reports.
+It is only shown if it is given by its full name, because it reads registers
+that the driver itself may not have used.
+.It Va dev.bcm2712_hdmi_audio.%d.tmds_rate
+The clock rate of the link in Hz.
+.It Va dev.bcm2712_hdmi_audio.%d.tmds_source
+Where that rate comes from.
+.It Va dev.bcm2712_hdmi_audio.%d.n , dev.bcm2712_hdmi_audio.%d.cts
+The values of the last playback from which the monitor derives the sample rate.
+.It Va dev.bcm2712_hdmi_audio.%d.underruns
+The number of 20 ms periods (at 48 kHz) in which data came too late.
+.It Va dev.bcm2712_hdmi_audio.%d.dma_errors
+The number of DMA errors.
+.El
+.Sh SEE ALSO
+.Xr pcm 4 ,
+.Xr sound 4 ,
+.Xr loader.conf 5 ,
+.Xr mixer 8
+.Sh CAVEATS
+The driver has only been tested on one Raspberry Pi 5, with a monitor with
+1920x1080 pixels at 60 Hz on the second port.
+Reading a register of a port that has no clock can hang the machine.
+The driver checks the clocks as far as they are known, but there may be cases
+that it does not detect.
+.Pp
+Changes of the video mode and monitors that are connected later are not
+supported.

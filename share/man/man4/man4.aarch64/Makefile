@@ -2,6 +2,7 @@
 
 MAN=	\
 	armv8crypto.4 \
+	bcm2712_hdmi_audio.4 \
 	enetc.4 \
 	felix.4 \
 	rk_gpio.4 \

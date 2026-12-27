@@ -191,6 +191,7 @@ device		bcm2835_spi	# Broadcom BCM283x SPI bus
 device		dw_spi		# DesignWare SPI bus
 
 # Raspberry Pi 5
+device		bcm2712_hdmi_audio # HDMI audio
 
 # PWM
 device		pwm
