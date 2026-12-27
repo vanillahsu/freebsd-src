@@ -6136,8 +6136,16 @@ validate:
 			}
 			pmap_enter_sync_icache(m, pa, PAGE_SIZE, new_l3);
 		}
-	} else {
-		cpu_dcache_wb_range(PHYS_TO_DMAP(pa), PAGE_SIZE);
+	} else if (m->md.pv_memattr != VM_MEMATTR_DEVICE) {
+		/*
+		 * The guest may access the page with its MMU off, bypassing
+		 * the cache.  Write back what the host has stored, and leave
+		 * no line in the cache that would hide what the guest writes
+		 * then from its cacheable accesses later.
+		 *
+		 * Device memory is not cached and may not be in the DMAP.
+		 */
+		cpu_dcache_wbinv_range(PHYS_TO_DMAP(pa), PAGE_SIZE);
 	}
 
 	/*
