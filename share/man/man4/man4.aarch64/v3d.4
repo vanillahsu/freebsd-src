@@ -82,6 +82,14 @@ The default is 0.
 Limit of the memory that all files of the render node together can allocate, in
 MB.
 The default of 0 stands for half of the memory of the system.
+.It Va hw.v3d.boost
+If 1, the driver requests the maximum clock rate from the firmware while there
+are jobs of the render node, and the minimum one after a second without a job.
+Otherwise the clock rate of the GPU only follows the one of the CPUs, and a
+program that hardly uses the CPUs may get a slow GPU.
+It can be changed at any time with
+.Xr sysctl 8 .
+The default is 1.
 .It Va hw.v3d.step_delay
 Pause before each step of the power-up and the power-down, in milliseconds.
 A long pause lets the message about the step reach a remote console before the
@@ -101,7 +109,12 @@ After a failure, the GPU is not accessed again until the driver is reloaded.
 .It Va dev.v3d.0.clock.state
 State of the clock: bit 0 is set if it is on, bit 1 if there is no such clock.
 .It Va dev.v3d.0.clock.rate , dev.v3d.0.clock.min , dev.v3d.0.clock.max
-Current, minimum and maximum rate of the clock in Hz.
+Requested, minimum and maximum rate of the clock in Hz.
+.It Va dev.v3d.0.clock.measured
+Measured rate of the clock in Hz.
+It can be higher than the requested one.
+.It Va dev.v3d.0.clock.boosts
+How often the driver has requested the maximum rate.
 .It Va dev.v3d.0.ident
 The identification registers, or 0 if they have not been read.
 .It Va hw.dri.N.busid

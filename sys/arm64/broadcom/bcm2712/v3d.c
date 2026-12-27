@@ -89,6 +89,8 @@
 #define	V3D_RESET_DELAY		10	/* us */
 #define	V3D_CLOCK_LOWEST	1000000	/* Hz */
 #define	V3D_CLOCK_TRIES		20
+#define	V3D_BOOST_IDLE		1	/* s */
+#define	V3D_BOOST_RETRY		60	/* s, after an error */
 /* Lets a video console draw the message before the system may hang. */
 #define	V3D_STEP_DELAY		50	/* ms */
 #define	V3D_STEP_DELAY_MAX	10000	/* ms */
@@ -245,6 +247,9 @@ struct v3d_softc {
 	TAILQ_HEAD(, v3d_job)	queue;
 	struct proc		*worker;
 	bool			worker_stop;
+	bool			boosted; /* The maximum rate may be in effect */
+	bool			boost_failed;
+	u_int			boosts;
 	enum v3d_state		state;
 	struct resource		*res[V3D_NBLOCKS];
 	bool			was_reset; /* The driver released the reset */
@@ -316,6 +321,10 @@ SYSCTL_INT(_hw_v3d, OID_AUTO, render_node, CTLFLAG_RDTUN, &v3d_render_node, 0,
 static u_int v3d_render_mem = 0;
 SYSCTL_UINT(_hw_v3d, OID_AUTO, render_mem, CTLFLAG_RDTUN, &v3d_render_mem, 0,
     "Limit of the memory for the render node (MB), 0 = half of the memory");
+
+static int v3d_boost = 1;
+SYSCTL_INT(_hw_v3d, OID_AUTO, boost, CTLFLAG_RWTUN, &v3d_boost, 0,
+    "Request the maximum clock rate while there are jobs of the render node");
 
 static u_int v3d_step_delay = V3D_STEP_DELAY;
 SYSCTL_UINT(_hw_v3d, OID_AUTO, step_delay, CTLFLAG_RDTUN, &v3d_step_delay, 0,
@@ -500,6 +509,49 @@ v3d_clock_start(struct v3d_softc *sc)
 	}
 	device_printf(sc->dev, "the clock does not run\n");
 	return (ENXIO);
+}
+
+/*
+ * The firmware raises the clock together with the one of the CPUs.  Without a
+ * request of its own, the V3D is slow if a program keeps the CPUs idle.
+ */
+static void
+v3d_clock_boost(struct v3d_softc *sc, bool on)
+{
+	uint32_t rate;
+	int error;
+	bool want;
+
+	sx_assert(&sc->lock, SA_XLOCKED);
+
+	/* After an error, which may be a timeout, not again for each job. */
+	if (on && sc->boost_failed)
+		return;
+	want = on && v3d_boost != 0;
+	if (want == sc->boosted)
+		return;
+	rate = 0;
+	error = v3d_clock_prop(want ? BCM2835_FIRMWARE_TAG_GET_MAX_CLOCK_RATE :
+	    BCM2835_FIRMWARE_TAG_GET_MIN_CLOCK_RATE, &rate);
+	if (error == 0 && rate == 0)
+		error = EINVAL;
+	if (error == 0) {
+		/* The firmware may do it even if its answer is lost. */
+		if (want)
+			sc->boosted = true;
+		error = v3d_clock_prop(BCM2835_FIRMWARE_TAG_SET_CLOCK_RATE,
+		    &rate);
+	}
+	if (error == 0) {
+		sc->boosted = want;
+		if (want)
+			sc->boosts++;
+	} else {
+		if (!sc->boost_failed)
+			device_printf(sc->dev, "cannot %s the clock rate: "
+			    "%d\n", want ? "raise" : "lower", error);
+		sc->boost_failed = true;
+	}
 }
 
 /*
@@ -2457,6 +2509,7 @@ v3d_worker(void *arg)
 {
 	struct v3d_softc *sc;
 	struct v3d_job *job;
+	int timeout;
 
 	sc = arg;
 	sx_xlock(&sc->lock);
@@ -2464,12 +2517,21 @@ v3d_worker(void *arg)
 		job = sc->hw_waiters == 0 ? v3d_queue_next(sc) : NULL;
 		if (job != NULL) {
 			TAILQ_REMOVE(&sc->queue, job, link);
+			v3d_clock_boost(sc, true);
 			v3d_job_finish(job, v3d_job_exec(sc, job));
 		} else if (sc->worker_stop)
 			break;
-		else
-			sx_sleep(&sc->queue, &sc->lock, 0, "v3didl", 0);
+		else {
+			timeout = 0;
+			if (sc->boosted)
+				timeout = hz * (sc->boost_failed ?
+				    V3D_BOOST_RETRY : V3D_BOOST_IDLE);
+			if (sx_sleep(&sc->queue, &sc->lock, 0, "v3didl",
+			    timeout) == EWOULDBLOCK)
+				v3d_clock_boost(sc, false);
+		}
 	}
+	v3d_clock_boost(sc, false);
 	sx_xunlock(&sc->lock);
 	kproc_exit(0);
 }
@@ -3417,8 +3479,10 @@ v3d_add_sysctls(struct v3d_softc *sc)
 	} clocks[] = {
 		{ "state", "Bit 0: on, bit 1: there is no such clock",
 		    BCM2835_FIRMWARE_TAG_GET_CLOCK_STATE },
-		{ "rate", "Current rate (Hz)",
+		{ "rate", "Rate that was requested last (Hz)",
 		    BCM2835_FIRMWARE_TAG_GET_CLOCK_RATE },
+		{ "measured", "Measured rate (Hz)",
+		    BCM2835_FIRMWARE_TAG_GET_CLOCK_MEASURED },
 		{ "min", "Minimum rate (Hz)",
 		    BCM2835_FIRMWARE_TAG_GET_MIN_CLOCK_RATE },
 		{ "max", "Maximum rate (Hz)",
@@ -3474,6 +3538,8 @@ v3d_add_sysctls(struct v3d_softc *sc)
 	clock = SYSCTL_CHILDREN(SYSCTL_ADD_NODE(ctx, tree, OID_AUTO, "clock",
 	    CTLFLAG_RD | CTLFLAG_MPSAFE, NULL,
 	    "Clock, as told by the firmware"));
+	SYSCTL_ADD_UINT(ctx, clock, OID_AUTO, "boosts", CTLFLAG_RD,
+	    &sc->boosts, 0, "How often the maximum rate was requested");
 	for (i = 0; i < nitems(clocks); i++)
 		SYSCTL_ADD_PROC(ctx, clock, OID_AUTO, clocks[i].name,
 		    CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,
