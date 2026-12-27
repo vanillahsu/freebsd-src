@@ -187,6 +187,7 @@ device		mv_thermal	# Marvell Thermal Sensor Controller
 
 # SPI
 device		bcm2835_spi	# Broadcom BCM283x SPI bus
+device		dw_spi		# DesignWare SPI bus
 
 # PWM
 device		pwm
