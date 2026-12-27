@@ -1,6 +1,6 @@
 # 整套系統的 A/B 線上更新
 
-狀態:已開立(2026-12-27),尚未開始,等待審閱。參考 [Nerves](https://github.com/nerves-project/nerves_system_rpi5) 在 Pi 5 上的做法(2026-12-27 查閱)。標示「待證實」的項目都還沒有在板子上試過。
+狀態:已開立(2026-12-27),第 1 階段完成(2026-12-28,`tryboot` 在板子上成立),第 2 階段等待審閱。參考 [Nerves](https://github.com/nerves-project/nerves_system_rpi5) 在 Pi 5 上的做法(2026-12-27 查閱)。標示「待證實」的項目都還沒有在板子上試過。
 
 ## 問題
 
@@ -85,7 +85,24 @@ MBR 只有四個主要分割區,剛好夠用。
 3. 板子上的 EEPROM 版本夠新,認得 `autoboot.txt` 和 `[tryboot]`。
 4. U-Boot 能固定讀取指定的分割區。
 
-前三項可以用現有的 SD 卡試:`/chosen/bootloader/tryboot` 會顯示這次開機是不是試用。
+### 實測結果(2026-12-28)
+
+Pi 5 Model B Rev 1.1,EEPROM 2026-04-14,核心 `9b02c3917b7`(`RPI5-NODEBUG`),用 [`rpi5-tryboot/`](../../rpi5-tryboot/) 測試,一次:
+
+| 開機 | `tryboot` | 開機後的旗標 |
+|---|---|---|
+| 設定旗標之前 | 0 | `0x0` |
+| 設定旗標(讀回 `0x1`)後,一般的 `shutdown -r now` | 1 | `0x0` |
+| 清除測試檔案後再重開 | 0 | `0x0` |
+
+- 第 1、2 項成立:旗標撐過 PSCI 重設,而且只生效一次。不需要先送 Linux 重開前送的 `NOTIFY_REBOOT`(`0x00030048`)。
+- 第 3 項成立一部分:`capabilities` 為 127,包含 `tryboot` 和 `tryboot_a_b`。這次測的是 `tryboot.txt`,還沒有測 `autoboot.txt` 和 `[tryboot]`。
+- 第 4 項還沒有做。
+
+設計時要注意(查閱來源於 2026-12-28,沒有在我們的板子上試):
+
+- 沒有 `autoboot.txt` 時,旗標生效的那次開機一定要有 `tryboot.txt`。[SLM-OS](https://github.com/SLM-OS/SLM-Operating-System/blob/main/docs/archive/test-runs/pi5-tryboot-verification.md) 有一次少了這個檔案,Pi 5 斷電數次仍開不了機,原因不明。
+- 旗標在選擇開機方式之前就清除,但開機程式找不到檔案時會在同一次開機裡一直重試,要斷電才會離開([firmware #2017](https://github.com/raspberrypi/firmware/issues/2017))。所以要先寫好並核對另一份,最後才設定旗標。
 
 ## 已知的限制
 
@@ -106,9 +123,10 @@ MBR 只有四個主要分割區,剛好夠用。
 
 ## 任務
 
-- [ ] 1.1 寫小程式,經由 `/dev/vcio` 讀取和設定 `tryboot` 旗標,並顯示 EEPROM 版本與 `/chosen/bootloader`
-- [ ] 1.2 板子:設定旗標後重開,確認 `tryboot` 為 1;再重開一次,確認回到 0
-- [ ] 1.3 依結果決定是否繼續;不成立時改評估由 U-Boot 記錄試用次數
+- [x] 1.1 寫小程式,經由 `/dev/vcio` 讀取和設定 `tryboot` 旗標,並顯示 EEPROM 版本與 `/chosen/bootloader`
+- [x] 1.2 板子:設定旗標後重開,確認 `tryboot` 為 1;再重開一次,確認回到 0
+- [x] 1.3 依結果決定是否繼續:`tryboot` 成立,不需要由 U-Boot 記錄試用次數
+- [ ] 1.4 證實 `autoboot.txt` 的 `[tryboot]` 能換到另一個分割區(需要新的分割區配置,和第 2 階段一起做)
 - [ ] 2.1 決定「待決定」的五項
 - [ ] 2.2 讓每份 `u-boot.bin` 固定讀自己的分割區,用 `loader.env` 指定系統
 - [ ] 2.3 `build-image.sh` 產生新的分割區配置,第一次開機時把資料分割區擴大到整張卡

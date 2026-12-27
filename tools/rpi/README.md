@@ -46,6 +46,7 @@ cd src/tools/rpi
 | `build-arch.sh` | 確認其他平台的核心仍可編譯 |
 | [docs/RPI5.md](docs/RPI5.md)、[docs/RPI4.md](docs/RPI4.md) | 使用說明與實機測試結果 |
 | [docs/specs/](docs/specs/README.md) | 設計文件 |
+| `rpi5-tryboot/` | 測試韌體的一次性旗標 `tryboot`,見 [docs/specs/ab-update.md](docs/specs/ab-update.md) |
 | `rpi5-check.sh` | 在板子上檢查每個驅動 |
 | `rpi5-wifi-*`、`rpi5-gpu-boot/` | 映像裡的開機服務,以及 Wi-Fi 測試 |
 | `rpi5-stress.sh`、`rpi5-io-test.sh`、`rpi5-nvme-root.sh` | 負載測試、GPIO 等測試、把系統移到 NVMe |

@@ -10,7 +10,7 @@
 | [rp1-i2s.md](rp1-i2s.md) | RP1 `snps,designware-i2s` 與 FreeBSD `sound(4)` 整合、時脈樹、DMA/polling 路徑、pinmux 與 DT overlay | 播放已實作，QEMU 驗證，待實機 | 風險低、獨立性高，可與主線驗證並行推進 |
 | [rp1-pio.md](rp1-pio.md) | RP1 `raspberrypi,rp1-pio` 韌體 mailbox IPC、`/dev/pio*` ioctl 介面與核心消費者 | Draft（待審閱） | 依賴官方 DT/overlay 與實機驗證 |
 | [bhyve-vgicv2.md](bhyve-vgicv2.md) | FreeBSD arm64 `vmm` / `bhyve` 新增 `vgic_v2.c` 後端以支援 Pi 5（GIC-400） | 已實作，實機測試通過 | 可先於 QEMU 開發驗證，須評估 upstream vs out-of-tree 策略 |
-| [ab-update.md](ab-update.md) | 整套系統的 A/B 線上更新:分割區、`tryboot`、試用與退回,參考 Nerves | 已開立，待審閱 | 先在實機證實 `tryboot` |
+| [ab-update.md](ab-update.md) | 整套系統的 A/B 線上更新:分割區、`tryboot`、試用與退回,參考 Nerves | `tryboot` 已在實機證實，第 2 階段待審閱 | 決定套件、`/etc` 等五項 |
 | [secondary-gaps-triage.md](secondary-gaps-triage.md) | 次要缺口分流（`rpi-hevc-dec`、`pispbe`/額外相機、`rp1-dsi`、USB-C `dwc3` gadget、CM5 eMMC HS200、藍牙音訊）與未驗證驅動清單 | Triage Complete | 建議先完成既有驅動實機驗證，暫不開新 spec |
 
 ## 依賴關係與建議路線圖
