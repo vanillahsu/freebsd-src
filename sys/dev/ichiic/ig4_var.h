@@ -46,6 +46,7 @@ enum ig4_vers {
 	IG4_HASWELL,
 	IG4_ATOM,
 	IG4_AMD,
+	IG4_FDT,
 	IG4_SKYLAKE,
 	IG4_APL,
 	IG4_CANNONLAKE,
@@ -89,6 +90,8 @@ struct ig4iic_softc {
 	int		intr_type;
 	enum ig4_vers	version;
 	struct ig4_cfg	cfg;
+	uint32_t	ic_clock_rate;	/* MHz, 0: depends on version */
+	uint32_t	bus_speed;	/* IG4_CTL_SPEED_*, 0: fast */
 	uint32_t	intr_mask;
 	uint8_t		last_slave;
 	bool		platform_attached : 1;

@@ -112,6 +112,10 @@ static const struct ig4_hw ig4iic_hw[] = {
 		.txfifo_depth = 32,
 		.rxfifo_depth = 32,
 	},
+	[IG4_FDT] = {
+		/* The clock rate is provided by the bus frontend. */
+		.sda_hold_time = 300,
+	},
 	[IG4_SKYLAKE] = {
 		.ic_clock_rate = 120,
 		.sda_hold_time = 230,
@@ -354,10 +358,13 @@ set_slave_addr(ig4iic_softc_t *sc, uint8_t slave)
 	sc->use_10bit = use_10bit;
 
 	/*
-	 * Wait for TXFIFO to drain before disabling the controller.
+	 * Wait for TXFIFO to drain before disabling the controller.  This
+	 * would time out if it was disabled already.
 	 */
 	reg_write(sc, IG4_REG_TX_TL, 0);
-	wait_intr(sc, IG4_INTR_TX_EMPTY);
+	if (sc->version != IG4_FDT ||
+	    (reg_read(sc, IG4_REG_ENABLE_STATUS) & IG4_I2C_ENABLE) != 0)
+		wait_intr(sc, IG4_INTR_TX_EMPTY);
 
 	set_controller(sc, 0);
 	ctl = reg_read(sc, IG4_REG_CTL);
@@ -832,7 +839,7 @@ ig4iic_acpi_params(ACPI_HANDLE handle, char *method,
 static void
 ig4iic_get_config(ig4iic_softc_t *sc)
 {
-	const struct ig4_hw *hw;
+	struct ig4_hw hw;
 	uint32_t v;
 #ifdef DEV_ACPI
 	ACPI_HANDLE handle;
@@ -866,16 +873,19 @@ ig4iic_get_config(ig4iic_softc_t *sc)
 
 	/* Override hardware config with IC_clock-based counter values */
 	if (ig4_timings < 2 && sc->version < nitems(ig4iic_hw)) {
-		hw = &ig4iic_hw[sc->version];
-		sc->cfg.bus_speed = IG4_CTL_SPEED_FAST;
-		ig4iic_clk_params(hw, IG4_CTL_SPEED_STD, &sc->cfg.ss_scl_hcnt,
+		hw = ig4iic_hw[sc->version];
+		if (sc->ic_clock_rate != 0)
+			hw.ic_clock_rate = sc->ic_clock_rate;
+		sc->cfg.bus_speed = sc->bus_speed != 0 ? sc->bus_speed :
+		    IG4_CTL_SPEED_FAST;
+		ig4iic_clk_params(&hw, IG4_CTL_SPEED_STD, &sc->cfg.ss_scl_hcnt,
 		    &sc->cfg.ss_scl_lcnt, &sc->cfg.ss_sda_hold);
-		ig4iic_clk_params(hw, IG4_CTL_SPEED_FAST, &sc->cfg.fs_scl_hcnt,
+		ig4iic_clk_params(&hw, IG4_CTL_SPEED_FAST, &sc->cfg.fs_scl_hcnt,
 		    &sc->cfg.fs_scl_lcnt, &sc->cfg.fs_sda_hold);
-		if (hw->txfifo_depth != 0)
-			sc->cfg.txfifo_depth = hw->txfifo_depth;
-		if (hw->rxfifo_depth != 0)
-			sc->cfg.rxfifo_depth = hw->rxfifo_depth;
+		if (hw.txfifo_depth != 0)
+			sc->cfg.txfifo_depth = hw.txfifo_depth;
+		if (hw.rxfifo_depth != 0)
+			sc->cfg.rxfifo_depth = hw.rxfifo_depth;
 	} else if (ig4_timings == 2) {
 		/*
 		 * Timings of original ig4 driver:
@@ -931,7 +941,8 @@ ig4iic_set_config(ig4iic_softc_t *sc, bool reset, bool force_restore)
 	 * suspend-to-idle (S0ix).  Callers that know the core was idled (the
 	 * resume path) pass force_restore to perform the handshake regardless.
 	 */
-	v = reg_read(sc, IG4_REG_DEVIDLE_CTRL);
+	v = IG4_HAS_ADDREGS(sc->version) ?
+	    reg_read(sc, IG4_REG_DEVIDLE_CTRL) : 0;
 	if (IG4_HAS_ADDREGS(sc->version) &&
 	    (force_restore || (v & IG4_RESTORE_REQUIRED))) {
 		reg_write(sc, IG4_REG_DEVIDLE_CTRL, IG4_DEVICE_IDLE | IG4_RESTORE_REQUIRED);
