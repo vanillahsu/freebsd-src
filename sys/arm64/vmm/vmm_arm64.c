@@ -554,8 +554,10 @@ vmmops_init(struct vm *vm, pmap_t pmap)
 		if (idreg & ICC_IDR0_GCIE_LEGACY_MASK)
 			hyp->feats |= HYP_FEAT_GICV3_OR_LEGACY;
 	} else {
+		/* The system registers are not used together with a GICv2. */
 		get_kernel_reg(ID_AA64PFR0_EL1, &idreg);
-		if (ID_AA64PFR0_GIC_VAL(idreg) >= ID_AA64PFR0_GIC_CPUIF_EN)
+		if (ID_AA64PFR0_GIC_VAL(idreg) >= ID_AA64PFR0_GIC_CPUIF_EN &&
+		    vgic_get_version() != 2)
 			hyp->feats |= HYP_FEAT_GICV3_OR_LEGACY;
 	}
 
@@ -593,7 +595,6 @@ vmmops_vcpu_init(void *vmi, struct vcpu *vcpu1, int vcpuid)
 
 	KASSERT(vcpuid >= 0 && vcpuid < vm_get_maxcpus(hyp->vm),
 	    ("%s: Invalid vcpuid %d", __func__, vcpuid));
-	hyp->ctx[vcpuid] = hypctx;
 
 	hypctx->hyp = hyp;
 	hypctx->vcpu = vcpu1;
@@ -610,6 +611,9 @@ vmmops_vcpu_init(void *vmi, struct vcpu *vcpu1, int vcpuid)
 		hypctx->el2_vncr_addr = hypctx->el2_addr + VNCR_PAGE_SIZE;
 		hypctx->el2_host_vncr_addr = hypctx->el2_addr + 2 * VNCR_PAGE_SIZE;
 	}
+
+	/* Other vCPUs may already run and use this without a lock. */
+	atomic_store_rel_ptr((uintptr_t *)&hyp->ctx[vcpuid], (uintptr_t)hypctx);
 
 	return (hypctx);
 }

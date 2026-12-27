@@ -58,6 +58,7 @@
 
 static void *fdtroot;
 static uint32_t gic_phandle = 0;
+static bool gic_has_msi = false;
 static uint32_t apb_pclk_phandle;
 
 static uint32_t
@@ -185,6 +186,7 @@ fdt_add_gic(uint64_t dist_base, uint64_t dist_size,
 	fdt_begin_node(fdt, node_name);
 
 	gic_phandle = assign_phandle(fdt);
+	gic_has_msi = true;
 	fdt_property_string(fdt, "compatible", "arm,gic-v3");
 	fdt_property(fdt, "interrupt-controller", NULL, 0);
 	fdt_property(fdt, "msi-controller", NULL, 0);
@@ -203,6 +205,39 @@ fdt_add_gic(uint64_t dist_base, uint64_t dist_size,
 	    &prop);
 	SET_PROP_U32(prop, 0, 256);
 	SET_PROP_U32(prop, 1, 64);
+
+	fdt_end_node(fdt);
+
+	fdt_property_u32(fdt, "interrupt-parent", gic_phandle);
+}
+
+void
+fdt_add_gic_v2(uint64_t dist_base, uint64_t dist_size,
+    uint64_t cpu_base, uint64_t cpu_size)
+{
+	static const char compat[] = "arm,gic-400\0arm,cortex-a15-gic";
+	char node_name[32];
+	void *fdt, *prop;
+
+	fdt = fdtroot;
+
+	snprintf(node_name, sizeof(node_name), "interrupt-controller@%lx",
+	    (unsigned long)dist_base);
+	fdt_begin_node(fdt, node_name);
+
+	gic_phandle = assign_phandle(fdt);
+	gic_has_msi = false;
+	fdt_property(fdt, "compatible", compat, sizeof(compat));
+	fdt_property(fdt, "interrupt-controller", NULL, 0);
+	fdt_property_u32(fdt, "#address-cells", 2);
+	fdt_property_u32(fdt, "#interrupt-cells", 3);
+	fdt_property_placeholder(fdt, "reg", 4 * sizeof(uint64_t), &prop);
+	/* GICD */
+	SET_PROP_U64(prop, 0, dist_base);
+	SET_PROP_U64(prop, 1, dist_size);
+	/* GICC (backed by host GICV via Stage-2 mapping) */
+	SET_PROP_U64(prop, 2, cpu_base);
+	SET_PROP_U64(prop, 3, cpu_size);
 
 	fdt_end_node(fdt);
 
@@ -344,12 +379,15 @@ fdt_add_pcie(int intrs[static 4])
 	SET_PROP_U32(prop, 12, 0);
 	SET_PROP_U32(prop, 13, 0x3f000000);
 
-	fdt_property_placeholder(fdt, "msi-map", 4 * sizeof(uint32_t), &prop);
-	SET_PROP_U32(prop, 0, 0);		/* RID base */
-	SET_PROP_U32(prop, 1, gic_phandle);	/* MSI parent */
-	SET_PROP_U32(prop, 2, 0);		/* MSI base */
-	SET_PROP_U32(prop, 3, 0x10000);		/* RID length */
-	fdt_property_u32(fdt, "msi-parent", gic_phandle);
+	if (gic_has_msi) {
+		fdt_property_placeholder(fdt, "msi-map", 4 * sizeof(uint32_t),
+		    &prop);
+		SET_PROP_U32(prop, 0, 0);		/* RID base */
+		SET_PROP_U32(prop, 1, gic_phandle);	/* MSI parent */
+		SET_PROP_U32(prop, 2, 0);		/* MSI base */
+		SET_PROP_U32(prop, 3, 0x10000);		/* RID length */
+		fdt_property_u32(fdt, "msi-parent", gic_phandle);
+	}
 
 	fdt_property_u32(fdt, "#interrupt-cells", 1);
 	fdt_property_u32(fdt, "interrupt-parent", gic_phandle);

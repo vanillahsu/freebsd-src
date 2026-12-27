@@ -152,6 +152,12 @@ struct vm_vgic_descr {
 			uint64_t redist_start;
 			uint64_t redist_size;
 		} v3_regs;
+		struct {
+			uint64_t dist_start;
+			uint64_t dist_size;
+			uint64_t cpu_start;
+			uint64_t cpu_size;
+		} v2_regs;
 	};
 };
 

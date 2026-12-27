@@ -32,6 +32,9 @@
 
 struct hyp;
 struct hypctx;
+struct vm_page;
+
+#define	VGIC_V2_MAX_LRS		64
 
 struct vgic_v3_irq {
 	/* List of IRQs that are active or pending */
@@ -109,10 +112,60 @@ struct vgic_v5_cpu {
 	bool		dps;
 };
 
+/*
+ * All GICv2 state of a VM is protected by vgic_v2.mtx, including the state of
+ * the private interrupts and the queues of the vCPUs.
+ */
+struct vgic_v2_irq {
+	TAILQ_ENTRY(vgic_v2_irq) queue;
+	uint32_t	irq;
+	int		target_vcpu;	/* -1 if there is none */
+	int		queue_vcpu;	/* -1 if not queued */
+	uint8_t		target_mask;
+	uint8_t		priority;
+	uint8_t		config;
+	uint8_t		sgi_sources;	/* vCPUs with this SGI pending */
+	uint8_t		active_source;	/* Source of an active SGI */
+	bool		enabled;
+	bool		pending;	/* Pending latch, not used for SGIs */
+	bool		level;		/* State of the interrupt line */
+	bool		active;
+	bool		in_lr;		/* In a list register of queue_vcpu */
+	bool		lr_pending;	/* It was pending when put there */
+	bool		clear_pending;	/* Cleared while in a list register */
+	bool		clear_active;
+};
+
+/* Global data not needed by EL2 */
+struct vgic_v2 {
+	struct mtx	mtx;
+	bool		attached;
+	uint64_t	dist_start;
+	uint64_t	dist_end;
+	uint64_t	cpu_start;	/* Range with GICV mapped */
+	uint64_t	cpu_end;
+	uint32_t	gicd_ctlr;
+	struct vgic_v2_irq *irqs;
+};
+
+/* Per-CPU data not needed by EL2 */
+struct vgic_v2_cpu {
+	struct vgic_v2_irq *private_irqs;
+	/* Interrupts that are active, or enabled and pending */
+	TAILQ_HEAD(, vgic_v2_irq) queue;
+	uint32_t	gich_vmcr;
+	uint32_t	gich_apr;
+	u_int		sync_gen;	/* Changes with each guest exit */
+	/* The rest is only used by the thread that runs the vCPU. */
+	struct vgic_v2_irq *lr_irq[VGIC_V2_MAX_LRS];
+	u_int		lr_used;
+};
+
 struct vgic {
 	u_int	vgic_ver;
 
 	union {
+		struct vgic_v2 v2;
 		struct vgic_v3 v3;
 		struct vgic_v5 v5;
 	};
@@ -120,6 +173,7 @@ struct vgic {
 
 struct vgic_cpu {
 	union {
+		struct vgic_v2_cpu v2;
 		struct vgic_v3_cpu v3;
 		struct vgic_v5_cpu v5;
 	};

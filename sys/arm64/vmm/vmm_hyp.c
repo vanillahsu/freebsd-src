@@ -278,8 +278,10 @@ vmm_hyp_reg_store_vgic_v5(struct hypctx *hypctx, struct hyp *hyp)
 	hypctx_write_sys_reg(hypctx, HOST_ICH_APR_EL2,
 	    READ_SPECIALREG(ICH_APR_EL2));
 
-	hypctx_write_sys_reg(hypctx, HOST_ICH_VMCR_EL2,
-	    READ_SPECIALREG(ich_vmcr_el2));
+	if (hyp->feats & (HYP_FEAT_GICV3_OR_LEGACY | HYP_FEAT_GICV5)) {
+		hypctx_write_sys_reg(hypctx, HOST_ICH_VMCR_EL2,
+		    READ_SPECIALREG(ich_vmcr_el2));
+	}
 }
 
 static void
@@ -296,8 +298,10 @@ vmm_hyp_reg_store_vgic(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 		    READ_SPECIALREG(ich_hcr_el2));
 	}
 
-	hypctx_write_sys_reg(hypctx, HOST_ICH_VMCR_EL2,
-	    READ_SPECIALREG(ich_vmcr_el2));
+	if (hyp->feats & (HYP_FEAT_GICV3_OR_LEGACY | HYP_FEAT_GICV5)) {
+		hypctx_write_sys_reg(hypctx, HOST_ICH_VMCR_EL2,
+		    READ_SPECIALREG(ich_vmcr_el2));
+	}
 
 	if (!guest)
 		return;
@@ -829,8 +833,10 @@ vmm_hyp_reg_restore_vgic(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 		    hypctx_read_sys_reg(hypctx, HOST_ICH_HCR_EL2));
 	}
 
-	WRITE_SPECIALREG(ich_vmcr_el2,
-	    hypctx_read_sys_reg(hypctx, HOST_ICH_VMCR_EL2));
+	if (hyp->feats & (HYP_FEAT_GICV3_OR_LEGACY | HYP_FEAT_GICV5)) {
+		WRITE_SPECIALREG(ich_vmcr_el2,
+		    hypctx_read_sys_reg(hypctx, HOST_ICH_VMCR_EL2));
+	}
 
 	if (!guest)
 		return;

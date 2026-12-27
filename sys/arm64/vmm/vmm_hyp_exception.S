@@ -328,9 +328,18 @@ LENTRY(handle_el2_el1_irq64)
 	str	x9, [sp, #-16]!
 	mrs	x9, ID_AA64PFR2_EL1_REG
 	tst	x9, #ID_AA64PFR2_GCIE_MASK
-	beq	1f
+	beq	0f
 	mrs	x9, ICC_IDR0_EL1
 	tst	x9, #ICC_IDR0_GCIE_LEGACY_MASK
+	beq	2f
+	b	1f
+0:
+	/*
+	 * ICH_MISR_EL2 doesn't exist without the GIC system registers.  With a
+	 * GICv2 the maintenance interrupt is like any other host interrupt.
+	 */
+	mrs	x9, id_aa64pfr0_el1
+	tst	x9, #ID_AA64PFR0_GIC_MASK
 	beq	2f
 1:
 	mrs	x9, ich_misr_el2

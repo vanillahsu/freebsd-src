@@ -67,11 +67,18 @@ vm_attach_vgic(struct vmctx *ctx, uint64_t dist_start, size_t dist_size,
 	error = ioctl(ctx->fd, VM_GET_VGIC_VERSION, &vgic.ver);
 	if (error != 0)
 		return (error);
-	assert(vgic.ver.version == 3);
-	vgic.v3_regs.dist_start = dist_start;
-	vgic.v3_regs.dist_size = dist_size;
-	vgic.v3_regs.redist_start = redist_start;
-	vgic.v3_regs.redist_size = redist_size;
+	assert(vgic.ver.version == 2 || vgic.ver.version == 3);
+	if (vgic.ver.version == 2) {
+		vgic.v2_regs.dist_start = dist_start;
+		vgic.v2_regs.dist_size = dist_size;
+		vgic.v2_regs.cpu_start = redist_start;
+		vgic.v2_regs.cpu_size = redist_size;
+	} else {
+		vgic.v3_regs.dist_start = dist_start;
+		vgic.v3_regs.dist_size = dist_size;
+		vgic.v3_regs.redist_start = redist_start;
+		vgic.v3_regs.redist_size = redist_size;
+	}
 
 	return (ioctl(ctx->fd, VM_ATTACH_VGIC, &vgic));
 }

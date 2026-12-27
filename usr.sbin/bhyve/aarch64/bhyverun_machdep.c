@@ -400,6 +400,7 @@ fdt_gpa(struct vmctx *ctx)
 int
 bhyve_init_platform(struct vmctx *ctx, struct vcpu *bsp)
 {
+	struct vm_vgic_version vgic_ver;
 	const char *bootrom;
 	uint64_t elr;
 	int error;
@@ -438,10 +439,22 @@ bhyve_init_platform(struct vmctx *ctx, struct vcpu *bsp)
 	if (error != 0)
 		return (error);
 
-	fdt_add_gic(GIC_DIST_BASE, GIC_DIST_SIZE, GIC_REDIST_BASE,
-	    GIC_REDIST_SIZE(guest_ncpus));
-	error = vm_attach_vgic(ctx, GIC_DIST_BASE, GIC_DIST_SIZE,
-	    GIC_REDIST_BASE, GIC_REDIST_SIZE(guest_ncpus));
+	bzero(&vgic_ver, sizeof(vgic_ver));
+	error = ioctl(vm_get_device_fd(ctx), VM_GET_VGIC_VERSION, &vgic_ver);
+	if (error != 0) {
+		warn("ioctl(VM_GET_VGIC_VERSION)");
+		return (error);
+	}
+	if (vgic_ver.version == 2) {
+		fdt_add_gic_v2(GIC_DIST_BASE, 0x1000, GIC_REDIST_BASE, 0x2000);
+		error = vm_attach_vgic(ctx, GIC_DIST_BASE, 0x1000,
+		    GIC_REDIST_BASE, 0x2000);
+	} else {
+		fdt_add_gic(GIC_DIST_BASE, GIC_DIST_SIZE, GIC_REDIST_BASE,
+		    GIC_REDIST_SIZE(guest_ncpus));
+		error = vm_attach_vgic(ctx, GIC_DIST_BASE, GIC_DIST_SIZE,
+		    GIC_REDIST_BASE, GIC_REDIST_SIZE(guest_ncpus));
+	}
 	if (error != 0) {
 		warn("vm_attach_vgic()");
 		return (error);
