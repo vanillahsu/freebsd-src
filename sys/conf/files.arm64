@@ -657,6 +657,9 @@ arm64/broadcom/bcm2712/rpi_fan.c		optional soc_brcm_bcm2712 fdt pci pwm
 arm64/broadcom/bcm2712/rpi_pmic.c		optional soc_brcm_bcm2712 fdt
 arm64/broadcom/bcm2712/rpi_rtc.c		optional soc_brcm_bcm2712 fdt
 arm64/broadcom/bcm2712/rpi_throttle.c		optional soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/v3d.c			optional v3d soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/v3d_dmabuf.c		optional v3d soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/v3d_sync.c		optional v3d soc_brcm_bcm2712 fdt
 arm64/broadcom/brcmmdio/mdio_mux_iproc.c		optional soc_brcm_ns2 fdt
 arm64/broadcom/brcmmdio/mdio_nexus_iproc.c		optional soc_brcm_ns2 fdt
 arm64/broadcom/brcmmdio/mdio_ns2_pcie_phy.c		optional soc_brcm_ns2 fdt pci

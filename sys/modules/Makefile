@@ -420,6 +420,7 @@ SUBDIR=	\
 	uinput \
 	unionfs \
 	${_usb} \
+	${_v3d} \
 	${_vesa} \
 	${_vf_i2c} \
 	virtio \
@@ -703,6 +704,9 @@ _mpi3mr=mpi3mr
 # Specific to the Raspberry Pi.
 .if ${MACHINE_CPUARCH} == "aarch64"
 _genet=		genet
+.if !empty(OPT_FDT)
+_v3d=		v3d
+.endif
 .endif
 
 .if ${MACHINE_CPUARCH} == "aarch64"

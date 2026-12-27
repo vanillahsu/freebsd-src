@@ -1,0 +1,302 @@
+.\"-
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions
+.\" are met:
+.\" 1. Redistributions of source code must retain the above copyright
+.\"    notice, this list of conditions and the following disclaimer.
+.\" 2. Redistributions in binary form must reproduce the above copyright
+.\"    notice, this list of conditions and the following disclaimer in the
+.\"    documentation and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+.\" ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+.\" ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+.\" OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+.\" HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+.\" LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+.\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+.\" SUCH DAMAGE.
+.\"
+.Dd December 27, 2026
+.Dt V3D 4 aarch64
+.Os
+.Sh NAME
+.Nm v3d
+.Nd bring-up driver for the GPU of the Raspberry Pi 5
+.Sh SYNOPSIS
+To load the driver as a module after the system has booted:
+.Bd -literal -offset indent
+kenv hw.v3d.enable=1
+kldload v3d
+.Ed
+.Pp
+To compile it into the kernel:
+.Bd -ragged -offset indent
+.Cd "device v3d"
+.Ed
+.Sh DESCRIPTION
+The
+.Nm
+driver powers up the VideoCore VII GPU (V3D 7.1) of the Broadcom BCM2712, sets
+up its MMU and its interrupts, can test and reset it, can run small built-in
+programs on its shader cores, and can fill an image with a colour.
+.Pp
+With the render node, which is described below, Mesa can draw with OpenGL ES.
+Program interfaces are off by default, and only for root.
+.Pp
+By default the driver does not access the GPU at all.
+It only reports what the power manager and the firmware know about it.
+It powers up the GPU if the tunable
+.Va hw.v3d.enable
+is set to 1 when the driver attaches.
+A message precedes each step of the power-up, so that the last message on the
+console shows where the system stopped if it hangs.
+.Pp
+The node of the GPU is disabled in the device trees of the firmware.
+The driver ignores this, and no overlay is needed.
+The overlay
+.Pa vc4-kms-v3d-pi5
+should not be used, as it turns off the framebuffer of the firmware.
+.Sh LOADER TUNABLES
+.Bl -tag -width "hw.v3d.enable"
+.It Va hw.v3d.enable
+Set to 1 to power up the GPU.
+The default is 0.
+.It Va hw.v3d.userdev
+Set to 1 to create the device node
+.Pa /dev/v3d0
+if the power-up succeeds.
+The default is 0.
+.It Va hw.v3d.userdev_mem
+Limit of the memory that all open files together can allocate, in MB.
+The default is 256.
+.It Va hw.v3d.render_node
+Set to 1 to create the render node if the power-up succeeds.
+The default is 0.
+.It Va hw.v3d.render_mem
+Limit of the memory that all files of the render node together can allocate, in
+MB.
+The default of 0 stands for half of the memory of the system.
+.El
+.Sh SYSCTL VARIABLES
+.Bl -tag -width "dev.v3d.0.core_interrupts"
+.It Va dev.v3d.0.state
+.Dq disabled ,
+.Dq ready
+or
+.Dq failed .
+After a failure, the GPU is not accessed again until the driver is reloaded.
+.It Va dev.v3d.0.in_reset
+1 if the power manager holds the GPU in reset.
+.It Va dev.v3d.0.clock.state
+State of the clock: bit 0 is set if it is on, bit 1 if there is no such clock.
+.It Va dev.v3d.0.clock.rate , dev.v3d.0.clock.min , dev.v3d.0.clock.max
+Current, minimum and maximum rate of the clock in Hz.
+.It Va dev.v3d.0.ident
+The identification registers, or 0 if they have not been read.
+.It Va hw.dri.N.busid
+.Dq platform:
+and the path of the GPU in the device tree, for the render node with the number
+128 + N.
+.It Va hw.dri.N.compatible
+The compatible strings of the GPU in the device tree.
+.It Va dev.v3d.0.selftest
+Writing 1 runs the self-test, if the state is
+.Dq ready .
+Reading returns the result of the last one: \-1 if there was none, 0 if it
+passed, or an error number.
+.It Va dev.v3d.0.computetest
+The same for the compute test.
+.It Va dev.v3d.0.rendertest
+The same for the render test.
+.It Va dev.v3d.0.triangletest
+The same for the triangle test.
+.It Va dev.v3d.0.hub_interrupts , dev.v3d.0.core_interrupts
+Number of interrupts.
+.It Va dev.v3d.0.mmu_faults
+Number of accesses that the MMU has refused.
+A self-test causes at least one.
+.It Va dev.v3d.0.late_faults
+Number of these that the driver has found at the end of a job, before their
+interrupt was handled.
+.It Va dev.v3d.0.resets
+Number of resets after the power-up.
+A self-test does one.
+.It Va dev.v3d.0.jobs , dev.v3d.0.failed_jobs
+Number of jobs of the render node that succeeded or failed.
+.It Va dev.v3d.0.binner_overflows
+How often the binner got more memory for a job of the render node.
+.El
+.Pp
+The self-test cleans the caches of the GPU, lets it read from an address that is
+not mapped, which has to raise an interrupt with that address, and then resets
+the GPU and cleans the caches again.
+.Pp
+The compute test runs three jobs on the shader cores: two that write computed
+values to the memory, for 16 and for 16384 values, and one that also reads
+its input from there.
+The CPU then compares each value with the expected one, which depends on a
+random number, and checks that nothing behind the output has changed.
+After a failure the GPU is reset.
+.Pp
+The render test fills three images with a random colour: one of a single tile
+of 64 by 64 pixels, one of several tiles, and one whose last tiles are only
+partly inside of the image.
+Each of them is a job for the binner and one for the renderer.
+The CPU then checks each pixel and the memory around the image.
+The test draws no primitives and runs no shaders.
+.Pp
+The triangle test draws a triangle on each of ten images, eight times with
+random corners.
+The GPU runs a coordinate, a vertex and a fragment shader for it.
+The CPU computes for each pixel whether its center is in the triangle, and
+checks its color and the memory around the image.
+A pixel whose center is exactly on an edge may have either color.
+After a failure the GPU is reset.
+.Sh DEVICE NODE
+The device node belongs to root and has to be opened for reading and writing.
+Its
+.Xr ioctl 2
+requests are defined in
+.In arm64/broadcom/bcm2712/v3d_ioctl.h :
+.Bl -tag -width "V3DIOC_SUBMIT"
+.It Dv V3DIOC_INFO
+Returns the version of the GPU, the range of addresses and the limits.
+.It Dv V3DIOC_ALLOC
+Allocates a buffer filled with zeros and returns its address in the GPU.
+This is also the offset for
+.Xr mmap 2 ,
+which needs
+.Dv MAP_SHARED .
+With the flag
+.Dv V3D_ALLOC_READONLY
+jobs cannot write to the buffer.
+.It Dv V3DIOC_FREE
+Frees a buffer.
+Existing mappings of the program remain valid.
+.It Dv V3DIOC_SUBMIT
+Runs a compute job and waits for its end.
+The first seven words are written to the registers of the compute dispatcher
+without a change.
+If the request succeeds, the field
+.Va error
+has the result of the job:
+0,
+.Er EFAULT
+after an access to an address outside of the buffers or a write to a read-only
+one, or
+.Er ETIMEDOUT .
+After a failed job the GPU is reset.
+.El
+.Pp
+Jobs run one at a time, for at most 10 seconds.
+A job can only access the buffers of the open file that it was submitted with;
+all others are not in the page table of the GPU while it runs.
+The registers and the shared memory of the shader cores are not cleared between
+jobs.
+.Pp
+The module cannot be unloaded while a device node is open.
+.Sh RENDER NODE
+The render node has a part of the DRM interface that Linux has for this GPU,
+with the same requests and layouts:
+.Bl -bullet
+.It
+the version, the capabilities and the parameters,
+.It
+creating, mapping, waiting for and closing buffers,
+.It
+sharing buffers with other devices and programs,
+.It
+jobs that render an image, which are queued, and
+.It
+synchronization objects and sync files, which tell when a job is done.
+.El
+.Pp
+Compute jobs, texture conversion, performance counters and timelines are
+missing, and the capabilities and parameters say so.
+.Pp
+The GPU runs one job at a time, and those of one file in their order.
+A job can only access the buffers of its own file.
+If the binner runs out of memory, it gets more, 256 KB at a time, which counts
+as memory of the file until the end of the job.
+.Pp
+A job that accesses a wrong address, or that makes no progress for half a
+second to one second, fails.
+The GPU is then reset, and the next job runs.
+Waiting for a failed job succeeds, but its sync file has the error as its
+status, and the parameter for the resets of the file is incremented.
+The last close of a file waits for its jobs for one second, and then cancels
+those that have not started.
+.Pp
+A buffer can be exported as a descriptor, the dma-buf of Linux, and imported by
+another file of the render node or by
+.Xr rpi_kms 4 .
+The descriptor can be mapped with
+.Xr mmap 2 .
+The memory only counts for the file that has allocated it.
+.Pp
+A sync file is a descriptor that can be used with
+.Xr poll 2
+and
+.Xr kevent 2 .
+The same is true for that of a buffer.
+As long as one is open, the driver cannot be unloaded.
+.Pp
+The node belongs to root and has to be opened for reading and writing.
+Libdrm needs a patch to find a device that is not on PCI.
+It uses the variables
+.Va hw.dri .
+.Sh FILES
+.Bl -tag -width "/dev/v3d0"
+.It Pa /dev/v3d0
+Device node for compute jobs, only with
+.Va hw.v3d.userdev
+.It Pa /dev/dri/renderD128
+Render node, only with
+.Va hw.v3d.render_node .
+The number is higher if another GPU has this one.
+.El
+.Sh EXAMPLES
+Show the state of the GPU without touching it:
+.Bd -literal -offset indent
+kldload v3d
+sysctl dev.v3d.0
+.Ed
+.Pp
+Power it up and test it:
+.Bd -literal -offset indent
+kldunload v3d
+kenv hw.v3d.enable=1
+kldload v3d
+sysctl dev.v3d.0.selftest=1
+sysctl dev.v3d.0.computetest=1
+sysctl dev.v3d.0.rendertest=1
+sysctl dev.v3d.0.triangletest=1
+dmesg | grep v3d
+.Ed
+.Pp
+The programs in
+.Pa tools/tools/v3dtest
+of the source tree test the device nodes, and are examples of their use.
+.Sh SEE ALSO
+.Xr kenv 1 ,
+.Xr rpi_kms 4 ,
+.Xr loader.conf 5 ,
+.Xr kldload 8 ,
+.Xr sysctl 8
+.Sh CAVEATS
+The driver has only been tested on a Raspberry Pi 5 with V3D 7.1.10.
+The first access to the GPU may cause a panic or a hang if the power-up is not
+complete.
+Load the module by hand with the file systems synchronized and, if possible, a
+serial console attached.
+A complete hang of the board around the loading of the module was seen once,
+with an unknown cause.
+The module should not be loaded automatically at boot until it is found.
+.Pp
+Sharing of buffers has only been tested in a virtual machine.

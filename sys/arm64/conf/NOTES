@@ -195,6 +195,7 @@ device		video		# V4L2 compatible video capture
 device		bcm2712_hdmi_audio # HDMI audio
 device		rp1_csi		# Camera receiver
 device		imx219		# Sony IMX219 image sensor
+device		v3d		# Bring-up of the GPU
 
 # PWM
 device		pwm
