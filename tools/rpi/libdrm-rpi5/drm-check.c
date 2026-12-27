@@ -93,6 +93,9 @@ main(void)
 			check(name != NULL &&
 			    strcmp(name, dev->nodes[DRM_NODE_RENDER]) == 0,
 			    "name of the device");
+			name = drmGetPrimaryDeviceNameFromFd(fd);
+			check(name == NULL || access(name, F_OK) == 0,
+			    "no name for a node that does not exist");
 			fences(fd);
 		}
 		drmFreeVersion(v);

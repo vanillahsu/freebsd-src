@@ -98,3 +98,4 @@ for step; do
 	do_$step
 done
 say "failures in total: $fail"
+[ $fail = 0 ]

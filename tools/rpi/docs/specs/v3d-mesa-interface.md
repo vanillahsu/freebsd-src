@@ -276,6 +276,9 @@ Mesa 還要能找到裝置:
 - 核心行程以模擬的 60 Hz 執行:等該影像的 GPU 工作完成,複製,再送出換頁事件。與螢幕真正的更新無關,所以可能撕裂。
 - 使用期間 console 停止繪圖(`FB_FLAG_NOWRITE`),程式結束或被終止後,console 會重畫全部文字。**期間若核心 panic,螢幕上看不到訊息。**
 - 不支援:atomic、硬體游標、overlay、gamma、換解析度、熱插拔。
+- 沒有硬體游標,但接受「移除游標」(`handle` 為 0)。wlroots 的 legacy 路徑每次更新畫面都會移除游標,失敗就放棄整次更新;設定游標影像回 `ENXIO`。
+- libdrm 在 FreeBSD 上用編號推算 render node 的名稱,`card1` 會得到不存在的 `renderD129`,wlroots 就無法配置緩衝區。`libdrm-rpi5` 的修補檔改為節點不存在時回傳 NULL,wlroots 便改用 `card1`(Mesa 再從那裡找到 V3D)。
+- `kmsgles -w`(`kms-test.sh wl`)依 wlroots 0.20 的順序提出相同的要求:重新開啟裝置、指定 modifier 的緩衝區、以檔案匯入 EGL 與顯示裝置、每次移除游標,並顯示另一個 GPU 使用者剛畫、尚未等待完成的緩衝區。2026-12-27 在 VM 以 `softpipe` 通過;舊的 libdrm 與舊的驅動都會在此失敗。同日在實機以 V3D 通過(`RPI5-NODEBUG`,1920×1080):畫面與用戶端緩衝區(modifier `0x700000000000006`)都是 0 個錯誤像素,601 張、每秒 60 張,沒有新增失敗的工作或 GPU 重設。 不涵蓋 seatd、輸入、CPU 繪圖的用戶端與透明視窗。
 - 與 Linux 不同:影像在更換 master 時不會保留。
 
 ### 驗證

@@ -82,7 +82,8 @@ $CC -I"$L/include" -o "$k/gpubench" "$T/gpubench.c" -L"$L/lib" -lEGL -lGLESv2 -W
 $CC -I"$L/include" -I"$L/include/libdrm" -o "$k/kmsgles" "$T/kmsgles.c" -L"$L/lib" -lEGL -lGLESv2 -lgbm -ldrm -lm -Wl,-rpath-link,"$L/lib"
 $CC -o "$k/fbprobe" "$T/fbprobe.c"
 for t in kmstest drmtest drmjob; do $CC -Wno-unused-const-variable -Wno-unused-parameter -I"$SRC/sys" -o "$k/$t" "$SRC/tools/tools/v3dtest/$t.c"; done
-cp "$T/kms-test.sh" "$k/test.sh"
+$CC -o "$k/asuser" "$T/asuser.c" -lutil
+cp "$T/kms-test.sh" "$k/test.sh"; cp "$T/desktop.sh" "$k/"
 for K in RPI5 RPI5-NODEBUG; do cp "$A/sys/$K/modules$SRC/sys/modules/rpi_kms/rpi_kms.ko" "$k/$K/"; done
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname wheel -cJf "$W/rpi5-kms-test.txz" -C "$W/packk" kms
 ls -l "$W"/rpi5-*-test.txz

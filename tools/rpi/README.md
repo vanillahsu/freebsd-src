@@ -47,7 +47,7 @@ cd src/tools/rpi
 | `rpi5-check.sh` | 在板子上檢查每個驅動 |
 | `rpi5-wifi-*`、`rpi5-gpu-boot/` | 映像裡的開機服務,以及 Wi-Fi 測試 |
 | `rpi5-stress.sh`、`rpi5-io-test.sh`、`rpi5-nvme-root.sh` | 負載測試、GPIO 等測試、把系統移到 NVMe |
-| `mesa-rpi5/`、`libdrm-rpi5/` | 交叉編譯 Mesa、給 libdrm 的修補檔、GPU 測試程式 |
+| `mesa-rpi5/`、`libdrm-rpi5/` | 交叉編譯 Mesa、給 libdrm 的修補檔、GPU 測試程式,以及啟動 Wayland 桌面的 `desktop.sh` |
 | `irqtest/` | `bhyve` 虛擬 GIC 的中斷測試 |
 | `rpi5-u-boot-fix/` | 修改 `u-boot.bin` 的內建環境變數,由 `build-image.sh` 呼叫 |
 | `rpi5-i2s.dtso` | I2S 輸出的裝置樹 overlay |

@@ -27,6 +27,7 @@
 | 新映像 `rpi5.img`(2026-12-27) | 兩個核心都能開機,`rpi5-check.sh -t` 沒有 FAIL,Wi-Fi 可連線,GPU 與螢幕輸出測試 0 個失敗。以下在 `RPI5-NODEBUG` 測得:GPU 畫的方塊 1200 張、每秒 60 張,複製一張 1920×1080 影像 5.1 ms;自動升頻(ARM 1500 MHz)使 shader 從 50.1 降到 26.2 ms、copy 從 12.4 降到 7.1 ms,約高 3 °C;載入、畫圖、卸載 5 輪正常;HDMI 音訊乾淨;`bhyve` 3 輪通過(1 和 4 個 vCPU);Wi-Fi 上 1000 個 ping 掉 5 個 |
 | GPU 長時間滿載(`rpi5-gpu-temp.sh`,2026-12-27) | `RPI5-NODEBUG`,約 30 分鐘,0 個失敗,沒有降頻或欠壓。只有 GPU 滿載 16 分鐘:最高 57.6 °C,風扇第 1 級;GPU 加 4 顆 CPU 滿載 10 分鐘:最高 75.6 °C,風扇第 4 級約 9500 rpm,之後穩定在 71 到 74 °C;停止後 3 分鐘降到約 49 °C。GPU 全程 960 MHz,繪圖速度不變。室溫與外殼未記錄 |
 | 用 DMA 複製影像(`hw.rpi_kms.dma`,2026-12-27) | `RPI5-NODEBUG`,1920×1080、每秒 60 張:CPU 用量從約 33% 降到約 5%(一顆核心為 100%),複製一張仍是 5.1 ms,像素正確,DMA 錯誤 0 次;同時播放 HDMI 音訊聲音乾淨、畫面順暢;載入、畫圖、卸載 10 輪正常。`rpi5.img`(2026-12-27)還沒有這個功能 |
+| Wayland 桌面(`desktop.sh`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),1920×1080,官方套件加上我們的 Mesa 與 libdrm。`cage` 由 V3D 7.1.10.2 繪圖,沒有錯誤訊息;終端機、鍵盤與滑鼠正常。`labwc` 視窗操作順暢。兩者結束後文字畫面都恢復。`labwc` 以一般使用者 `freebsd` 執行也正常,結束後文字畫面恢復 |
 
 ## 建置
 
@@ -474,6 +475,25 @@ sh /usr/local/rpi5-gpu/test.sh                           # 完整測試
 - 程式使用螢幕時,console 不會更新,請用 SSH 登入操作;程式結束後 console 會自動重畫。這段期間若核心 panic,螢幕上看不到訊息。
 - 測試程式:`src/tools/tools/v3dtest/kmstest.c`,以及 `mesa-rpi5/` 的 `kmsgles.c`(Mesa)與 `kms-test.sh`。說明:`man 4 rpi_kms`。
 
+### Wayland 桌面(`mesa-rpi5/desktop.sh`)
+
+合成器用官方套件(`cage` 0.3.1 是一個全螢幕終端機,`labwc` 0.20.3 是有視窗的桌面),但用環境變數換成我們的 Mesa 與 libdrm,因為官方的 Mesa 沒有 `v3d` 驅動。不取代任何檔案,也不啟用服務。需要有 `rpi_kms` 游標修正的模組、`kernel.dma`、螢幕與 USB 鍵盤,從 SSH 以 root 執行:
+
+```sh
+sh desktop.sh list               # 只列出要安裝的套件(145 個,下載 411 MiB,安裝後約 3 GiB)
+pkg install -r FreeBSD-ports cage labwc foot seatd dejavu
+sh desktop.sh check freebsd      # 應為 0 missing
+sh desktop.sh cage freebsd       # 最多 120 秒
+sh desktop.sh labwc freebsd      # 最多 600 秒;TIME=0 不限時間
+sh desktop.sh stop
+```
+
+- 有寫使用者名稱時,合成器與桌面裡的程式都以該使用者執行,只有 `seatd` 是 root。兩個 `/dev/dri` 裝置在執行期間屬於該使用者,結束後還給 root。不寫名稱就全部以 root 執行。
+- 合成器結束時,從桌面啟動的程式也會一起結束。
+- 桌面裡的程式用 CPU 繪圖。需要 OpenGL 的程式還不能用:我們的 Mesa 沒有編入 Wayland 平台。請從終端機啟動程式;從 `labwc` 選單啟動的會誤用我們的函式庫。
+- 桌面在 `ttyv8` 執行,執行期間主控台不繪圖,核心 panic 時螢幕上看不到訊息。
+- 記錄在腳本旁的 `desktop-log/`。
+
 ## 監控
 
 ```sh
@@ -520,7 +540,7 @@ sysctl dev.pcib | grep link  # PCIe 連線速度與寬度
 
 ## 還沒有的功能
 
-- **顯示與 3D 加速:** HDMI 只能使用韌體提供的畫面,不能改解析度,沒有 3D 加速。目前有 GPU 的測試與 DRM 介面的第一部分;還需要提交工作、同步,以及編譯 libdrm 與 Mesa。
+- **顯示與 3D 加速的其他部分:** 改解析度、熱插拔、硬體游標、atomic、Vulkan,以及 Wayland 視窗裡的 OpenGL。
 - **相機的其他部分:** ISP、其他型號的感光元件。
 - **USB-C 裝置模式(gadget)。** 尚未確認硬體路徑可行。
 - **CM5 的 eMMC HS200、RP1 PIO。** 需要實機才能開發。

@@ -7,6 +7,7 @@
 #   show: only a cube, for ${TIME:-20} seconds
 #   cycle: loads, draws for 2 seconds and unloads ${CYCLES:-10} times
 #   idle: the same without drawing
+#   wl: draws with the requests of a Wayland compositor (wlroots), 10 seconds
 #   dma: work of the CPUs without and with hw.rpi_kms.dma, twice each, 1 minute
 #   boost: speed without and with hw.v3d.boost, twice each, about 3 minutes
 # DELAY is the pause in ms before each step of v3d (default 1000: the kernel
@@ -77,6 +78,15 @@ do_gpu() {
 	cat "$D/gpu"
 	sysctl dev.v3d.0 | grep -E 'jobs|resets|faults'
 	sysctl hw.rpi_kms
+}
+do_wl() {
+	[ -c /dev/dri/card1 ] || do_load
+	jobs=$(sysctl -n dev.v3d.0.failed_jobs dev.v3d.0.resets | tr '\n' ' ')
+	run wl ./kmsgles -w -r "${WORD:-V3D}" -s ${TIME:-10}
+	cat "$D/wl"
+	after=$(sysctl -n dev.v3d.0.failed_jobs dev.v3d.0.resets | tr '\n' ' ')
+	echo "failed jobs and resets of the GPU: before $jobs, after $after"
+	[ "$jobs" = "$after" ] || bad "the GPU"
 }
 do_show() { do_gpu; }
 do_cycle() {
@@ -158,3 +168,4 @@ for step; do
 	do_$step
 done
 say "failures in total: $fail"
+[ $fail = 0 ]
