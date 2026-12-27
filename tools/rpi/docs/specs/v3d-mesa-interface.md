@@ -274,7 +274,7 @@ Mesa 還要能找到裝置:
 - 用 40 位元 DMA 控制器(`bcm2712_dma40.c`)的一個通道複製,來源與目的都不經 cache。每個連續實體區段一個 control block,相鄰的合併到最多 32 KB,只有最後一個產生中斷。少於 64 KB 的局部更新、沒有空的通道、或 `hw.rpi_kms.dma=0` 時由 CPU 複製。DMA 出錯或 200 ms 內沒完成時,同一張影像改由 CPU 重做,之後不再使用 DMA,直到模組重新載入。
 - 實機結果(2026-12-27,`RPI5-NODEBUG`,1920×1080,每秒 60 張,關、開各兩次):CPU 用量從 32%、34%(一顆核心為 100%)降到 4%、5%;複製一張的時間相同,約 5.1 ms,所以好處是省 CPU,不是更快。像素正確,DMA 錯誤 0 次。出錯、卡住、中斷遺失與延遲時退回 CPU 的路徑只在 VM 用暫存器模型測過。
 - 核心行程以模擬的 60 Hz 執行:等該影像的 GPU 工作完成,複製,再送出換頁事件。與螢幕真正的更新無關,所以可能撕裂。
-- 使用期間 console 停止繪圖(`FB_FLAG_NOWRITE`),程式結束或被終止後,console 會重畫全部文字。**期間若核心 panic,螢幕上看不到訊息。**
+- 使用期間 console 停止繪圖(`FB_FLAG_NOWRITE`),程式結束或被終止後,console 會重畫全部文字。期間若核心 panic 或進入 DDB,`vt(4)` 會呼叫 `fb_info->enter`,`rpi_kms` 就把螢幕交還給 console,不使用鎖也不睡眠;若 DMA 還在複製,先等 20 ms。DDB 以 `c` 繼續後,程式的影像在約 1 秒內重畫。限制:若 panic 剛好打斷 `vt(4)` 的繪圖或終端機切換,`vt(4)` 會略過輸出,文字可能仍不出現。`efifb` 原本沒有 `vd_postswitch`,已補上;Pi 5 用的是 `fb`,本來就有。
 - 不支援:atomic、硬體游標、overlay、gamma、換解析度、熱插拔。
 - 沒有硬體游標,但接受「移除游標」(`handle` 為 0)。wlroots 的 legacy 路徑每次更新畫面都會移除游標,失敗就放棄整次更新;設定游標影像回 `ENXIO`。
 - libdrm 在 FreeBSD 上用編號推算 render node 的名稱,`card1` 會得到不存在的 `renderD129`,wlroots 就無法配置緩衝區。`libdrm-rpi5` 的修補檔改為節點不存在時回傳 NULL,wlroots 便改用 `card1`(Mesa 再從那裡找到 V3D)。

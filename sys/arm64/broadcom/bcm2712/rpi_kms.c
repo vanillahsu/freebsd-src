@@ -38,7 +38,7 @@
  * No hardware is accessed except for the memory of the framebuffer, and a DMA
  * channel that copies the images.  Without a channel, or after it has failed,
  * the CPU copies them.  The console does not draw while a program uses the
- * display.
+ * display, except after a panic and in the kernel debugger.
  */
 
 #include <sys/param.h>
@@ -49,6 +49,7 @@
 #include <sys/fbio.h>
 #include <sys/fcntl.h>
 #include <sys/filio.h>
+#include <sys/kdb.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
 #include <sys/lock.h>
@@ -60,6 +61,7 @@
 #include <sys/queue.h>
 #include <sys/rwlock.h>
 #include <sys/selinfo.h>
+#include <sys/smp.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -94,6 +96,7 @@
 #define	KMS_DMA_MIN		(64 * 1024) /* The CPU copies less than this. */
 #define	KMS_DMA_MAX_BLOCKS	16384
 #define	KMS_DMA_TIMEOUT		(SBT_1S / 5)
+#define	KMS_DMA_PANIC_US	20000	/* A whole image takes 5 ms. */
 
 /* The names of all objects */
 enum kms_id {
@@ -179,6 +182,8 @@ struct kms_softc {
 	uint32_t		formats[2];
 	struct kms_mode		mode;
 	bool			held;	/* The console does not draw. */
+	fb_enter_t		*old_enter; /* See kms_console_enter() */
+	volatile bool		shown;	/* It does, for the debugger. */
 
 	TAILQ_HEAD(, kms_fb)	fbs;
 	uint32_t		last_id;
@@ -281,10 +286,13 @@ kms_console_release(struct kms_softc *sc)
 
 	if (!sc->held)
 		return;
-	sc->held = false;
+	/* A panic or the debugger can come between any of these. */
+	sc->shown = false;
 	memset(sc->screen, 0, sc->info->fb_size);
 	wmb();
 	atomic_clear_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
+	sc->held = false;
+	sc->shown = false;
 	/* Draws all of it again. */
 	vd = main_vd;
 	VT_LOCK(vd);
@@ -292,6 +300,58 @@ kms_console_release(struct kms_softc *sc)
 	VT_UNLOCK(vd);
 	if (vd->vd_curwindow != NULL)
 		vt_resume_flush_timer(vd->vd_curwindow, 0);
+}
+
+/*
+ * vt(4) calls this when it switches to another terminal, and when the kernel
+ * debugger or a panic takes the console.  Only the latter matter here: the text
+ * has to be visible then.  At that time the other CPUs are stopped, maybe while
+ * they hold any lock or copy an image, so this must not lock or sleep.
+ */
+static int
+kms_console_enter(void *arg __unused)
+{
+	struct kms_softc *sc;
+
+	sc = &kms_softc;
+	if (!sc->held || (!KERNEL_PANICKED() && !kdb_active))
+		return (0);
+	if (!KERNEL_PANICKED() && main_vd->vd_grabwindow == NULL) {
+		/* The debugger ends.  See kms_redraw() for the rest. */
+		if (sc->shown)
+			atomic_set_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
+		return (0);
+	}
+	/* Draws all of the text. */
+	main_vd->vd_flags |= VDF_INVALID;
+	if ((sc->info->fb_flags & FB_FLAG_NOWRITE) == 0)
+		return (0);
+	/* The DMA goes on without the CPUs, and would overwrite the text. */
+	if (sc->dma_state == KMS_DMA_BUSY)
+		DELAY(KMS_DMA_PANIC_US);
+	sc->shown = true;
+	atomic_clear_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
+	memset(sc->screen, 0, sc->info->fb_size);
+	wmb();
+	return (0);
+}
+
+static void
+kms_console_hook(struct kms_softc *sc)
+{
+	if (main_vd->vd_driver->vd_postswitch == NULL)
+		printf("rpi_kms: this console cannot show a panic while a "
+		    "program uses the display\n");
+	sc->old_enter = sc->info->enter;
+	sc->info->enter = kms_console_enter;
+}
+
+static void
+kms_console_unhook(struct kms_softc *sc)
+{
+	sc->info->enter = sc->old_enter;
+	/* Somebody may be about to call it, and this can be a module. */
+	(void)quiesce_all_cpus("kmshook", 0);
 }
 
 /*
@@ -497,7 +557,7 @@ kms_dma_copy(struct kms_softc *sc, vm_paddr_t dst, const char *src,
     uint32_t pitch, uint32_t len, uint32_t lines)
 {
 	uint32_t i, n, y;
-	int state;
+	int state, timeouts;
 
 	if (kms_dma == 0 || sc->dma == NULL ||
 	    (uint64_t)len * lines < KMS_DMA_MIN)
@@ -521,10 +581,15 @@ kms_dma_copy(struct kms_softc *sc, vm_paddr_t dst, const char *src,
 	mtx_unlock(&sc->dma_mtx);
 	bcm_dma40_copy_start(sc->dma);
 	mtx_lock(&sc->dma_mtx);
-	while (sc->dma_state == KMS_DMA_BUSY) {
+	/*
+	 * After the kernel debugger, the time can be over before the interrupt
+	 * has been handled, so the first time does not count.
+	 */
+	timeouts = 0;
+	while (sc->dma_state == KMS_DMA_BUSY && timeouts < 2) {
 		if (msleep_sbt(&sc->dma_state, &sc->dma_mtx, 0, "kmsdma",
 		    KMS_DMA_TIMEOUT, 0, 0) == EWOULDBLOCK)
-			break;
+			timeouts++;
 	}
 	state = sc->dma_state;
 	sc->dma_state = KMS_DMA_IDLE;
@@ -619,6 +684,36 @@ kms_flip(struct kms_softc *sc, uint32_t seq)
 	kms_fb_put(sc, old);
 }
 
+/*
+ * Displays the image again, after the debugger has used the display.  vt(4) does
+ * not always tell when the debugger ends.
+ */
+static void
+kms_redraw(struct kms_softc *sc)
+{
+	struct kms_fb *fb;
+
+	if (sc->copying) {
+		sx_sleep(&sc->copying, &sc->lock, 0, "kmscpy", 0);
+		return;
+	}
+	if (sc->held)
+		atomic_set_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
+	sc->shown = false;
+	fb = sc->fb;
+	/* The next image covers all, and the position may be for that one. */
+	if (fb == NULL || (sc->next != NULL && sc->dpms == 0))
+		return;
+	fb->refs++;
+	kms_copy_begin(sc);
+	if (sc->dpms != 0)
+		memset(sc->screen, 0, sc->info->fb_size);
+	else
+		kms_copy(sc, fb, 0, 0, sc->width, sc->height);
+	kms_copy_end(sc);
+	kms_fb_put(sc, fb);
+}
+
 static void
 kms_worker(void *arg)
 {
@@ -629,8 +724,14 @@ kms_worker(void *arg)
 	sc = arg;
 	sx_xlock(&sc->lock);
 	while (!sc->worker_stop) {
+		if (sc->shown && !kdb_active && !KERNEL_PANICKED()) {
+			kms_redraw(sc);
+			continue;
+		}
 		if (sc->next == NULL && TAILQ_EMPTY(&sc->waits)) {
-			sx_sleep(&sc->worker, &sc->lock, 0, "kmswrk", 0);
+			/* The debugger cannot wake this up. */
+			sx_sleep(&sc->worker, &sc->lock, 0, "kmswrk",
+			    sc->held ? hz : 0);
 			continue;
 		}
 		seq = kms_seq(sc) + 1;
@@ -1954,6 +2055,7 @@ kms_load(struct kms_softc *sc)
 	if (error != 0)
 		goto fail;
 	kms_add_sysctls(sc);
+	kms_console_hook(sc);
 
 	make_dev_args_init(&args);
 	args.mda_flags = MAKEDEV_CHECKNAME | MAKEDEV_WAITOK;
@@ -1969,6 +2071,7 @@ kms_load(struct kms_softc *sc)
 		return (0);
 	}
 	sc->cdev = NULL;
+	kms_console_unhook(sc);
 	sysctl_ctx_free(&sc->sysctl_ctx);
 	sx_xlock(&sc->lock);
 	sc->worker_stop = true;
@@ -1998,6 +2101,7 @@ kms_unload(struct kms_softc *sc)
 	sc->dying = true;
 	sx_xunlock(&sc->lock);
 	destroy_dev(sc->cdev);
+	kms_console_unhook(sc);
 	sysctl_ctx_free(&sc->sysctl_ctx);
 	sx_xlock(&sc->lock);
 	sc->worker_stop = true;

@@ -76,9 +76,14 @@ Programs can only remove the cursor.
 .El
 .Pp
 The console does not draw while a program uses the display.
-This includes messages of the kernel, even those of a panic, so a serial console
-or a login over the network is useful.
+This includes messages of the kernel, so a login over the network is useful.
 Once the program has closed the device, the console draws all of its text again.
+.Pp
+After a panic, and while the kernel debugger
+.Xr ddb 4
+runs, the display shows the console instead.
+When the debugger continues, the image of the program comes back within about a
+second.
 .Pp
 Buffers can be passed between this device,
 .Xr v3d 4
@@ -129,6 +134,7 @@ Display device
 .El
 .Sh SEE ALSO
 .Xr kenv 1 ,
+.Xr ddb 4 ,
 .Xr v3d 4 ,
 .Xr vt 4 ,
 .Xr kldload 8

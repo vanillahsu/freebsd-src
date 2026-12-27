@@ -203,6 +203,7 @@ powerd_enable="YES"      # 閒置時降低 CPU 時脈;核心開機時會先升�
 watchdogd_enable="YES"   # 核心當住時自動重開機
 ```
 
+- **當機紀錄:** panic 時核心會把紀錄寫到 SD 卡的 swap,重開機後存成 `/var/crash/vmcore.N`。原本若 SD 卡當時正在讀寫,紀錄會遺失;2026-12-27 修正後,在實機上持續寫入 SD 卡時觸發 panic,578 MB 的紀錄完整存下。寫入期間請不要拔電。
 - `RPI5-NODEBUG` 發生 panic 時會自動重開機。`RPI5` 會停在除錯器,想改成重開機可設定 `sysctl debug.debugger_on_panic=0`。
 - 要保留當機紀錄,swap 必須夠大,並設定 `dumpdev="AUTO"`。沒有合適的磁碟時,可用 `dumpon -s 伺服器位址 -c 本機位址 cgem0` 改從網路送出,接收端需執行 `netdumpd`。
 - 一張轉接板接兩顆 NVMe 時,中斷數量可能不夠,可在 `loader.conf` 設定 `hw.nvme.num_io_queues=2`。
@@ -477,7 +478,7 @@ sh /usr/local/rpi5-gpu/test.sh                           # 完整測試
 每次開機都要用時,在 `rc.conf` 加上 `rpi5_gpu_enable="YES"`。
 
 - 解析度固定為開機時的設定,最多每秒 60 張,可能有撕裂。沒有硬體游標、熱插拔與 atomic。
-- 程式使用螢幕時,console 不會更新,請用 SSH 登入操作;程式結束後 console 會自動重畫。這段期間若核心 panic,螢幕上看不到訊息。
+- 程式使用螢幕時,console 不會更新,請用 SSH 登入操作;程式結束後 console 會自動重畫。核心 panic 或進入除錯器(DDB)時,螢幕會改為顯示文字(2026-12-27 加入;panic 已在實機的桌面執行中確認,DDB 只在 VM 測過)。
 - 測試程式:`src/tools/tools/v3dtest/kmstest.c`,以及 `mesa-rpi5/` 的 `kmsgles.c`(Mesa)與 `kms-test.sh`。說明:`man 4 rpi_kms`。
 
 ### Wayland 桌面(`mesa-rpi5/desktop.sh`)
@@ -500,7 +501,7 @@ sh desktop.sh stop
 - 桌面裡使用 EGL 的程式會自動用 GPU,OpenGL 與 OpenGL ES 都行,從終端機或選單啟動都一樣,例如 `wlgl`(桌面版 OpenGL)或 `wlgles`(OpenGL ES)。做法是 `desktop.sh` 讓合成器和它啟動的程式共用同一組環境變數,由套件 `libglvnd`(桌面套件已包含)載入我們的 Mesa;系統檔案不變,離開桌面就沒有作用。最高到 OpenGL 3.1 與 OpenGL ES 3.0。
 - 需要 OpenGL 3.2 以上、OpenGL ES 1,或在 X11 上使用 EGL 的程式會無法啟動,請用 `cpu-run 程式` 啟動,它就只用官方的 Mesa。X11 不支援 GPU,請讓程式改用 Wayland(例如 `SDL_VIDEODRIVER=wayland`、`QT_QPA_PLATFORM=wayland`)。
 - 桌面之外(例如從 ssh)仍要用 `bin/gpu-run 程式`。
-- 桌面在 `ttyv8` 執行,執行期間主控台不繪圖,核心 panic 時螢幕上看不到訊息。
+- 桌面在 `ttyv8` 執行,執行期間主控台不繪圖。核心 panic 或進入除錯器(DDB)時,螢幕會改為顯示文字(2026-12-27 加入;panic 已在實機的桌面執行中確認,DDB 只在 VM 測過)。
 - 記錄在腳本旁的 `desktop-log/`。
 
 ## 監控
