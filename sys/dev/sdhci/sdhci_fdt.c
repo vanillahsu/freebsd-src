@@ -56,6 +56,7 @@
 #include <dev/ofw/openfirm.h>
 #include <dev/syscon/syscon.h>
 #include <dev/phy/phy.h>
+#include <dev/regulator/regulator.h>
 
 #include <dev/mmc/bridge.h>
 
@@ -345,6 +346,98 @@ sdhci_fdt_get_ro(device_t bus, device_t dev)
 	return (sdhci_generic_get_ro(bus, dev) ^ sc->wp_inverted);
 }
 
+/*
+ * Does the slot hold a soldered SDIO device, such as the Wi-Fi chip?  Such a
+ * device has a child node for each function, numbered 1 to 7.  Function 0
+ * stands for a memory card.
+ */
+static bool
+sdhci_fdt_is_sdio(phandle_t node)
+{
+	phandle_t child;
+	pcell_t reg;
+
+	for (child = OF_child(node); child != 0; child = OF_peer(child)) {
+		if (OF_getencprop(child, "reg", &reg, sizeof(reg)) > 0 &&
+		    reg >= 1 && reg <= 7)
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * Enable a supply of the card, so that regulator_shutdown() does not turn it
+ * off as unused.  The claim is never given back, not even when the attachment
+ * fails or on detach, as this would cut the power of the card.
+ */
+static void
+sdhci_fdt_claim_supply(device_t dev, char *name)
+{
+	regulator_t reg;
+	int error;
+
+	error = regulator_get_by_ofw_property(dev, 0, name, &reg);
+	if (error == ENOENT)
+		return;
+	if (error == ENODEV) {
+		device_printf(dev,
+		    "%s: regulator not available, left as set by firmware\n",
+		    name);
+		return;
+	}
+	if (error == 0) {
+		error = regulator_enable(reg);
+		if (error == 0)
+			return;
+		regulator_release(reg);
+	}
+	device_printf(dev, "WARNING: cannot claim %s (error %d), the card may "
+	    "lose power at the end of the boot; "
+	    "set hw.regulator.disable_unused=0 to avoid this\n", name, error);
+}
+
+/*
+ * The second register range of the BCM2712 controllers.
+ */
+#define	BCM2712_CFG_CTRL		0x00
+#define	 BCM2712_CFG_CTRL_CD_TEST_EN	(1u << 31)
+#define	 BCM2712_CFG_CTRL_CD_TEST_LEV	(1u << 30)
+#define	BCM2712_CFG_PIN_SEL		0x44
+#define	 BCM2712_CFG_PIN_SEL_MASK	0x3
+#define	 BCM2712_CFG_PIN_SEL_SD		0x2
+
+/*
+ * A soldered device has no card detect line, so make the controller see a card
+ * all the time.
+ */
+static void
+sdhci_fdt_bcm2712_non_removable(struct sdhci_fdt_softc *sc, bool sdio)
+{
+	struct resource *res;
+	uint32_t reg;
+	int rid;
+
+	sc->quirks |= SDHCI_QUIRK_ALL_SLOTS_NON_REMOVABLE;
+
+	rid = 1;
+	res = bus_alloc_resource_any(sc->dev, SYS_RES_MEMORY, &rid, RF_ACTIVE);
+	if (res == NULL) {
+		device_printf(sc->dev, "cannot map the cfg registers\n");
+		return;
+	}
+	reg = bus_read_4(res, BCM2712_CFG_CTRL);
+	reg &= ~BCM2712_CFG_CTRL_CD_TEST_LEV;
+	reg |= BCM2712_CFG_CTRL_CD_TEST_EN;
+	bus_write_4(res, BCM2712_CFG_CTRL, reg);
+	if (sdio) {
+		reg = bus_read_4(res, BCM2712_CFG_PIN_SEL);
+		reg &= ~BCM2712_CFG_PIN_SEL_MASK;
+		reg |= BCM2712_CFG_PIN_SEL_SD;
+		bus_write_4(res, BCM2712_CFG_PIN_SEL, reg);
+	}
+	bus_release_resource(sc->dev, SYS_RES_MEMORY, rid, res);
+}
+
 static int
 sdhci_fdt_probe(device_t dev)
 {
@@ -371,7 +464,8 @@ sdhci_fdt_probe(device_t dev)
 		break;
 	case SDHCI_FDT_BCM2712:
 		device_set_desc(dev, "Broadcom BCM2712 SDHCI controller");
-		break;
+		/* Leave room for the driver sdhci_bcm2712, which can do UHS-I. */
+		return (BUS_PROBE_DEFAULT);
 	default:
 		return (ENXIO);
 	}
@@ -387,6 +481,7 @@ sdhci_fdt_attach(device_t dev)
 	int err, slots, rid, i;
 	phandle_t node;
 	pcell_t cid;
+	bool sdio;
 
 	sc->dev = dev;
 
@@ -407,6 +502,21 @@ sdhci_fdt_attach(device_t dev)
 		sc->wp_inverted = true;
 	if (OF_hasprop(node, "disable-wp"))
 		sc->wp_disabled = true;
+
+	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data ==
+	    SDHCI_FDT_BCM2712) {
+		sdio = sdhci_fdt_is_sdio(node);
+		if (OF_hasprop(node, "non-removable"))
+			sdhci_fdt_bcm2712_non_removable(sc, sdio);
+		/*
+		 * The supply of an SDIO device is left to its driver, as it
+		 * would turn on a radio without driver.
+		 */
+		if (!sdio && !sc->own_supplies) {
+			sdhci_fdt_claim_supply(dev, "vmmc-supply");
+			sdhci_fdt_claim_supply(dev, "vqmmc-supply");
+		}
+	}
 
 	/* Allocate IRQ. */
 	rid = 0;

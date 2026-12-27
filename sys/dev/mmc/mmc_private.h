@@ -64,6 +64,8 @@ struct mmc_softc {
 	uint16_t retune_paused;
 	uint8_t retune_needed;
 	uint8_t retune_ongoing;
+	uint8_t uhs_disabled;	/* UHS-I failed, stay at 3.3 V signaling */
+	uint8_t uhs_failed;	/* Failed to set up a UHS-I timing */
 	uint16_t squelched;	/* suppress reporting of (expected) errors */
 	int log_count;
 	struct timeval log_time;

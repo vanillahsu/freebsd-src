@@ -235,6 +235,7 @@ struct mmc_request {
 #define	MMC_SEND_CSD		9
 #define	MMC_SEND_CID		10
 #define	MMC_READ_DAT_UNTIL_STOP	11
+#define	SD_VOLTAGE_SWITCH	11
 #define	MMC_STOP_TRANSMISSION	12
 #define	MMC_SEND_STATUS		13
 #define	MMC_BUSTEST_R		14

@@ -44,6 +44,7 @@ struct sdhci_fdt_softc {
 	bool		wp_inverted;	/* WP pin is inverted */
 	bool		wp_disabled;	/* WP pin is not supported */
 	bool		no_18v;		/* No 1.8V support */
+	bool		own_supplies;	/* Subclass handles the supplies */
 
 	clk_t		clk_xin;	/* xin24m fixed clock */
 	clk_t		clk_ahb;	/* ahb clock */

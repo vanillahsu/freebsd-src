@@ -1560,7 +1560,8 @@ sdhci_generic_retune(device_t brdev __unused, device_t reqdev, bool reset)
 	struct sdhci_slot *slot = device_get_ivars(reqdev);
 	int err;
 
-	if (!(slot->opt & SDHCI_TUNING_ENABLED))
+	/* Tuning needs interrupts, which a crash dump does not have. */
+	if (dumping || !(slot->opt & SDHCI_TUNING_ENABLED))
 		return (0);
 
 	/* HS400 must be tuned in HS200 mode. */

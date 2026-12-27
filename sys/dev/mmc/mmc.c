@@ -188,8 +188,11 @@ static void mmc_power_up(struct mmc_softc *sc);
 static void mmc_rescan_cards(struct mmc_softc *sc);
 static int mmc_retune(device_t busdev, device_t dev, bool reset);
 static void mmc_scan(struct mmc_softc *sc);
+static bool mmc_sd_host_uhs(struct mmc_softc *sc);
 static int mmc_sd_switch(struct mmc_softc *sc, uint8_t mode, uint8_t grp,
     uint8_t value, uint8_t *res);
+static int mmc_sd_switch_vccq(struct mmc_softc *sc);
+static int mmc_sd_verify(struct mmc_softc *sc);
 static int mmc_select_card(struct mmc_softc *sc, uint16_t rca);
 static uint32_t mmc_select_vdd(struct mmc_softc *sc, uint32_t ocr);
 static int mmc_send_app_op_cond(struct mmc_softc *sc, uint32_t ocr,
@@ -340,8 +343,8 @@ mmc_acquire_bus(device_t busdev, device_t dev)
 			sc->last_rca = rca;
 			timing = mmcbr_get_timing(busdev);
 			/*
-			 * For eMMC modes, setting/updating bus width and VCCQ
-			 * only really is necessary if there actually is more
+			 * For eMMC and UHS-I modes, setting/updating bus width
+			 * and VCCQ only really is necessary if there actually is more
 			 * than one device on the bus as generally that already
 			 * had to be done by mmc_calculate_clock() or one of
 			 * its calees.  Moreover, setting the bus width anew
@@ -351,7 +354,7 @@ mmc_acquire_bus(device_t busdev, device_t dev)
 			 * we need to re-tune the host controller if devices
 			 * are actually switched, though.
 			 */
-			if (timing >= bus_timing_mmc_ddr52 &&
+			if (timing >= bus_timing_uhs_sdr12 &&
 			    sc->child_count == 1)
 				return (0);
 			/* Prepare bus width for the new card. */
@@ -733,6 +736,79 @@ mmc_sd_switch(struct mmc_softc *sc, uint8_t mode, uint8_t grp, uint8_t value,
 	return (err);
 }
 
+/*
+ * May SD cards be switched to 1.8 V signaling, as UHS-I requires?
+ */
+static bool
+mmc_sd_host_uhs(struct mmc_softc *sc)
+{
+	int host_caps;
+
+	host_caps = mmcbr_get_caps(sc->dev);
+	return ((host_caps & MMC_CAP_SD_UHS) != 0 &&
+	    (host_caps & MMC_CAP_SIGNALING_180) != 0 &&
+	    (host_caps & MMC_CAP_4_BIT_DATA) != 0 &&
+	    (host_caps & (MMC_CAP_UHS_SDR50 | MMC_CAP_UHS_DDR50 |
+	    MMC_CAP_UHS_SDR104)) != 0 &&
+	    mmcbr_get_bus_type(sc->dev) != bus_type_spi);
+}
+
+/*
+ * Switch the card and the host to 1.8 V signaling.  This follows the sequence
+ * described in "4.2.4.2 Timing to Switch Signal Voltage" of the SD physical
+ * layer specification v3.01; the bridge driver is responsible for the part
+ * after the response to CMD11.  Once this has failed, the card only responds
+ * again after a power cycle.
+ */
+static int
+mmc_sd_switch_vccq(struct mmc_softc *sc)
+{
+	uint32_t resp;
+	int err;
+
+	err = mmc_wait_for_command(sc, SD_VOLTAGE_SWITCH, 0,
+	    MMC_RSP_R1 | MMC_CMD_AC, &resp, 0);
+	if (err != MMC_ERR_NONE)
+		return (err);
+	if (R1_STATUS(resp) != 0)
+		return (MMC_ERR_FAILED);
+	mmcbr_set_vccq(sc->dev, vccq_180);
+	if (mmcbr_switch_vccq(sc->dev) != 0)
+		return (MMC_ERR_FAILED);
+	return (MMC_ERR_NONE);
+}
+
+/*
+ * Read some blocks of the selected card, which must be block addressed, in
+ * order to check that the bus works with the timing just set up.
+ */
+static int
+mmc_sd_verify(struct mmc_softc *sc)
+{
+	struct mmc_command cmd;
+	struct mmc_data data;
+	uint8_t *buf;
+	int err, i;
+
+	buf = malloc(MMC_SECTOR_SIZE, M_DEVBUF, M_WAITOK);
+	for (i = 0; i < 64; i++) {
+		memset(&cmd, 0, sizeof(cmd));
+		memset(&data, 0, sizeof(data));
+		cmd.opcode = MMC_READ_SINGLE_BLOCK;
+		cmd.arg = i;
+		cmd.flags = MMC_RSP_R1 | MMC_CMD_ADTC;
+		cmd.data = &data;
+		data.data = buf;
+		data.len = MMC_SECTOR_SIZE;
+		data.flags = MMC_DATA_READ;
+		err = mmc_wait_for_cmd(sc->dev, sc->dev, &cmd, 0);
+		if (err != MMC_ERR_NONE)
+			break;
+	}
+	free(buf, M_DEVBUF);
+	return (err);
+}
+
 static int
 mmc_set_card_bus_width(struct mmc_softc *sc, struct mmc_ivars *ivar,
     enum mmc_bus_timing timing)
@@ -903,10 +979,21 @@ mmc_set_timing(struct mmc_softc *sc, struct mmc_ivars *ivar,
 	if (mmcbr_get_mode(sc->dev) == mode_sd) {
 		switch (timing) {
 		case bus_timing_normal:
+		case bus_timing_uhs_sdr12:
 			value = SD_SWITCH_NORMAL_MODE;
 			break;
 		case bus_timing_hs:
+		case bus_timing_uhs_sdr25:
 			value = SD_SWITCH_HS_MODE;
+			break;
+		case bus_timing_uhs_sdr50:
+			value = SD_SWITCH_SDR50_MODE;
+			break;
+		case bus_timing_uhs_sdr104:
+			value = SD_SWITCH_SDR104_MODE;
+			break;
+		case bus_timing_uhs_ddr50:
+			value = SD_SWITCH_DDR50;
 			break;
 		default:
 			return (MMC_ERR_INVALID);
@@ -1397,6 +1484,7 @@ mmc_discover_cards(struct mmc_softc *sc)
 		if (mmcbr_get_ro(sc->dev))
 			ivar->read_only = 1;
 		ivar->bus_width = bus_width_1;
+		ivar->timings = ivar->vccq_120 = ivar->vccq_180 = 0;
 		setbit(&ivar->timings, bus_timing_normal);
 		ivar->mode = mmcbr_get_mode(sc->dev);
 		if (ivar->mode == mode_sd) {
@@ -1467,6 +1555,27 @@ mmc_discover_cards(struct mmc_softc *sc)
 				    SD_SWITCH_GROUP1, SD_SWITCH_NOCHANGE,
 				    switch_res);
 				if (err == MMC_ERR_NONE &&
+				    mmcbr_get_vccq(sc->dev) == vccq_180) {
+					/* The default speed now is SDR12. */
+					setbit(&ivar->timings,
+					    bus_timing_uhs_sdr12);
+					if (switch_res[13] &
+					    (1 << SD_SWITCH_HS_MODE))
+						setbit(&ivar->timings,
+						    bus_timing_uhs_sdr25);
+					if (switch_res[13] &
+					    (1 << SD_SWITCH_SDR50_MODE))
+						setbit(&ivar->timings,
+						    bus_timing_uhs_sdr50);
+					if (switch_res[13] &
+					    (1 << SD_SWITCH_SDR104_MODE))
+						setbit(&ivar->timings,
+						    bus_timing_uhs_sdr104);
+					if (switch_res[13] &
+					    (1 << SD_SWITCH_DDR50))
+						setbit(&ivar->timings,
+						    bus_timing_uhs_ddr50);
+				} else if (err == MMC_ERR_NONE &&
 				    switch_res[13] & (1 << SD_SWITCH_HS_MODE)) {
 					setbit(&ivar->timings, bus_timing_hs);
 					ivar->hs_tran_speed = SD_HS_MAX;
@@ -1720,6 +1829,7 @@ mmc_update_child_list(struct mmc_softc *sc)
 
 	if (sc->child_count == 0) {
 		free(sc->child_list, M_DEVBUF);
+		sc->child_list = NULL;
 		return;
 	}
 	for (i = j = 0; i < sc->child_count; i++) {
@@ -1796,11 +1906,14 @@ mmc_delete_cards(struct mmc_softc *sc, bool final)
 static void
 mmc_go_discovery(struct mmc_softc *sc)
 {
-	uint32_t ocr;
+	uint32_t ocr, rocr;
 	device_t dev;
 	int err;
+	bool uhs;
 
 	dev = sc->dev;
+again:
+	sc->uhs_failed = 0;
 	if (mmcbr_get_power_mode(dev) != power_on) {
 		/*
 		 * First, try SD modes
@@ -1863,8 +1976,20 @@ mmc_go_discovery(struct mmc_softc *sc)
 	 */
 	if (mmcbr_get_mode(dev) == mode_sd) {
 		err = mmc_send_if_cond(sc, 1);
-		mmc_send_app_op_cond(sc,
-		    (err ? 0 : MMC_OCR_CCS) | mmcbr_get_ocr(dev), NULL);
+		uhs = err == 0 && sc->uhs_disabled == 0 &&
+		    mmcbr_get_vccq(dev) == vccq_330 && mmc_sd_host_uhs(sc);
+		rocr = 0;
+		err = mmc_send_app_op_cond(sc, (err ? 0 : MMC_OCR_CCS) |
+		    (uhs ? MMC_OCR_S18R : 0) | mmcbr_get_ocr(dev), &rocr);
+		if (uhs && (err != MMC_ERR_NONE ||
+		    ((rocr & (MMC_OCR_CCS | MMC_OCR_S18A)) ==
+		    (MMC_OCR_CCS | MMC_OCR_S18A) &&
+		    mmc_sd_switch_vccq(sc) != MMC_ERR_NONE))) {
+			device_printf(dev,
+			    "Failed to switch the card to 1.8 V signaling\n");
+			sc->uhs_failed = 1;
+			goto uhs_failed;
+		}
 	} else
 		mmc_send_op_cond(sc, MMC_OCR_CCS | mmcbr_get_ocr(dev), NULL);
 	mmc_discover_cards(sc);
@@ -1873,6 +1998,22 @@ mmc_go_discovery(struct mmc_softc *sc)
 	mmcbr_set_bus_mode(dev, pushpull);
 	mmcbr_update_ios(dev);
 	mmc_calculate_clock(sc);
+	/* A card in 1.8 V signaling is of no use without a UHS-I timing. */
+	if (mmcbr_get_mode(dev) == mode_sd &&
+	    mmcbr_get_vccq(dev) == vccq_180 && (sc->child_count == 0 ||
+	    mmcbr_get_timing(dev) < bus_timing_uhs_sdr12))
+		sc->uhs_failed = 1;
+uhs_failed:
+	/*
+	 * A card only leaves 1.8 V signaling when its power is cycled, so
+	 * start all over again, this time without UHS-I.
+	 */
+	if (sc->uhs_failed != 0 && sc->uhs_disabled == 0) {
+		device_printf(dev, "Falling back to 3.3 V signaling\n");
+		sc->uhs_disabled = 1;
+		mmc_power_down(sc);
+		goto again;
+	}
 }
 
 static int
@@ -1884,7 +2025,7 @@ mmc_calculate_clock(struct mmc_softc *sc)
 	uint32_t dtr, max_dtr;
 	uint16_t rca;
 	enum mmc_bus_timing max_timing, timing;
-	bool changed, hs400;
+	bool changed, hs400, uhs;
 
 	dev = sc->dev;
 	max_dtr = mmcbr_get_f_max(dev);
@@ -1930,6 +2071,10 @@ mmc_calculate_clock(struct mmc_softc *sc)
 	 */
 	hs400 = max_timing == bus_timing_mmc_hs400;
 	timing = hs400 == true ? bus_timing_mmc_hs200 : max_timing;
+	uhs = timing >= bus_timing_uhs_sdr12 && timing <= bus_timing_uhs_sdr104;
+	/* Cleared again once the only card on the bus is set up. */
+	if (uhs)
+		sc->uhs_failed = 1;
 	for (i = 0; i < sc->child_count; i++) {
 		ivar = device_get_ivars(sc->child_list[i]);
 		if ((ivar->timings & ~(1 << bus_timing_normal)) == 0)
@@ -1953,6 +2098,19 @@ mmc_calculate_clock(struct mmc_softc *sc)
 
 		if (timing == bus_timing_mmc_hs200) {	/* includes HS400 */
 			/* Set bus width (required for initial tuning). */
+			if (mmc_set_card_bus_width(sc, ivar, timing) !=
+			    MMC_ERR_NONE) {
+				device_printf(dev, "Card at relative address "
+				    "%d failed to set bus width\n", rca);
+				continue;
+			}
+			mmcbr_set_bus_width(dev, ivar->bus_width);
+			mmcbr_update_ios(dev);
+		} else if (uhs) {
+			/*
+			 * UHS-I beyond SDR25 only works with 4 data lines, and
+			 * the tuning block is transferred on all of them.
+			 */
 			if (mmc_set_card_bus_width(sc, ivar, timing) !=
 			    MMC_ERR_NONE) {
 				device_printf(dev, "Card at relative address "
@@ -2011,7 +2169,7 @@ clock:
 		 */
 		if (timing <= bus_timing_uhs_sdr25 ||
 		    timing == bus_timing_mmc_ddr52)
-			goto power_class;
+			goto verify;
 
 		if (mmcbr_tune(dev, hs400) != 0) {
 			device_printf(dev, "Card at relative address %d "
@@ -2025,6 +2183,17 @@ clock:
 			    "failed to set %s timing\n", rca,
 			    mmc_timing_to_string(max_timing));
 			continue;
+		}
+
+verify:
+		if (uhs) {
+			if (mmc_sd_verify(sc) != MMC_ERR_NONE) {
+				device_printf(dev, "Card at relative address "
+				    "%d failed to read with %s timing\n", rca,
+				    mmc_timing_to_string(timing));
+				continue;
+			}
+			sc->uhs_failed = 0;
 		}
 
 power_class:
