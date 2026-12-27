@@ -1,0 +1,46 @@
+rpibt: userland for the Bluetooth radio of the Raspberry Pi 5 (CYW43455, on a
+UART)
+
+Origin
+	https://github.com/spagu/freebsd-rpi-drivers,
+	commit fd82f267143596ead90a2985a34438abae93ecaf, BSD-2-Clause.
+	Files from drivers/bluetooth: lib/, tools/ and man/, here in one
+	directory, and rc.d/rpibt, here libexec/rc/rc.d/rpibt.
+	h4frame.[ch] and ng_h4.h come from sys/netgraph/bluetooth/drivers/h4.
+	Left out: rpibtatt, the test scripts, the host tests, everything for
+	other boards.  Paths in comments such as docs/ and tools/ mean that
+	repository.
+
+Local changes
+	Raspberry Pi 5 with the device tree only:
+	- No mini UART (auxmu.c), no firmware expander (btgpio.c), no RTS pin,
+	  no patch files of other radios.
+	- rpibtpower.c: options -H, -I, -L, -R and -r are gone, -t is required to
+	  power up and always means what -t -L did; the level is preset.
+	- btboard.c: sysctl(3) and openfirm(4) instead of popen(3) of programs
+	  found on PATH.
+	- rpibtfw -a auto replaces -S auto: local-bd-address of the device tree
+	  first, then the serial number.
+	- rc.d/rpibt: rewritten for one board.  It finds the UART and the GPIO
+	  controller, has no default for them, and removes stale nodes.
+	Fixes:
+	- rpibtattach turns RTS/CTS flow control on for the link, -N keeps it
+	  off (rpibt_flow in rc.conf).
+	- rpibtfw sends the first HCI_Reset again once if it gets no answer.
+	- The wait after Launch RAM is 500 ms (was 250).
+	- Errors say why: errno survives, patch file errors name the file.
+	- No format string that is not a literal.
+	- New default directory /boot/firmware/rpibt, programs in /usr/sbin.
+
+Use
+	See rpibt(8).  The patch file BCM4345C0.hcd is not part of this tree.
+
+Update
+	Diff the origin commit against the new one and apply that here; compare
+	h4frame.[ch] and ng_h4.h with the kernel's copy as well.
+	ng_h4.c has one local change there: NG_NODE_FORCE_WRITER(), without
+	which packets are sent out of order.
+
+State
+	Loading the patch file, an inquiry and an LE scan were tested on a
+	Raspberry Pi 5.  Connections and pairing were not.

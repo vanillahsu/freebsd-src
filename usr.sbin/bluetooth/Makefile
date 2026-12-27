@@ -22,5 +22,9 @@ SUBDIR+=	iwmbtfw
 SUBDIR+=	rtlbtfw
 .endif
 
+.if ${MACHINE_ARCH} == "aarch64"
+SUBDIR+=	rpibt
+.endif
+
 .include <bsd.subdir.mk>
 

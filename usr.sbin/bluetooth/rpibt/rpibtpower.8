@@ -1,0 +1,123 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026 The freebsd-rpi-bt authors
+.\"
+.Dd December 25, 2026
+.Dt RPIBTPOWER 8
+.Os
+.Sh NAME
+.Nm rpibtpower
+.Nd switch the power line of the on-board Bluetooth radio
+.Sh SYNOPSIS
+.Nm
+.Fl f Ar gpioDevice
+.Fl p Ar pin
+.Fl t Ar tty
+.Op Fl w Ar ms
+.Cm on | cycle
+.Nm
+.Fl f Ar gpioDevice
+.Fl p Ar pin
+.Cm off | status
+.Sh DESCRIPTION
+The
+.Nm
+utility drives the line that takes the radio out of reset.
+The line is active high: high is on.
+It uses
+.Xr gpio 3
+on a GPIO controller device such as
+.Pa /dev/gpioc1 .
+.Pp
+The commands are:
+.Bl -tag -width ".Cm status"
+.It Cm on
+Hold RTS of
+.Ar tty
+inactive, drive the power line high, wait the settle time, assert RTS and
+keep the tty open for another half second.
+The radio answers only if RTS was inactive while it powered up, and closing a
+tty drops RTS.
+.It Cm off
+Drive the power line low.
+It is left an output driven low: that is the only state
+.Nm
+treats as off.
+.It Cm cycle
+Drive the line low, wait 100 ms, then do what
+.Cm on
+does.
+.It Cm status
+Print the level of the power line, 0 or 1.
+If the pin is not configured as an output,
+.Nm
+also prints a warning on standard error and exits 1: the radio's state is
+then undefined, and
+.Cm off
+makes it defined again.
+.Cm status
+drives nothing.
+.El
+.Pp
+The options are:
+.Bl -tag -width ".Fl f Ar gpioDevice"
+.It Fl f Ar gpioDevice
+GPIO controller device of the power line.
+Required.
+.It Fl p Ar pin
+Pin number of the power line on that controller, a decimal number from 0
+to 4095.
+Required.
+.It Fl t Ar tty
+The tty the radio is on, whose RTS line is driven.
+Required by
+.Cm on
+and
+.Cm cycle .
+.It Fl w Ar ms
+The settle time after the power line goes high, in milliseconds, 0 to 10000.
+The default is 150.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Cm status
+exits 1 when the power line is not an output.
+The error codes are those of
+.Xr sysexits 3 :
+.Dv EX_USAGE
+for a bad option or pin number,
+.Dv EX_OSERR
+when the controller cannot be opened,
+.Dv EX_IOERR
+when the pin or RTS cannot be driven or read.
+A failure names its stage on standard error.
+When
+.Cm on
+or
+.Cm cycle
+fails, the line may be left high; use
+.Cm off .
+.Sh EXAMPLES
+On a Raspberry Pi 5 the line is pin 29 of the controller whose
+.Va dev.gpio.N.%pnpinfo
+has the name
+.Li gpio@7d508500 ,
+here
+.Pa /dev/gpioc1 :
+.Bd -literal -offset indent
+rpibtpower -f /dev/gpioc1 -p 29 -t /dev/cuau1 cycle
+.Ed
+.Sh SEE ALSO
+.Xr gpio 3 ,
+.Xr gpioctl 8 ,
+.Xr rpibt 8 ,
+.Xr rpibtfw 8
+.Sh CAVEATS
+Neither the controller nor the pin has a default, and
+.Nm
+does not check them.
+The numbers N of
+.Pa /dev/gpiocN
+follow the order in which the controllers attach.
+A wrong controller or pin switches something else, for example pin 42 of the
+RP1 the power of the USB ports.

@@ -121,6 +121,9 @@ BLUETOOTH=	bluetooth \
 		rfcomm_pppd_server \
 		sdpd \
 		ubthidhci
+.if ${MACHINE} == "arm64"
+BLUETOOTH+=	rpibt
+.endif
 
 CONFGROUPS.${MK_BOOTPARAMD}+=	BOOTPARAMD
 BOOTPARAMD=	bootparams

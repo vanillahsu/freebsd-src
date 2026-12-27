@@ -1,0 +1,152 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026 The freebsd-rpi-bt authors
+.\"
+.Dd December 25, 2026
+.Dt RPIBT 8
+.Os
+.Sh NAME
+.Nm rpibt
+.Nd bring up the on-board Bluetooth radio of a Raspberry Pi 5
+.Sh SYNOPSIS
+.Nm service rpibt
+.Cm start | stop | status
+.Sh DESCRIPTION
+The
+.Nm
+rc script first finds the UART of the radio and the GPIO controller of its
+power line, and refuses to touch anything if the board is not a Raspberry Pi 5
+or if one of them is missing.
+It removes the netgraph nodes of a link that died without
+.Cm stop ,
+then it runs four stages in order:
+.Bl -tag -width ".Cm attach"
+.It Cm power
+power cycle the radio with
+.Xr rpibtpower 8 .
+.It Cm patch
+load the patch file with
+.Xr rpibtfw 8 .
+This takes several seconds.
+.It Cm attach
+hook the tty to netgraph with
+.Xr rpibtattach 8 ,
+which loads
+.Xr ng_tty 4
+and the
+.Pa ng_h4
+module and keeps running in the background.
+.It Cm stack
+run
+.Dq service bluetooth onestart
+for the node.
+.El
+.Pp
+The first failure undoes the stages that ran and drives the power line low.
+.Cm stop
+does the same.
+.Pp
+The patch file
+.Pa BCM4345C0.hcd
+is not part of the base system.
+.Pp
+The
+.Xr rc.conf 5
+variables are:
+.Bl -tag -width indent
+.It Va rpibt_enable
+Set to
+.Dq YES
+to start at boot.
+The default is
+.Dq NO .
+.It Va rpibt_speed
+Speed of the UART after the patch is loaded.
+The default is 3000000; 115200 means no change of speed.
+.It Va rpibt_firmware_dir
+Directory of the patch file.
+The default is
+.Pa /boot/firmware/rpibt .
+.It Va rpibt_firmware_file
+One patch file instead of the directory.
+.It Va rpibt_bdaddr
+The Bluetooth address to write, or
+.Dq auto ,
+the default: see
+.Fl a
+in
+.Xr rpibtfw 8 .
+.It Va rpibt_node
+Name of the netgraph node,
+.Li ubt Ns Ar unit .
+The default is
+.Li ubt8 .
+.It Va rpibt_flow
+Set to
+.Dq NO
+to run the link without RTS/CTS flow control, in case that nothing is sent
+with it.
+Lower
+.Va rpibt_speed
+as well then.
+The default is
+.Dq YES .
+.It Va rpibt_stack
+Set to
+.Dq NO
+to stop after the stage
+.Cm attach .
+The default is
+.Dq YES .
+.It Va rpibt_tty
+The tty of the radio.
+By default
+.Pa /dev/cuauN
+of the only UART N whose
+.Va dev.uart.N.%pnpinfo
+has
+.Li compat=brcm,bcm7271-uart .
+.It Va rpibt_gpio_device
+The GPIO controller of the power line.
+By default
+.Pa /dev/gpiocN
+of the controller with the name
+.Li gpio@7d508500 .
+.It Va rpibt_power_pin
+Pin of the power line on that controller.
+The default is 29.
+.El
+.Sh FILES
+.Bl -tag -width ".Pa /boot/firmware/rpibt/BCM4345C0.hcd" -compact
+.It Pa /boot/firmware/rpibt/BCM4345C0.hcd
+patch file
+.It Pa /etc/bluetooth/ubt8.conf
+settings of the Bluetooth stack for the node
+.It Pa /var/run/rpibt.pid
+process id of
+.Xr rpibtattach 8
+.El
+.Sh SEE ALSO
+.Xr ng_hci 4 ,
+.Xr ng_tty 4 ,
+.Xr rc.conf 5 ,
+.Xr hccontrol 8 ,
+.Xr rpibtattach 8 ,
+.Xr rpibtfw 8 ,
+.Xr rpibtpower 8 ,
+.Xr rpibtprobe 8
+.Sh CAVEATS
+Do not set
+.Va rpibt_gpio_device
+or
+.Va rpibt_power_pin
+without need: they are used unchecked, and the same pin of another controller
+is a different line, such as the power of the USB ports.
+.Sh SECURITY CONSIDERATIONS
+The Bluetooth stack starts a node connectable and without authentication.
+To change that, set
+.Li connectable
+or
+.Li authentication_enable
+in
+.Pa /etc/bluetooth/ubt8.conf .
