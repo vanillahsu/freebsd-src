@@ -87,8 +87,11 @@
 #define	V3D_TIMEOUT		(100 * SBT_1MS)
 #define	V3D_TEST_TIMEOUT	(500 * SBT_1MS)
 #define	V3D_RESET_DELAY		10	/* us */
+#define	V3D_CLOCK_LOWEST	1000000	/* Hz */
+#define	V3D_CLOCK_TRIES		20
 /* Lets a video console draw the message before the system may hang. */
-#define	V3D_STEP_DELAY		(50 * SBT_1MS)
+#define	V3D_STEP_DELAY		50	/* ms */
+#define	V3D_STEP_DELAY_MAX	10000	/* ms */
 
 /* MMU faults after which their interrupts are masked until the next reset */
 #define	V3D_MAX_FAULTS		1000
@@ -244,7 +247,6 @@ struct v3d_softc {
 	bool			worker_stop;
 	enum v3d_state		state;
 	struct resource		*res[V3D_NBLOCKS];
-	bool			clock_on;
 	bool			was_reset; /* The driver released the reset */
 	bool			sms_ok;	/* The SMS registers respond */
 	struct v3d_ident	ident;
@@ -315,6 +317,10 @@ static u_int v3d_render_mem = 0;
 SYSCTL_UINT(_hw_v3d, OID_AUTO, render_mem, CTLFLAG_RDTUN, &v3d_render_mem, 0,
     "Limit of the memory for the render node (MB), 0 = half of the memory");
 
+static u_int v3d_step_delay = V3D_STEP_DELAY;
+SYSCTL_UINT(_hw_v3d, OID_AUTO, step_delay, CTLFLAG_RDTUN, &v3d_step_delay, 0,
+    "Pause before each step of the power-up and the power-down (ms)");
+
 /* The accesses are not inlined, so that a debugger can trace them. */
 static uint32_t __noinline
 v3d_read(struct v3d_softc *sc, enum v3d_block block, bus_size_t reg)
@@ -380,7 +386,8 @@ static void
 v3d_step(struct v3d_softc *sc, const char *step)
 {
 	device_printf(sc->dev, "%s\n", step);
-	pause_sbt("v3dst", V3D_STEP_DELAY, 0, 0);
+	pause_sbt("v3dst", MIN(v3d_step_delay, V3D_STEP_DELAY_MAX) * SBT_1MS,
+	    0, 0);
 }
 
 /*
@@ -415,12 +422,65 @@ v3d_clock_prop(uint32_t tag, uint32_t *val)
 	return (error);
 }
 
-static void
-v3d_clock_min(struct v3d_softc *sc)
+/*
+ * The clock is trusted to run without a firmware device (ENXIO), or if the
+ * request is rejected (EIO).  Firmware that does not answer is an error.
+ */
+static int
+v3d_clock_runs(struct v3d_softc *sc, bool *runs)
 {
 	uint32_t rate;
 	int error;
 
+	*runs = true;
+	rate = 0;
+	error = v3d_clock_prop(BCM2835_FIRMWARE_TAG_GET_CLOCK_MEASURED, &rate);
+	if (error != 0) {
+		device_printf(sc->dev, "cannot measure the clock: %d\n", error);
+		return (error == EIO || error == ENXIO ? 0 : error);
+	}
+	device_printf(sc->dev, "clock: %u Hz\n", rate);
+	*runs = rate >= V3D_CLOCK_LOWEST;
+	return (0);
+}
+
+/*
+ * An access to a register without a clock may stop the whole system.  A clock
+ * that runs is left alone.  It is never turned off, as the V3D keeps its power.
+ */
+static int
+v3d_clock_start(struct v3d_softc *sc)
+{
+	uint32_t rate, state;
+	int error, i;
+	bool runs;
+
+	v3d_step(sc, "power-up: reading the clock state");
+	state = 0;
+	error = v3d_clock_prop(BCM2835_FIRMWARE_TAG_GET_CLOCK_STATE, &state);
+	if (error != 0) {
+		device_printf(sc->dev, "cannot read the clock state: %d\n",
+		    error);
+		if (error != EIO && error != ENXIO)
+			return (error);
+		state = BCM2835_FIRMWARE_CLOCK_STATE_ON;
+	} else
+		device_printf(sc->dev, "clock state: %#x\n", state);
+	v3d_step(sc, "power-up: measuring the clock");
+	error = v3d_clock_runs(sc, &runs);
+	if (error != 0)
+		return (error);
+	if (runs && (state & BCM2835_FIRMWARE_CLOCK_STATE_ON) != 0)
+		return (0);
+
+	v3d_step(sc, "power-up: turning on the clock");
+	state = BCM2835_FIRMWARE_CLOCK_STATE_ON;
+	error = v3d_clock_prop(BCM2835_FIRMWARE_TAG_SET_CLOCK_STATE, &state);
+	if (error != 0)
+		device_printf(sc->dev, "cannot turn on the clock: %d\n",
+		    error);
+
+	v3d_step(sc, "power-up: setting the minimum clock rate");
 	rate = 0;
 	error = v3d_clock_prop(BCM2835_FIRMWARE_TAG_GET_MIN_CLOCK_RATE, &rate);
 	if (error == 0 && rate == 0)
@@ -431,24 +491,15 @@ v3d_clock_min(struct v3d_softc *sc)
 	if (error != 0)
 		device_printf(sc->dev, "cannot set the minimum clock rate: "
 		    "%d\n", error);
-}
 
-/* Some firmware does not gate the clock at all, so a refusal is no error. */
-static void
-v3d_clock_set(struct v3d_softc *sc, bool on)
-{
-	uint32_t state;
-	int error;
-
-	state = on ? BCM2835_FIRMWARE_CLOCK_STATE_ON : 0;
-	error = v3d_clock_prop(BCM2835_FIRMWARE_TAG_SET_CLOCK_STATE, &state);
-	if (error != 0)
-		device_printf(sc->dev, "cannot turn the clock %s: %d\n",
-		    on ? "on" : "off", error);
-	else if (on && (state & BCM2835_FIRMWARE_CLOCK_STATE_ON) == 0)
-		device_printf(sc->dev, "the clock stays off: state %#x\n",
-		    state);
-	sc->clock_on = on;
+	for (i = 0; i < V3D_CLOCK_TRIES; i++) {
+		error = v3d_clock_runs(sc, &runs);
+		if (error != 0 || runs)
+			return (error);
+		pause_sbt("v3dclk", 10 * SBT_1MS, 0, 0);
+	}
+	device_printf(sc->dev, "the clock does not run\n");
+	return (ENXIO);
 }
 
 /*
@@ -474,9 +525,9 @@ v3d_power_on(struct v3d_softc *sc)
 		return (error);
 	}
 
-	v3d_step(sc, "power-up: clock");
-	v3d_clock_set(sc, true);
-	v3d_clock_min(sc);
+	error = v3d_clock_start(sc);
+	if (error != 0)
+		return (error);
 
 	/* The firmware may have left it running, so never assert the reset. */
 	if ((val & BCM2712_PM_GRAFX_V3DRSTN) == 0) {
@@ -494,41 +545,44 @@ v3d_power_on(struct v3d_softc *sc)
 		error = v3d_peek(sc, V3D_SMS, V3D_SMS_REE_CS, &ree);
 	if (error != 0)
 		return (error);
-	sc->sms_ok = true;
 	device_printf(sc->dev, "SMS state: TEE %#x, REE %#x\n", tee, ree);
-
-	v3d_step(sc, "power-up: SMS power");
-	v3d_write(sc, V3D_SMS, V3D_SMS_TEE_CS, V3D_SMS_CS_CLR_POWER_OFF);
-	error = v3d_wait(sc, V3D_SMS, V3D_SMS_TEE_CS, V3D_SMS_CS_STATE,
-	    V3D_SMS_IDLE, true);
-	if (error != 0)
-		return (error);
+	/* See v3d_power_off(). */
+	if ((tee & V3D_SMS_CS_STATE) != V3D_SMS_IDLE) {
+		device_printf(sc->dev, "powered off by an older driver, "
+		    "turn the board off and on\n");
+		return (ENXIO);
+	}
+	sc->sms_ok = true;
 
 	v3d_step(sc, "power-up: SMS reset");
 	return (v3d_sms_reset(sc));
 }
 
-/* The clock keeps running, at the minimum rate. */
+/*
+ * This leaves the V3D as the firmware does: with power and a clock, but idle
+ * after a reset, so that it does not access the memory.  It is not powered off
+ * through the SMS: after the GPU had drawn, the board often hung completely
+ * when it was powered up again.
+ */
 static int
 v3d_power_off(struct v3d_softc *sc)
 {
 	int error;
 
-	error = 0;
-	if (sc->sms_ok) {
-		v3d_write(sc, V3D_SMS, V3D_SMS_TEE_CS, V3D_SMS_CS_POWER_OFF);
-		error = v3d_wait(sc, V3D_SMS, V3D_SMS_TEE_CS, V3D_SMS_CS_STATE,
-		    V3D_SMS_POWER_OFF, true);
-		sc->sms_ok = false;
+	if (!sc->sms_ok && !sc->was_reset)
+		return (0);
+	v3d_step(sc, "power-down: reset");
+	/* The reset by the power manager works whatever the SMS does. */
+	if (sc->sms_ok)
+		(void)v3d_sms_reset(sc);
+	sc->sms_ok = false;
+	error = bcm2712_pm_v3d_set(false);
+	if (error == 0 && !sc->was_reset) {
+		DELAY(V3D_RESET_DELAY);
+		error = bcm2712_pm_v3d_set(true);
+		DELAY(V3D_RESET_DELAY);
 	}
-	if (sc->was_reset) {
-		/* It cannot access the memory any more, whatever its state. */
-		if (bcm2712_pm_v3d_set(false) == 0)
-			error = 0;
-		sc->was_reset = false;
-	}
-	if (sc->clock_on)
-		v3d_clock_min(sc);
+	sc->was_reset = false;
 	return (error);
 }
 
@@ -997,10 +1051,12 @@ v3d_start(struct v3d_softc *sc)
 		error = v3d_mmu_alloc(sc);
 	if (error != 0)
 		goto fail;
-	v3d_step(sc, "power-up: interrupts and MMU");
+	v3d_step(sc, "power-up: interrupts");
 	error = v3d_irq_setup(sc);
-	if (error == 0)
+	if (error == 0) {
+		v3d_step(sc, "power-up: MMU");
 		error = v3d_hw_init(sc);
+	}
 	if (error != 0)
 		goto fail;
 	sc->state = V3D_READY;
@@ -3531,16 +3587,18 @@ v3d_detach(device_t dev)
 
 	sx_xlock(&sc->lock);
 	if (sc->state == V3D_READY) {
+		device_printf(sc->dev, "%u jobs, %u failed, %u resets\n",
+		    sc->jobs, sc->failed_jobs, sc->resets);
+		v3d_step(sc, "power-down: caches");
 		v3d_irq_disable(sc);
 		(void)v3d_cache_clean(sc);
 		/* No more accesses to the memory. */
+		v3d_step(sc, "power-down: memory accesses");
 		v3d_write(sc, V3D_HUB, V3D_GMP_CFG, V3D_GMP_CFG_STOP_REQ);
 		(void)v3d_wait(sc, V3D_HUB, V3D_GMP_STATUS,
 		    V3D_GMP_STATUS_BUSY, 0, true);
 		v3d_stop(sc, V3D_DISABLED);
 	}
-	if (sc->clock_on)
-		v3d_clock_set(sc, false);
 	sx_xunlock(&sc->lock);
 
 	mtx_destroy(&sc->irq_mtx);

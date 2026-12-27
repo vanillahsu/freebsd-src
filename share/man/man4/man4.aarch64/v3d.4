@@ -54,8 +54,8 @@ It only reports what the power manager and the firmware know about it.
 It powers up the GPU if the tunable
 .Va hw.v3d.enable
 is set to 1 when the driver attaches.
-A message precedes each step of the power-up, so that the last message on the
-console shows where the system stopped if it hangs.
+A message precedes each step of the power-up and the power-down, so that the
+last message on the console shows where the system stopped if it hangs.
 .Pp
 The node of the GPU is disabled in the device trees of the firmware.
 The driver ignores this, and no overlay is needed.
@@ -82,6 +82,11 @@ The default is 0.
 Limit of the memory that all files of the render node together can allocate, in
 MB.
 The default of 0 stands for half of the memory of the system.
+.It Va hw.v3d.step_delay
+Pause before each step of the power-up and the power-down, in milliseconds.
+A long pause lets the message about the step reach a remote console before the
+system may hang.
+The default is 50.
 .El
 .Sh SYSCTL VARIABLES
 .Bl -tag -width "dev.v3d.0.core_interrupts"
@@ -295,8 +300,11 @@ The first access to the GPU may cause a panic or a hang if the power-up is not
 complete.
 Load the module by hand with the file systems synchronized and, if possible, a
 serial console attached.
-A complete hang of the board around the loading of the module was seen once,
-with an unknown cause.
-The module should not be loaded automatically at boot until it is found.
+Older versions of the driver powered off the GPU when the module was unloaded,
+and the board often hung completely when the GPU was powered up again.
+This version resets the GPU and leaves it powered.
+If the GPU was powered off by an older version, the driver refuses to use it
+until the board has been turned off and on.
 .Pp
-Sharing of buffers has only been tested in a virtual machine.
+Sharing of buffers has only been tested with
+.Xr rpi_kms 4 .
