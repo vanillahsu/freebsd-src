@@ -1,0 +1,41 @@
+cywfm: Wi-Fi of the Raspberry Pi 5 (CYW43455, a FullMAC chip on SDIO)
+
+Origin
+	https://github.com/spagu/freebsd-rpi-drivers, version 1.0.0,
+	commit fd82f267143596ead90a2985a34438abae93ecaf, BSD-2-Clause.
+	Files from drivers/wifi/driver, and rpi_* from common/.
+	Left out: cywfm_sdiob.c and cywfm_sdiob_cam.c.  Paths in comments such as
+	docs/ and tools/ mean that repository.
+
+Local changes
+	Upstream runs on the Raspberry Pi 5 with ACPI only.  Here it runs with
+	the device tree, on sdhci_fdt(4):
+	- cywfm_power.c (new): finds the controller by its node, takes the MAC
+	  address from local-mac-address, and switches WL_ON with vmmc-supply.
+	- sys/dev/sdhci/sdhci_fdt.c sets the BCM2712 card detect and pin select,
+	  sys/arm64/broadcom/bcm2712/bcm2712_pinctrl.c knows the sd2 pins.
+	Fixes for faults found in review:
+	- A failed function 2 transfer drops the rest of its frame.
+	- A request is waited for longer than sdhci(4) needs to time out.
+	- The MMC bus cannot be detached while the driver uses it.
+	- Join: results that come before net80211 is in AUTH, loss of the link
+	  before RUN, a refused join, the link down of the old association, and
+	  an association from RUN.
+	- A station sends only EAPOL until its pairwise key is in the chip.
+	- A join without an answer is sent again by the firmware
+	  (hw.cywfm.join_fw_retry) and by the driver (hw.cywfm.join_tries).
+
+Use
+	Start it from rc.conf(5) with kld_list="cywfm", not from loader.conf(5):
+	the chip is set up when the module is loaded, which needs a running
+	system and the firmware files.  They are not part of this tree:
+	/boot/firmware/brcmfmac43455-sdio.bin, .clm_blob and .txt.
+
+Update
+	Diff the origin commit against the new one and apply that here; compare
+	the list of files with sys/modules/cywfm/Makefile.
+
+State
+	Station mode was tested on a Raspberry Pi 5 with the device tree, on
+	2.4 and 5 GHz.  The fixes for rare faults were tested with a register
+	model only.

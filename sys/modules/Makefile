@@ -97,6 +97,7 @@ SUBDIR=	\
 	ctl \
 	${_cxgb} \
 	${_cxgbe} \
+	${_cywfm} \
 	dc \
 	dcons \
 	dcons_crom \
@@ -706,6 +707,7 @@ _mpi3mr=mpi3mr
 .if ${MACHINE_CPUARCH} == "aarch64"
 _genet=		genet
 .if !empty(OPT_FDT)
+_cywfm=		cywfm
 _rpi_kms=	rpi_kms
 _v3d=		v3d
 .endif
