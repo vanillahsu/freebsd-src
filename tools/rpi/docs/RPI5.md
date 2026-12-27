@@ -1,0 +1,519 @@
+# FreeBSD-CURRENT on Raspberry Pi 5:維護說明
+
+基準:FreeBSD `main` 加上這個分支(`rpi5-support`)的修改,用 `git log --first-parent` 與 `git merge-base HEAD origin/main` 查看。文中的指令都在 `tools/rpi/` 執行,檔案放哪裡見 [README.md](../README.md);路徑開頭的 `src/` 是這個 repository 的根目錄。
+
+## 實機測試結果
+
+2026-12-25,Pi 5 Model B Rev 1.1(16 GB),`RPI5` 核心、預設設定。沒有列出的項目都只經過編譯、閱讀審查,以及 QEMU 加暫存器模型的測試。
+
+| 項目 | 結果 |
+|---|---|
+| 從 SD 卡開機、HDMI 主控台、USB 鍵盤 | 可用 |
+| SD 卡讀取 | 22.4 MB/s(50 MHz、4 位元) |
+| 外接 PCIe | 以 Gen 3 x1 列舉出 Hailo-8;沒有它的驅動,資料傳輸未測 |
+| 板載 Wi-Fi(`cywfm`) | 可連上基地台與 SSH;傳送 50 MB 為 5.5 MB/s(匯流排 25 MHz);5 GHz 調整設定後接收 14.0、傳送 13.1 MB/s,兩個方向各傳 4 GB 內容正確(見「傳輸速度」) |
+| 板載藍牙(`rpibt`) | 韌體可載入,BLE 掃描 20 筆結果、12 個不同位址;一般搜尋 13 秒找到手機(預設的 6 秒三次都沒找到);連線與配對未測 |
+| GPU 啟動測試(`v3d`) | V3D 7.1.10 可啟動,自我測試 6 次全部通過(MMU、hub 中斷、重設與恢復);GPU 核心執行運算小程式並讀寫記憶體,3 輪共 9 個工作全部正確;繪圖部分以顏色填滿影像,3 輪共 9 張全部正確;用 shader 畫三角形,3 輪共 30 張全部正確。給程式用的 `/dev/v3d0` 通過全部測試(隔離、逾時、14 次 MMU 錯誤與 15 次重設後仍正常) |
+| HDMI 音訊(`bcm2712_hdmi_audio`) | 修正時脈檢查後(韌體回報 HDMI 時脈頻率為 0,改用量測值 648 MHz),HDMI1 建立 `pcm0`;接 1080p60 螢幕,由 PLL 算出 148.5 MHz。HDMI0 沒接螢幕,不建立裝置。播放 440 Hz 單音聲音乾淨,N/CTS 6144/148500,underrun 與 DMA 錯誤都是 0 |
+| CPU 頻率、溫度、風扇、供電 | 4 核心滿載 90 秒時風扇變快;測試後為 56 °C、第 2 級、5010 rpm,CPU 實測 2400 MHz,開機以來沒有欠壓或降頻 |
+| PMIC 感測器(`rpi_pmic`) | 可用:5 V 輸入 5126 mV、核心 749 mV/616 mA、量測到的各路合計約 2.5 W。這片板子的韌體不支援二進位查詢 `0x0003009f`,由文字查詢 `pmic_read_adc` 取得,所以沒有溫度 |
+| 電源鍵(`gpiokeys`) | `hw.gpiokeys.poweroff=1` 時短按可正常關機,再按可開機,檔案系統正常卸載 |
+| RTC(`rpi_rtc`) | 關機期間(未拔電源)時間正確;`wakealarm` 設定後關機,核心在鬧鐘時間後約 30 秒啟動 |
+| watchdog(`bcmwd`) | `watchdog -t 20` 不餵食後板子重新開機,檔案系統乾淨(先改為唯讀);重設所花的秒數沒有記錄 |
+| bhyve 虛擬機(`vgic_v2`) | 可用:小型 FreeBSD 虛擬機以 1 個和 4 個 vCPU 開機、讀磁碟、關機,`vmm` 可正常載入與卸載;專門的中斷測試全部通過(核心 `kernel.vmm`,2026-12-25 22:47 編譯)。虛擬機網路、一般的完整系統與長時間執行未測 |
+| GPIO、PWM、ADC、亂數 | 驅動已載入,多數功能未逐一測試 |
+| 有線網路 | 驅動已載入,未接線測試 |
+| 新映像 `rpi5.img`(2026-12-26) | `RPI5` 與 `RPI5-NODEBUG` 兩個核心都能開機,`rpi5-check.sh -t` 沒有 FAIL;開機後自動連上 Wi-Fi;HDMI 音訊聲音乾淨(`RPI5`);映像內建的 `bhyve` 通過 3 輪測試(`RPI5-NODEBUG`,1 和 4 個 vCPU) |
+
+## 建置
+
+在 macOS 上,於 `tools/rpi/` 執行;第一次請先執行 `./setup.sh`:
+
+```sh
+./build-kernel.sh RPI5            # 保留除錯檢查,第一次開機用這個
+./build-kernel.sh RPI5-NODEBUG    # 平常使用,速度較快
+```
+
+`RPI5` 是 GENERIC 加上電源鍵(`gpiokeys`)、SPI 的使用者介面(`spigen`)、HDMI 音訊與相機的驅動。GPU 的驅動 `v3d` 是模組,不會自動載入。
+
+腳本會略過 `iwlwifi` 與 `rtw89` 兩個 PCIe 無線網卡模組,因為 Xcode 的 clang 還不支援它們用到的語法。要編譯它們,請在 FreeBSD 上建置。
+
+## 製作 SD 卡映像
+
+不需要 root,也不需要另一台 FreeBSD:
+
+```sh
+./build-kernel.sh RPI5
+./build-kernel.sh RPI5-NODEBUG
+./build-world.sh                  # 使用者空間,約 10 分鐘,之後會快很多
+./build-image.sh -k ~/.ssh/id_ed25519.pub
+```
+
+(Pi 4 與 CM4 用 `./build-image.sh -B rpi4`,見 [RPI4.md](RPI4.md)。)
+
+產生 `rpi5.img`。兩個核心都會裝進去,預設用 `RPI5`,可在開機選單的 Kernel 項目切換到 `kernel.RPI5-NODEBUG`;想改預設值用 `-K RPI5-NODEBUG`。
+
+在 Pi 5 上開機需要 `boot-rpi5/` 裡的檔案,已從 FreeBSD 套件 `u-boot-rpi-arm64` 2026.10_2 與 `rpi-firmware` 1.20260521 取出(來源與雜湊見 `boot-rpi5/README.txt`):
+
+| 檔案 | 用途 |
+|---|---|
+| `u-boot.bin` | 韌體載入它,它再載入 FreeBSD |
+| `bcm2712-rpi-5-b.dtb`、`bcm2712d0-rpi-5-b.dtb` | 裝置樹 |
+| `overlays/bcm2712d0.dtbo` | 較新的 D0 板子需要,否則除錯序列埠等設定不正確 |
+| `overlays/imx219.dtbo` | Camera Module 2,在 `config.txt` 啟用後才會用到 |
+
+缺少這些檔案時腳本會警告,做出來的映像只能在 QEMU 開機。
+
+- **登入:** 主控台用 `root`,沒有密碼。第一次登入後請用 `passwd` 設定。
+- **SSH:** 只有用 `-k` 加入公開金鑰時才會啟用。使用者是 `freebsd`,只能用金鑰登入,再用 `su` 取得 root。
+- **第一次開機**會把根目錄擴展到整張卡;卡大於 15 GB 時會自動建立 swap。
+- 映像不含編譯器與測試程式。需要編譯器時用 `FULL=1 ./build-world.sh` 重建,時間會長很多(未測試)。
+
+寫入 SD 卡(**會清除整張卡**,請先用 `diskutil list` 確認編號,把 `N` 換掉):
+
+```sh
+diskutil unmountDisk /dev/diskN
+sudo dd if=rpi5.img of=/dev/rdiskN bs=4m
+```
+
+映像含有你的帳號名稱與電腦名稱(寫在核心版本字串裡),要給別人之前請留意。
+
+2026-12-26 重做的 `rpi5.img` 包含到當天為止的所有修正,並在 QEMU 確認兩個核心都能開機、重新開機,自動連線服務會啟動,映像自己的 `bhyve` 可執行 1 和 4 個 vCPU 的虛擬機。2026-12-26 已在 Pi 5 上從 SD 卡開機(`RPI5` 核心),並在開機後自動連上 Wi-Fi。雜湊在 `rpi5.img.sha256`,前一版保留為 `rpi5-old-2026-12-25.img`。
+
+映像已在 QEMU 驗證:開機、擴展分割區、swap、網路、SSH、兩個核心各自作為預設核心開機,以及用模擬晶片跑完藍牙的韌體載入與掃描。U-Boot 這一段用 QEMU 的 Pi 3 機型測過:同一支 `u-boot.bin` 能從映像載入 loader 與核心並開始執行,之後停在 Pi 3 專屬 SD 驅動的逾時,未修改的核心也一樣。Pi 5 實機上的 U-Boot 可以載入 FreeBSD(需要下一段的修正)。
+
+### 停在 `U-Boot>`
+
+除錯用的序列埠沒接線時,雜訊會被 U-Boot 當成「按任意鍵」而停止開機。這在 Pi 5 實機上發生過。`build-image.sh` 因此會改寫映像裡 `u-boot.bin` 的內建環境變數(不改程式碼,見 `rpi5-u-boot-fix/patch-u-boot.py`):
+
+- 開機時不再等待按鍵,U-Boot 與 FreeBSD loader 也不讀任何輸入,所以**無法從序列埠操作 U-Boot 或 loader 選單**。需要時,把 `boot-rpi5/u-boot.bin`(原版)複製到 FAT 分割區。
+- 要換核心,在 FreeBSD 裡用 `nextboot -k` 或改 `/boot/loader.conf`。
+- 找不到系統時,畫面會顯示 `SD check` 與 SD 卡的偵測結果。
+
+## 把根目錄放在 NVMe
+
+目前的 U-Boot 不能從 NVMe 開機,所以 SD 卡要留著:它負責開機並保存 `/boot`(loader、核心、模組),其他都放在 NVMe。
+
+1. 在 `/boot/efi/config.txt` 啟用 `dtparam=pciex1`,重新開機,確認 `nvmecontrol devlist` 看得到磁碟。
+2. 執行下面的指令。它**會清除整顆 NVMe**,動手前會列出磁碟內容並要求輸入磁碟名稱:
+
+   ```sh
+   sh /root/rpi5-nvme-root.sh nda0
+   ```
+
+3. 重新開機。根目錄在 NVMe,SD 卡掛載在 `/sdcard`,`/boot` 是指向 `/sdcard/boot` 的連結,所以更新核心時只有一份要更新。
+
+- NVMe 不見或連線失敗時,會自動改用 SD 卡上的系統開機。
+- 還原:`sh /root/rpi5-nvme-root.sh -u`,再重新開機。
+- 32 GB 以上的磁碟會建立 4 GB swap,之後不再使用 SD 卡上的 swap。
+- **不要**把 `rpi5.img` 直接寫到 NVMe 又同時插著 SD 卡。兩邊的檔案系統同名,會用到哪一個無法預期。
+
+這個腳本在 QEMU 用模擬的 NVMe 測過(複製、開機、拔掉 NVMe、還原),實機尚未測試。
+
+## 開機
+
+驅動只支援裝置樹(FDT)開機,用 ACPI 開機時不會載入。以下取自網路上的報告,沒有人回報過完整跑通「U-Boot 從 NVMe 開機」這一整條路:
+
+- 建議順序:Raspberry Pi 韌體 → U-Boot → FreeBSD loader。
+- `config.txt` 的 `[pi5]` 段落:`device_tree_address=`(留空)、`framebuffer_depth=32`。使用外接 PCIe/NVMe 時加上 `dtparam=pciex1`。
+- 從 NVMe 開機需要 2026 年 11 月 20 日之後的 U-Boot。較舊的版本(包括映像裡的這一版)可以從 SD 開機,再把根目錄放在 NVMe,見上一節。
+- 使用 EDK2(UEFI)時,把設定選單改成 Device Tree,或在 `loader.conf` 加上 `kern.cfg.order=fdt`。
+
+### 裝置樹的差別
+
+| 功能 | 主線裝置樹(FreeBSD 內附) | Raspberry Pi 官方版 |
+|---|---|---|
+| 乙太網路、USB、PCIe、I2C、GPIO、電源鍵 | 有 | 有 |
+| 風扇、RTC 節點、ADC、SPI、RP1 UART | 沒有 | 有 |
+
+RTC 讀寫時間在兩者都可用,因為它直接透過韌體。
+
+## 第一次開機建議
+
+1. 接上 UART 除錯序列埠(兩個 HDMI 之間的 3-pin 接頭,115200 8N1)。
+2. 使用 `RPI5` 核心,可調項目保持映像的預設值。
+3. 登入後執行檢查腳本:
+
+   ```sh
+   sh /root/rpi5-check.sh -t
+   ```
+
+   它會列出每個驅動的 `PASS`、`WARN`、`FAIL`,並把完整報告寫到 `/var/tmp`。它不改任何設定;`-t` 會多做讀取磁碟與 ping 閘道的測試。報告會移除 MAC、IP、序號與網路名稱,但公開之前仍請自己看過一遍。
+4. 一次只開啟一個可調項目,每次之後再跑一次檢查腳本。
+
+## 可調項目
+
+寫在 `/boot/loader.conf`。標示「執行中」的也能用 `sysctl` 修改。
+
+| 名稱 | 預設 | 作用 |
+|---|---|---|
+| `hw.gpiokeys.poweroff` | 0 | 設為 1 時,按電源鍵會關機(執行中)。映像已設為 1 |
+| `hw.bcm2712_pcie.1.max_link_speed` | 依裝置樹 | 外接 PCIe 的速度上限(1–3)。3 超出官方規格;連線失敗會自動降速重試 |
+| `hw.bcm2712_pcie.1.link_retries` | 2 | 外接 PCIe 連線失敗時,每種速度重試的次數 |
+| `hw.bcm2712_pcie.1.dma32` | 0 | 設為 1 才能使用只支援 32 位元 DMA 的 PCIe 卡,見下方說明 |
+| `hw.bcm2712_pcie.1.max_payload` | 0 | 設為 256 或 512 可能提升 NVMe 速度,未實測 |
+| `dev.cgem.0.recover` | 1 | 網路傳送卡死時自動重設(執行中) |
+| `dev.cgem.0.rx_moderation_us` | 50 | 接收中斷的延遲合併時間,0 為關閉(執行中) |
+| `hw.usb.dwc3.auto_retry` | -1 | -1 表示 Pi 5 上關閉;0 關閉;1 開啟 |
+| `hw.rpi_throttle.log` | 1 | 發生欠壓時在主控台顯示訊息 |
+| `hw.rpi_throttle.critical_poweroff` | 1 | SoC 連續三次(約 6 秒)達到裝置樹的臨界溫度(110 °C)時關機。設為 0 可關閉 |
+| `hw.bcm2712_hdmi_audio.enable` | 0 | 設為 1 啟用 HDMI 音訊,見下方說明。映像已設為 1 |
+| `hw.bcm2712_hdmi_audio.N.tmds_rate` | 自動偵測 | HDMI 連線時脈(Hz)。只在驅動無法判斷時才需要 |
+| `hw.v3d.enable` | 0 | 載入 `v3d` 時是否啟動 GPU,見下方說明 |
+| `hw.v3d.userdev` | 0 | 建立 `/dev/v3d0`,讓 root 的程式送出 GPU 運算工作 |
+| `hw.v3d.userdev_mem` | 256 | 所有程式合計可配置的 GPU 記憶體(MB) |
+| `hw.v3d.render_node` | 0 | 建立 `/dev/dri/renderD128`,只有 root 可用 |
+| `hw.v3d.render_mem` | 0 | render node 合計可配置的記憶體(MB),0 表示系統記憶體的一半 |
+| `hw.v3d.boost` | 1 | GPU 有工作時要求最高時脈(960 MHz),閒置 1 秒後降回。設為 0 則只跟著 CPU 升降 |
+| `hw.v3d.step_delay` | 50 | 開關 GPU 時每一步之前停多久(ms) |
+| `hw.rpi_kms.enable` | 0 | 載入 `rpi_kms` 時建立顯示裝置 `/dev/dri/card1`,只有 root 可用 |
+| `hw.rpi_kms.mem` | 256 | 顯示裝置合計可配置的影像記憶體(MB) |
+| `hw.bcm2712_gpio.aon` | 0 | 啟用常開區 GPIO(活動 LED、SD 電源控制),見下方警告 |
+| `hw.sdhci_bcm2712.uhs` | 0 | SD 卡 UHS-I 高速模式:1 最高 SDR50,2 最高 SDR104。必須同時設定 `hw.bcm2712_gpio.aon=1` |
+| `dev.rpi_rtc.0.charge_uv` | 依裝置樹(官方版為 0,不充電) | RTC 電池充電電壓(µV)。**只能用於可充電電池**(執行中) |
+| `dev.rpi_rtc.0.wakealarm` | 0 | 定時喚醒的 Unix 時間(執行中) |
+
+**`hw.bcm2712_gpio.aon=1` 的風險:** 啟用後核心就能控制 SD 卡電源。SD 驅動會認領電源以防止被關掉,模型測試也證實有效,但第一次啟用時請同時設定 `hw.regulator.disable_unused=0` 作為保險。
+
+**`hw.bcm2712_pcie.1.dma32=1` 的影響:** 需要它的驅動有 `re`、`mps`、`mpr`、`mrsas`、`iwm`、`iwx`,以及透過 LinuxKPI 的驅動;少了它,驅動會在載入時回報無法配置 DMA。NVMe、`igc` 與 RTL8125(`rge`)不需要。打開後 2 GB 以上的記憶體要經過複製,速度會變慢,所以預設關閉。
+
+**`hw.sdhci_bcm2712.uhs` 的風險:** 這會切換 SD 卡的電壓。根目錄在 SD 卡上時請先備份,並從 1 開始試。panic 或 `reboot -n` 之後,若板子無法從 SD 卡重新開機,請拔電再接上。
+
+**SPI:** 在 `config.txt` 啟用 `dtparam=spi=on` 後,程式可使用 `/dev/spigenX.Y`(X 是匯流排,Y 是 CS;看 `dmesg | grep spigen`)。連接開機 EEPROM 的 SPI10 刻意不開放。
+
+**預期會出現的訊息:** `hw.bcm2712_gpio.aon=0` 時會有一行 `<ACT> failed to map pin`,表示活動 LED 沒有啟用,不是故障。
+
+## 平常使用的建議設定
+
+`/etc/rc.conf`:
+
+```sh
+powerd_enable="YES"      # 閒置時降低 CPU 時脈;核心開機時會先升到最高時脈
+watchdogd_enable="YES"   # 核心當住時自動重開機
+```
+
+- `RPI5-NODEBUG` 發生 panic 時會自動重開機。`RPI5` 會停在除錯器,想改成重開機可設定 `sysctl debug.debugger_on_panic=0`。
+- 要保留當機紀錄,swap 必須夠大,並設定 `dumpdev="AUTO"`。沒有合適的磁碟時,可用 `dumpon -s 伺服器位址 -c 本機位址 cgem0` 改從網路送出,接收端需執行 `netdumpd`。
+- 一張轉接板接兩顆 NVMe 時,中斷數量可能不夠,可在 `loader.conf` 設定 `hw.nvme.num_io_queues=2`。
+- `ifconfig cgem0 rxcsum` 可讓網路卡代為檢查接收封包的總和檢查碼。
+
+## 板載 Wi-Fi(`cywfm`)
+
+移植自 [spagu/freebsd-rpi-drivers](https://github.com/spagu/freebsd-rpi-drivers) 1.0.0(BSD-2-Clause)。原版在 Pi 5 上只支援 ACPI 開機,這裡改成支援裝置樹。實機上已能連線,速度與長時間穩定性未測。來源與修改清單在 `src/sys/dev/cywfm/README`。
+
+**用 `build-image.sh` 做的映像**已經有韌體、自動連線服務和下面的加速設定,只要以 `root` 加入網路:
+
+```sh
+wpa_passphrase "網路名稱" >> /etc/wpa_supplicant.conf   # 執行後輸入密碼,再按 Enter
+service rpi5_wifi start
+```
+
+之後每次開機都會自動連線。下面第 1 到 4 步是在其他系統上手動設定的方法。
+
+1. 安裝韌體(授權見同目錄的 `LICENCE.cypress`,只能用於 Cypress 晶片):
+
+   ```sh
+   mkdir -p /boot/firmware
+   cp firmware-rpi5-wifi/brcmfmac43455-sdio.* /boot/firmware/
+   ```
+
+2. 寫入 `/etc/rc.conf`(國碼請自行修改)。**不要**寫在 `loader.conf`,因為開機早期還不能啟動晶片:
+
+   ```sh
+   kld_list="cywfm"
+   wlans_cywfm0="wlan0"
+   create_args_wlan0="country TW"
+   ifconfig_wlan0="WPA SYNCDHCP"
+   ```
+
+3. 網路名稱與密碼寫在 `/etc/wpa_supplicant.conf`。
+4. 使用 IPv6 時,在 `/etc/sysctl.conf` 加上 `net.route.algo.inet6.algo=radix6`。原作者回報沒有這行時,移除 `wlan0` 或卸載模組可能 panic。
+
+第一次測試請先手動執行 `kldload cywfm`。正常的話,`dmesg` 最後會出現 `cywfm: stage net80211`。
+
+| 停在這裡 | 先檢查 |
+|---|---|
+| 找不到 Wi-Fi 控制器 | `dmesg` 有沒有第二個 `sdhci_fdt`,底下有沒有 `mmc` |
+| `stage host` 之後沒有回應 | `sysctl dev.sdhci_fdt.N.slot0.debug.dumpregs`,present state 的 bit 16–18 應為 1 |
+| `file missing` | `/boot/firmware` 的檔名 |
+
+需要更多紀錄時,載入前執行 `kenv hw.cywfm.debug=1`。
+
+匯流排在 Pi 5 上預設為 25 MHz、4 位元,傳輸速度有限。確認穩定後,可在載入前執行 `kenv hw.cywfm.bus_hs=1` 嘗試 50 MHz,切換失敗時會自動退回。目前狀態可用 `sysctl hw.cywfm.bus_hs_set` 查詢。
+
+### 開機後在背景自動連線
+
+`rpi5-wifi-boot/` 是一個開機服務。它在背景執行 `rpi5-wifi-up.sh`,不會擋住開機和登入。2026-12-26 之後的映像已經包含並啟用。在其他系統上要另外安裝:
+
+1. 先確認手動執行 `rpi5-wifi-up.sh` 可以連上。
+2. 把 `rpi5-wifi-boot/` 和 `rpi5-wifi-up.sh` 複製到 Pi 的同一個目錄。
+3. 以 `root` 執行 `sh rpi5-wifi-boot/install.sh`;移除用 `sh rpi5-wifi-boot/install.sh uninstall`。
+
+- 狀態用 `service rpi5_wifi status`,紀錄在 `/var/log/rpi5-wifi.log`。
+- 失敗時每 30 秒重試,最多 10 次。
+- 如果上次開機在連線途中當掉,這次會跳過,避免一直重複當機。要手動連線時執行 `service rpi5_wifi onestart`。
+- `service rpi5_wifi stop` 只停止嘗試,不會中斷已建立的連線。
+- 不要和 `rc.conf` 的 `kld_list="cywfm"`、`wlans_cywfm0` 同時使用。
+
+### 傳輸速度
+
+2026-12-25 在 5 GHz(第 44 頻道)以 `nc` 傳 100 MB,對方是第 149 頻道上的 Wi-Fi 電腦。每格測 1 到 2 次:
+
+| 設定(逐項累加) | 接收 | 傳送 |
+|---|---|---|
+| 預設 | 5.3 MB/s | 7.0 MB/s |
+| `hw.cywfm.f2_block=1` | 6.0 MB/s | 8.5 MB/s |
+| `hw.cywfm.glom_rx=1` | 6.4 MB/s | 8.2 MB/s |
+| `hw.cywfm.bus_hs=1`(50 MHz) | 11.6 MB/s | 8.5 MB/s |
+| `hw.cywfm.poll_ms=1` | 14.0 MB/s | 13.1 MB/s |
+
+四項全開後,兩個方向各傳 4 GB 仿隨機資料,SHA-256 都正確,傳送平均 13.4 MB/s。`poll_ms=1` 閒置時約用掉單一核心的 3.5%。
+
+2026-12-26 之後的映像已經開啟這四項。在其他系統上要固定使用,在 `/boot/loader.conf` 加上這四行。前三項只在載入模組時讀取,`poll_ms` 可以隨時用 `sysctl` 改:
+
+```sh
+hw.cywfm.f2_block="1"
+hw.cywfm.glom_rx="1"
+hw.cywfm.bus_hs="1"
+hw.cywfm.poll_ms="1"
+```
+
+- `ifconfig` 顯示的 `63M` 是驅動回報值的上限,不是實際連線速率。
+- 2.4 GHz(第 8 頻道,20 MHz 頻寬)用同樣四項設定,2026-12-26 測兩輪,每輪雙向各傳 3 次 100 MB,資料量都正確:第一輪平均接收 3.9、傳送 4.9 MB/s,約 8 分鐘後第二輪平均接收 5.5、傳送 5.8 MB/s。
+- 2.4 GHz 關掉藍牙共存(`btc_mode` 設為 0)沒有差別:平均接收 5.5、傳送 6.0 MB/s。
+- 同一天 5 GHz(第 44 頻道)兩輪接收平均都是 13.6 到 13.7 MB/s,傳送則不穩定,6 次在 6.1 到 10.7 MB/s 之間,比前一天的 13.1 MB/s 慢,兩輪各有 5 次和 3 次重傳逾時。原因未確定,也還沒用舊模組對照。
+- `rpi5-wifi-speed.sh` 可以重複這項測試。
+- 加入基地台時常先遇到幾次「認證逾時」再成功,原因未確定。驅動會自動重試,通常幾秒內連上;修改前連續失敗時會超過 40 秒。
+  - 2026-12-26 指定頻段各連 6 次,有失敗的次數:第 44 頻道 4 次、第 149 頻道 4 次、第 8 頻道(2.4 GHz)2 次。所以固定連某個頻段沒有用。
+  - 驅動原作者在 Pi 4 和 Pi 5 上也記錄過同樣的問題,Pi 5 有一組測試是 20 次中 10 次首次加入逾時。
+  - `join_seq_burst=1` 和 `join_wait_ms=1000` 都沒有解決。
+  - 2026-12-26 用晶片計數器測 20 次加入,14 次有失敗。失敗時晶片幾乎都收得到信標,也收到基地台對認證要求的確認,但沒有等到認證回應。關掉基地台的頻段引導後重測,20 次中仍有 13 次失敗,所以多半不是它造成的。
+  - 同一天在第 44 頻道側錄 26 次認證要求:基地台多半在 1 到 2 毫秒內就回應,失敗時還重送到共 4 次,但晶片都沒有確認。要求送出後 25 毫秒內,晶片只確認了 16% 的管理回應;200 毫秒後則是 100%。所以問題在晶片這一端,剛開始加入時有一小段時間幾乎聽不到。原因未知。
+  - 關掉藍牙共存(韌體變數 `btc_mode` 設為 0)沒有幫助:10 次中 8 次有失敗,和預設相同。只用 20 MHz 頻寬也沒有幫助(10 次中 6 次)。
+  - 讓晶片自己重試(韌體變數 `assoc_retry_max`)有部分幫助:設為 3、7、15 合計 40 次中 16 次有失敗。次數再多沒有差別,因為晶片約 0.78 秒後就會放棄。
+  - 驅動因此改成沒有回應時自動重試。2026-12-26 實機連續加入 40 次都連上,平均 5.4 秒、最久 11 秒;修改前用預設設定測 30 次,約有 5 次超過 40 秒沒連上。單次逾時仍然常見(40 次中 26 次,共 73 次逾時),只是會很快重試。設定:`hw.cywfm.join_fw_retry`(晶片自己重試的次數,預設 3)和 `hw.cywfm.join_tries`(驅動最多送出幾次加入,預設 6,設為 1 則不重試)。重試次數看 `hw.cywfm.join_agains`。
+  - `join_down=0`(加入前不重設無線電)沒有幫助:10 次中 7 次有失敗,和預設相同。
+  - `rpi5-wifi-join-test.sh` 可以重複測試,並列出每次加入時晶片收到的確認、回應和信標數。
+
+已知限制:
+
+- 尚無法使用 WPA3。
+- 需要預設的 MMC 架構,不能搭配 `GENERIC-MMCCAM` 核心。
+
+## 板載藍牙(`rpibt`)
+
+使用者工具同樣移植自 `spagu/freebsd-rpi-drivers`,只保留 Pi 5 的部分。核心端是新的 `brcm,bcm7271-uart` 驅動與 `ng_h4` 模組,並修正了 FreeBSD 原有藍牙架構中會造成 panic、資料遺失與傳輸停住的錯誤。實機上已能載入韌體並掃描 BLE,連線與配對未測。只支援 Pi 5B,啟動腳本會拒絕 CM5。
+
+1. 用 `build-image.sh` 做的映像已經包含工具與晶片韌體,跳到第 3 步。
+2. 其他安裝方式:在 Pi 5 上從這份 `src` 安裝工具,再複製韌體(授權見 `firmware-rpi5-bluetooth/LICENCE.cypress`):
+
+   ```sh
+   make -C /usr/src/usr.sbin/bluetooth obj all install
+   install -m 555 /usr/src/libexec/rc/rc.d/rpibt /etc/rc.d/rpibt
+   mkdir -p /boot/firmware/rpibt
+   cp firmware-rpi5-bluetooth/BCM4345C0.hcd /boot/firmware/rpibt/
+   ```
+
+3. 第一次先手動測試:
+
+   ```sh
+   service rpibt onestart
+   hccontrol -n ubt8hci inquiry 9e:8b:33 10 20   # 約 13 秒,預設的 6 秒可能不夠
+   ```
+
+4. 成功後在 `/etc/rc.conf` 加上 `rpibt_enable="YES"`。
+5. 在 `/boot/loader.conf` 加大 netgraph 的佇列。序列埠的資料是一次一個位元組送進核心,大量傳輸時可能用完預設的 4096 個:
+
+   ```sh
+   net.graph.maxdata=65536
+   net.graph.maxalloc=65536
+   ```
+
+- 若載入韌體後失去回應,先用 `rpibt_speed="115200"` 排除高速傳輸的問題。
+- 連線使用硬體流量控制(RTS/CTS)。若啟動後完全沒有回應,可用 `rpibt_flow="NO"` 搭配較低的速度測試。
+- 裝置樹沒有提供藍牙位址時,會用序號推算,可能與 Linux 顯示的不同。可用 `rpibt_bdaddr` 指定。
+- FreeBSD 的預設值讓其他裝置**不經認證就能連線**。要關閉請看 `rpibt(8)`。
+- 可用的是 FreeBSD 藍牙架構原有的功能:鍵盤滑鼠(`bthidd`)、RFCOMM 序列埠與 PPP。沒有藍牙音訊。
+
+## HDMI 音訊
+
+已在實機測試(見「實機測試結果」)。2026-12-26 之後的映像預設啟用,下面是第一次在其他板子或系統上啟用的步驟。支援立體聲播放,取樣率 32、44.1、48 kHz;其他格式由 `sound(4)` 轉換。
+
+1. 先確認板子能從 SSH 或序列埠登入,並且已備份資料。
+2. 螢幕要在開機前就接上並打開,而且必須是 HDMI(不是 DVI)。
+3. 第一次請不要改 `loader.conf`。用 `nextboot` 只對下一次開機生效(loader 選單不能操作,見「停在 `U-Boot>`」;在 QEMU 用同一支 U-Boot 確認過,loader 會在開機當下就把它清除):
+
+   ```sh
+   nextboot -e "hw.bcm2712_hdmi_audio.enable=1"
+   shutdown -r now
+   ```
+
+4. 開機後檢查並播放 2 秒的單音(**音量請先調小**):
+
+   ```sh
+   dmesg | grep -i hdmi
+   cat /dev/sndstat
+   mixer vol.volume=60%
+   beep -F 440 -D 2000 -g 60
+   ```
+
+5. 正常後再把 `hw.bcm2712_hdmi_audio.enable=1` 寫進 `/boot/loader.conf`。
+
+- 主要風險:讀取沒有時脈的 HDMI 暫存器會讓整台機器當住。驅動會先問韌體並檢查時脈與重設狀態,但無法保證涵蓋所有情況。
+- 萬一每次開機都當住:把 SD 卡接到電腦,在 FAT 分割區建立 `efi/freebsd/loader.env`,內容為 `nextboot_enable=NO`,loader 就會略過一次性設定(依程式碼判斷,未測試)。
+- 沒有聲音時,請提供 `sysctl dev.bcm2712_hdmi_audio.0.regs` 的輸出。
+- 開機後才接上的螢幕,或之後改變解析度,都不支援。
+- 不要使用 `vc4-kms-v3d-pi5` 覆蓋檔,它會關掉韌體提供的畫面。
+
+## 相機(Camera Module 2)
+
+**從未在實機上執行。** 只支援 IMX219(Camera Module 2),不支援 Camera Module 3、HQ 或其他相機。
+
+1. 關機並拔掉電源後接上相機,在 `/boot/efi/config.txt` 取消其中一行的註解:
+
+   ```
+   dtoverlay=imx219          # CAM/DISP 1
+   dtoverlay=imx219,cam0     # CAM/DISP 0
+   ```
+
+2. 開機後,先拍感光元件自己產生的彩條,再拍真正的畫面:
+
+   ```sh
+   dmesg | grep -E 'rp1_csi|imx219'
+   rp1cam -l                      # 列出格式
+   rp1cam -t 2 -o bars.ppm        # 彩條
+   rp1cam -o picture.ppm          # 照片
+   ```
+
+- 解析度為 1920x1080(8 或 10 位元)與 1640x1232(10 位元),都是每秒 30 張。
+- 輸出是感光元件的原始資料(Bayer)。沒有使用 ISP,所以沒有自動曝光與白平衡;`rp1cam` 用軟體做簡單的亮度調整、白平衡與轉換,輸出的長寬是一半。
+- 一般的 webcam 程式多半不認得這種格式,不能直接使用。
+- 相機必須在開機時就接好。
+
+## GPU 啟動測試(`v3d`)
+
+**這不是 3D 加速。** 它只確認能不能在 FreeBSD 上替 GPU 供電、設定 MMU、接收中斷與重設,沒有任何程式能透過它繪圖。這是以後做 3D 加速的第一步。
+
+第一次存取 GPU 可能會當機,請接上序列埠,先 `sync`,並且只手動載入:
+
+```sh
+kldload v3d                       # 不碰 GPU,只顯示狀態
+sysctl dev.v3d.0
+kldunload v3d
+sync
+kenv hw.v3d.enable=1
+kldload v3d                       # 啟動 GPU,每一步之前會顯示訊息
+sysctl dev.v3d.0.selftest=1
+sysctl dev.v3d.0.selftest         # 0 表示通過
+sysctl dev.v3d.0.computetest=1    # GPU 核心執行小程式,CPU 逐一核對結果
+sysctl dev.v3d.0.computetest      # 0 表示通過
+sysctl dev.v3d.0.rendertest=1     # GPU 用一個顏色填滿影像,CPU 核對每個像素
+sysctl dev.v3d.0.rendertest       # 0 表示通過
+sysctl dev.v3d.0.triangletest=1   # GPU 用 shader 畫三角形,CPU 核對每個像素
+sysctl dev.v3d.0.triangletest     # 0 表示通過
+dmesg | grep v3d
+```
+
+若當住,主控台最後一行 `v3d` 訊息就是停住的步驟。
+
+`computetest` 送出三個運算工作:寫入 16 個值、寫入 16384 個值、讀取 16384 個輸入再計算寫回。預期值每次都不同,輸出之後的記憶體也會檢查。失敗時會重設 GPU。2026-12-26 在實機(V3D 7.1.10,`RPI5-NODEBUG`)執行三輪,全部通過:16384 個值約 0.22 ms,含讀取約 0.33 ms。
+
+`rendertest` 讓 GPU 的繪圖部分填滿三張影像:一個 64×64 的 tile、多個 tile、邊緣只用到一部分的 tile。顏色每次隨機,影像周圍的記憶體也會檢查。它不畫三角形,也不執行 shader。失敗時會重設 GPU。2026-12-26 在實機(V3D 7.1.10,`RPI5-NODEBUG`)執行三輪,全部通過:128×128 個像素約 9 µs,分配 tile 約 4 µs。封包格式取自 Mesa 26.3.3 的 `v3d_packet.xml`,在 `v3d_cl.h`。
+
+`triangletest` 在十張影像上各畫一個三角形,其中八個的頂點是隨機的。GPU 會執行 coordinate、vertex、fragment 三種 shader。CPU 自行計算每個像素的中心是否在三角形內,再核對顏色與影像周圍的記憶體;中心剛好落在邊上的像素,兩種顏色都接受。失敗時會顯示頂點座標並重設 GPU。2026-12-26 在實機(V3D 7.1.10,`RPI5-NODEBUG`)執行三輪共 30 張,全部通過:128×128 的影像繪圖約 13 到 16 µs,分配 tile 約 5 µs。
+
+### 給程式用的 `/dev/v3d0`
+
+預設關閉。載入前設定 `hw.v3d.userdev=1`(同時需要 `hw.v3d.enable=1`)才會建立,權限是只有 root 可讀寫。程式可以配置 GPU 記憶體、用 `mmap` 存取、送出運算工作並等待結果;介面定義在 `sys/arm64/broadcom/bcm2712/v3d_ioctl.h`,說明見 `v3d(4)`。這不是 Linux 的 DRM 介面,Mesa 不能使用。
+
+- 工作只能存取自己那個開啟檔案的緩衝區,其他位址會產生 MMU 錯誤,工作失敗並重設 GPU。
+- 工作一次執行一個,最長 10 秒。
+- 測試與範例程式:`src/tools/tools/v3dtest`。
+- 2026-12-26 在實機(`RPI5-NODEBUG`)全部通過;約 105 萬個值的工作需 13.9 ms。
+
+### DRM render node(`/dev/dri/renderD128`)
+
+給 Mesa 使用的介面:版本、功能與參數查詢,緩衝區,繪圖工作(`SUBMIT_CL`),以及 syncobj 與 sync file。呼叫的號碼與資料格式和 Linux 的 `v3d` 驅動相同。Mesa 26.3.3(`mesa-rpi5/build.sh`)於 2026-12-27 在實機用 GPU 畫出 OpenGL ES 測試的全部 11 個場景,修正測試後 11 個都和軟體繪圖相符。**同一天有四次在畫圖、卸載後重新載入驅動時整台卡死(停在 GPU 重新上電;已改成卸載時不斷電,實機連續 70 輪通過,見規格第 12 節)。第一次在載入驅動前後整台卡死,必須拔電源,原因還不明;之後兩種核心合計載入 49 次沒有再發生,重做當時的順序也沒有。找到原因前,不要設定開機自動載入 `v3d.ko`。**
+
+預設關閉。載入前設定 `hw.v3d.render_node=1`(同時需要 `hw.v3d.enable=1`)才會建立,權限是只有 root 可讀寫。
+
+- 提交後立刻返回,驅動排隊執行。同一個檔案的工作照順序,GPU 一次只執行一個。
+- binner 記憶體不足時,每次補 256 KB 後繼續。
+- 工作停住(0.5 到 1 秒沒有進展)或存取錯誤位址時,重設 GPU,把錯誤記在該工作的 sync file,然後執行下一個。
+- 緩衝區可以用描述子(PRIME)分享給其他程式與 `rpi_kms`,已在實機搭配 `rpi_kms` 使用。
+- 還沒有的功能會如實回報為不支援:TFU、compute、multisync、timeline syncobj。
+- libdrm 在 FreeBSD 上只認 PCI 裝置,需要套用 `libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch`。它讀取 `hw.dri.0.busid` 與 `hw.dri.0.compatible`。
+- 測試程式:`src/tools/tools/v3dtest/` 的 `drmtest.c`(緩衝區)、`drmjob.c`(工作與同步),以及 `libdrm-rpi5/drm-check.c`(libdrm)。
+- 緩衝區部分於 2026-12-26 在實機(`RPI5-NODEBUG`)全部通過;修補後的 libdrm 找到 `/axi/v3d@2000000`。
+- 工作與同步部分於 2026-12-26 在實機(`RPI5-NODEBUG`)全部通過,包括 binner 補記憶體、工作停住與存取錯誤位址;40 個小工作平均各 36 µs。
+- 同一次測試中,`/dev/v3d0` 有一次讀取被 MMU 擋下,工作卻回報成功:推測是 hub 的中斷比工作結束晚處理。現在工作結束時會直接讀取 hub 的狀態,次數在 `dev.v3d.0.late_faults`。2026-12-27 在實機重測三輪全部通過(含 150 次連續的錯誤讀取),但 `late_faults` 都是 0,所以推測的原因還沒有在實機得到證實。
+- 規劃與介面細節:[specs/v3d-mesa-interface.md](specs/v3d-mesa-interface.md)。
+
+### 顯示裝置(`/dev/dri/card1`,`rpi_kms`)
+
+**2026-12-27 修正版在實機全部通過:** 1920×1080,Mesa 用 GPU 畫的旋轉方塊 1200 張、每秒 60 張,沒有漏掉更新,畫面 0 個錯誤像素;複製一張影像 5.1 ms。第一版在實機測試時當機:它對 Device 記憶體做 `memset()`(`dc zva`),核心 panic,而 console 當時已停止繪圖,看不到訊息。已改用自己的 write-combining 對應;在真實 arm64 CPU 的 VM(HVF)重現舊版的 panic,修正版通過。 讓程式不經視窗系統,直接在 HDMI 螢幕上顯示影像;搭配 render node,Mesa 可以把 GPU 畫的 3D 顯示出來。它把影像複製到韌體的 framebuffer,不碰顯示硬體。
+
+預設關閉。載入前設定 `hw.rpi_kms.enable=1` 才會建立,需要先載入 `v3d`。
+
+用 `build-image.sh` 做的映像已經有服務和 OpenGL ES(`/usr/local/rpi5-gpu`),以 root 執行:
+
+```sh
+service rpi5_gpu onestart     # 載入 v3d 與 rpi_kms;onestop 卸載,onestatus 看狀態
+rpi5-gpu-run /usr/local/rpi5-gpu/kmsgles -r V3D -s 10    # 在螢幕上畫 10 秒的方塊
+sh /usr/local/rpi5-gpu/test.sh                           # 完整測試
+```
+
+每次開機都要用時,在 `rc.conf` 加上 `rpi5_gpu_enable="YES"`。
+
+- 解析度固定為開機時的設定,最多每秒 60 張,可能有撕裂。沒有硬體游標、熱插拔與 atomic。
+- 程式使用螢幕時,console 不會更新,請用 SSH 登入操作;程式結束後 console 會自動重畫。這段期間若核心 panic,螢幕上看不到訊息。
+- 測試程式:`src/tools/tools/v3dtest/kmstest.c`,以及 `mesa-rpi5/` 的 `kmsgles.c`(Mesa)與 `kms-test.sh`。說明:`man 4 rpi_kms`。
+
+## 監控
+
+```sh
+sysctl dev.rpi_throttle.0    # 欠壓、降頻、實測時脈、板號
+sysctl dev.rpi_pmic.0        # 各路電壓、電流(溫度需要夠新的韌體)
+sysctl dev.rpi_fan.0         # 風扇轉速與溫度門檻
+sysctl dev.cpu.0.freq        # 設定的 CPU 時脈
+sysctl dev.rp1_adc.0         # RP1 類比輸入與晶片溫度(未校正)
+sysctl dev.pcib | grep link  # PCIe 連線速度與寬度
+```
+
+`rpi5-stress.sh`(以 `root` 執行)會讓 4 核心滿載 90 秒,每 10 秒列出時脈、溫度、風扇與供電狀態。
+
+`dev.cpu.0.freq` 是要求的時脈,實際值看 `dev.rpi_throttle.0.clock.arm`。
+
+手動固定風扇轉速時,若溫度到達最高門檻或讀不到溫度,驅動仍會強制全速。
+
+## 更新到新的 freebsd-src
+
+1. 用 merge 併入官方的 `main`,見 [README.md](../README.md)。即使沒有文字衝突,也要看兩邊都改過的檔案。
+2. 最可能衝突的檔案:`dev/cadence/if_cgem.c`、`dev/usb/controller/dwc3/dwc3.c`、`arm64/arm64/busdma_bounce.c`、`conf/files.arm64`。
+3. 重新編譯 `RPI5`、`LINT` 和 armv7 `GENERIC`,因為部分驅動與 Pi 3/4 共用。
+
+## I2S 音訊與 bhyve
+
+### RP1 I2S 音訊(`rp1_i2s`、`rp1_clk`)
+
+- 立體聲播放,適合不需要另外設定的 DAC(例如 PCM5102A)。還不支援需要 I2C 設定的 DAC、錄音與 DMA。
+- 取樣率 32、44.1、48、88.2、96 kHz,16 或 32 位元。位元時脈來自 RP1 的音訊 PLL,48 kHz 和 44.1 kHz 兩個系列都是準確值。
+- 預設關閉。把 `boot-rpi5/overlays/rpi5-i2s.dtbo`(原始檔 `rpi5-i2s.dtso`)放進 FAT 分割區的 `overlays/`,並在 `config.txt` 加上 `dtoverlay=rpi5-i2s`。這份韌體的裝置樹沒有 `dtparam=i2s`。腳位是 GPIO 18(BCLK)、19(LRCLK)、21(DOUT)。
+- `dmesg` 應出現 `RP1 DesignWare I2S controller` 與新的 `pcm` 裝置。`dev.rp1_i2s.0.overruns` 應維持 0。
+- **尚未實機測試。** 只用依暫存器規格寫的模型,逐一比對送出的每個取樣。
+
+### bhyve 虛擬機(`vgic_v2`)
+
+- 讓 `vmm` 可以在 Pi 5 的 GIC-400 上執行虛擬機,每台最多 8 個 vCPU。載入方式是 `kldload vmm`,`dmesg` 應出現 `Virtual GIC v2`。
+- 需要用同一份原始碼編譯的核心、`vmm.ko`、`libvmmapi` 與 `bhyve`;舊的 `bhyve` 不認得 GICv2。
+- 只支援 4 KB 分頁的核心。
+- 已在 Pi 5 實機測試,見「實機測試結果」。
+- 虛擬機需要自己的開機韌體(`bootrom`),映像裡沒有附。測試用的是直接啟動核心的小型啟動碼。
+- 另外在 QEMU 測過:GICv2 主機(Cortex-A76 與 A72)裡執行 FreeBSD 虛擬機,包含 1、4、8 個 vCPU、重新開機、強制銷毀、重複載入 `vmm`,並用一個專門的測試程式檢查中斷行為。GICv3 主機也重測過。
+
+## 還沒有的功能
+
+- **顯示與 3D 加速:** HDMI 只能使用韌體提供的畫面,不能改解析度,沒有 3D 加速。目前有 GPU 的測試與 DRM 介面的第一部分;還需要提交工作、同步,以及編譯 libdrm 與 Mesa。
+- **相機的其他部分:** ISP、其他型號的感光元件。
+- **USB-C 裝置模式(gadget)。** 尚未確認硬體路徑可行。
+- **CM5 的 eMMC HS200、RP1 PIO。** 需要實機才能開發。

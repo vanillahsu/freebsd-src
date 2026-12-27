@@ -1,0 +1,12 @@
+--- a/mesonbuild/linkers/linkers.py
++++ b/mesonbuild/linkers/linkers.py
+@@ -806,7 +806,8 @@
+                 paths = padding
+             else:
+                 paths = paths + ':' + padding
+-        args.extend(self._apply_prefix(['-rpath', paths]))
++        if paths:
++            args.extend(self._apply_prefix(['-rpath', paths]))
+ 
+         # NOTE: Remove the zigcc check once zig support "-rpath-link"
+         # See https://github.com/ziglang/zig/issues/18713

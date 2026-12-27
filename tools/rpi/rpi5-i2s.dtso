@@ -1,0 +1,11 @@
+/* Enables the I2S output of the Raspberry Pi 5: GPIO18 BCLK, 19 LRCLK, 21 DOUT */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2712";
+};
+
+&i2s_clk_producer {
+	status = "okay";
+};

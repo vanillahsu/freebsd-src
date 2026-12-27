@@ -1,0 +1,123 @@
+--- a/xf86drm.c
++++ b/xf86drm.c
+@@ -3615,6 +3615,42 @@
+     }
+ 
+     return -EINVAL;
++}
++#endif
++
++#ifdef __FreeBSD__
++/*
++ * A driver of a device that is not on PCI creates its nodes in /dev/dri and
++ * describes the device with sysctls, N being the minor without the base of the
++ * node type:
++ *   hw.dri.N.busid       "platform:" and the path in the device tree
++ *   hw.dri.N.compatible  compatible strings, separated by spaces
++ */
++#define FREEBSD_PLATFORM_PREFIX "platform:"
++
++static int get_sysctl_dri_string(int maj, int min, const char *key,
++                                 char *buf, size_t size)
++{
++    char dname[SPECNAMELEN], name[64];
++    size_t len = size - 1;
++    int id;
++
++    if (!devname_r(makedev(maj, min), S_IFCHR, dname, sizeof(dname)))
++        return -EINVAL;
++
++    if (sscanf(dname, "dri/renderD%d", &id) == 1)
++        id -= drmGetMinorBase(DRM_NODE_RENDER);
++    else if (sscanf(dname, "dri/card%d", &id) != 1)
++        return -EINVAL;
++    if (id < 0)
++        return -EINVAL;
++
++    snprintf(name, sizeof(name), "hw.dri.%d.%s", id, key);
++    if (sysctlbyname(name, buf, &len, NULL, 0))
++        return -errno;
++    buf[len] = '\0';
++
++    return 0;
+ }
+ #endif
+ 
+@@ -3639,7 +3675,15 @@
+             return DRM_BUS_VIRTIO;
+      }
+     return subsystem_type;
+-#elif defined(__OpenBSD__) || defined(__DragonFly__) || defined(__FreeBSD__)
++#elif defined(__FreeBSD__)
++    char busid[DRM_PLATFORM_DEVICE_NAME_LEN + sizeof(FREEBSD_PLATFORM_PREFIX)];
++
++    if (get_sysctl_dri_string(maj, min, "busid", busid, sizeof(busid)) == 0 &&
++        strncmp(busid, FREEBSD_PLATFORM_PREFIX,
++                sizeof(FREEBSD_PLATFORM_PREFIX) - 1) == 0)
++        return DRM_BUS_PLATFORM;
++    return DRM_BUS_PCI;
++#elif defined(__OpenBSD__) || defined(__DragonFly__)
+     return DRM_BUS_PCI;
+ #else
+ #warning "Missing implementation of drmParseSubsystemType"
+@@ -4319,6 +4363,22 @@
+     free(name);
+ 
+     return 0;
++#elif defined(__FreeBSD__)
++    char busid[DRM_PLATFORM_DEVICE_NAME_LEN + sizeof(FREEBSD_PLATFORM_PREFIX)];
++    int ret;
++
++    ret = get_sysctl_dri_string(maj, min, "busid", busid, sizeof(busid));
++    if (ret)
++        return ret;
++    if (strncmp(busid, FREEBSD_PLATFORM_PREFIX,
++                sizeof(FREEBSD_PLATFORM_PREFIX) - 1) != 0)
++        return -EINVAL;
++
++    /* drmDevicesEqual() compares all bytes, and they are zero before. */
++    snprintf(fullname, DRM_PLATFORM_DEVICE_NAME_LEN, "%s",
++             busid + sizeof(FREEBSD_PLATFORM_PREFIX) - 1);
++
++    return 0;
+ #else
+ #warning "Missing implementation of drmParseOFBusInfo"
+     return -EINVAL;
+@@ -4379,6 +4439,37 @@
+ 
+     free(*compatible);
+     return err;
++#elif defined(__FreeBSD__)
++    char buf[1024], *next = buf, *str;
++    unsigned int count = 0;
++    int ret;
++
++    ret = get_sysctl_dri_string(maj, min, "compatible", buf, sizeof(buf));
++    if (ret)
++        return ret;
++
++    /* There are at most as many strings as every second byte could start. */
++    *compatible = calloc(strlen(buf) / 2 + 2, sizeof(char *));
++    if (!*compatible)
++        return -ENOMEM;
++
++    while ((str = strsep(&next, " ")) != NULL) {
++        if (*str == '\0')
++            continue;
++        (*compatible)[count] = strdup(str);
++        if (!(*compatible)[count])
++            goto free;
++        count++;
++    }
++
++    return 0;
++
++free:
++    while (count--)
++        free((*compatible)[count]);
++
++    free(*compatible);
++    return -ENOMEM;
+ #else
+ #warning "Missing implementation of drmParseOFDeviceInfo"
+     return -EINVAL;

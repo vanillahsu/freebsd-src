@@ -1,0 +1,74 @@
+#!/bin/sh
+
+# The GPU (v3d) and the display device (rpi_kms) of the Raspberry Pi 5.
+#
+# rpi5_gpu_enable="NO"		start them at boot
+# rpi5_gpu_display="YES"	also load rpi_kms
+# rpi5_gpu_mem="1024"		memory limit for programs that draw, in MB
+#
+# To try it once: service rpi5_gpu onestart
+
+# PROVIDE: rpi5_gpu
+# REQUIRE: LOGIN
+
+. /etc/rc.subr
+
+name=rpi5_gpu
+rcvar=rpi5_gpu_enable
+desc="GPU and display device of the Raspberry Pi 5"
+start_cmd=rpi5_gpu_start
+stop_cmd=rpi5_gpu_stop
+status_cmd=rpi5_gpu_status
+extra_commands=status
+
+rpi5_gpu_start()
+{
+	if kldstat -q -n v3d.ko; then
+		echo "v3d is already loaded."
+		return 0
+	fi
+	kenv hw.v3d.enable=1 > /dev/null
+	kenv hw.v3d.render_node=1 > /dev/null
+	kenv hw.v3d.render_mem="$rpi5_gpu_mem" > /dev/null
+	kenv hw.rpi_kms.enable=1 > /dev/null
+	kldload v3d || return 1
+	if [ "$(sysctl -n dev.v3d.0.state 2> /dev/null)" != ready ]; then
+		warn "the GPU is not ready, see dmesg"
+		kldunload v3d
+		return 1
+	fi
+	if checkyesno rpi5_gpu_display; then
+		kldload -n rpi_kms || return 1
+	fi
+	rpi5_gpu_status
+}
+
+rpi5_gpu_stop()
+{
+	if kldstat -q -n rpi_kms.ko; then
+		kldunload rpi_kms || return 1
+	fi
+	if kldstat -q -n v3d.ko; then
+		kldunload v3d || return 1
+	fi
+}
+
+rpi5_gpu_status()
+{
+	local state
+
+	state=$(sysctl -n dev.v3d.0.state 2> /dev/null) || state="not loaded"
+	echo "GPU: $state"
+	if [ -c /dev/dri/card1 ]; then
+		echo "display device: /dev/dri/card1"
+	else
+		echo "display device: none"
+	fi
+	[ "$state" = ready ]
+}
+
+load_rc_config $name
+: ${rpi5_gpu_enable:=NO}
+: ${rpi5_gpu_display:=YES}
+: ${rpi5_gpu_mem:=1024}
+run_rc_command "$1"

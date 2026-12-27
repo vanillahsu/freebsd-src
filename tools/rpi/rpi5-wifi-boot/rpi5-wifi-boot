@@ -1,0 +1,36 @@
+#!/bin/sh
+# Started by /usr/local/etc/rc.d/rpi5_wifi, writes to its log.
+up=/usr/local/sbin/rpi5-wifi-up
+flag=/var/db/rpi5-wifi.trying
+exec >> /var/log/rpi5-wifi.log 2>&1
+say() { echo "$(date '+%F %T') $*"; }
+
+if ! grep -q 'psk=' /etc/wpa_supplicant.conf 2> /dev/null; then
+	say "no network in /etc/wpa_supplicant.conf, nothing to do"
+	exit 0
+fi
+
+# The flag is still there when the system went down during the last try.
+if [ -e $flag ]; then
+	rm -f $flag; sync
+	say "the last boot ended while joining, Wi-Fi is skipped this time"
+	say "by hand: service rpi5_wifi onestart"
+	exit 0
+fi
+: > $flag && fsync $flag || exit 1
+n=1
+while :; do
+	say "try $n"
+	if sh $up; then
+		rm -f $flag; sync
+		say "connected"
+		exit 0
+	fi
+	# It failed without a crash
+	rm -f $flag; sync
+	[ $n -lt 10 ] || break
+	n=$((n + 1))
+	sleep 30
+done
+say "giving up"
+exit 1

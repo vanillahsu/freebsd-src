@@ -1,0 +1,63 @@
+#!/bin/sh
+#
+# Joins the on-board Wi-Fi in the background after boot.
+# rpi5_wifi_enable="YES" in rc.conf enables it.  Log: /var/log/rpi5-wifi.log
+
+# PROVIDE: rpi5_wifi
+# REQUIRE: LOGIN
+# KEYWORD: nojail shutdown
+
+. /etc/rc.subr
+
+name="rpi5_wifi"
+desc="Join the on-board Wi-Fi in the background"
+rcvar="rpi5_wifi_enable"
+start_cmd="rpi5_wifi_start"
+stop_cmd="rpi5_wifi_stop"
+status_cmd="rpi5_wifi_status"
+
+worker="/usr/local/libexec/rpi5-wifi-boot"
+flag="/var/db/rpi5-wifi.trying"
+pidfile="/var/run/rpi5_wifi.pid"
+log="/var/log/rpi5-wifi.log"
+
+rpi5_wifi_start()
+{
+	# daemon(8) detaches at once, the boot does not wait
+	echo "Joining Wi-Fi in the background, see $log."
+	/usr/sbin/daemon -f -p $pidfile /bin/sh $worker ||
+	    warn "already running"
+	return 0
+}
+
+# A shutdown while the join runs is not a crash.  Wi-Fi stays connected.
+rpi5_wifi_stop()
+{
+	local pid pgid
+
+	pid=$(check_pidfile $pidfile /bin/sh)
+	if [ -n "$pid" ]; then
+		# The whole group: daemon(8), the join and what it waits for.
+		# A running wpa_supplicant and dhclient have their own.
+		pgid=$(ps -o pgid= -p $pid | tr -d ' ')
+		[ -z "$pgid" ] || kill -TERM -- -$pgid
+		wait_for_pids $pid
+	fi
+	rm -f $flag
+	return 0
+}
+
+rpi5_wifi_status()
+{
+	if [ -n "$(check_pidfile $pidfile /bin/sh)" ]; then
+		echo "still trying"
+	else
+		echo "not running, it ends after a join"
+	fi
+	tail -5 $log 2> /dev/null
+	ifconfig wlan0 2> /dev/null | grep -E 'inet |status'
+}
+
+load_rc_config $name
+: ${rpi5_wifi_enable:="NO"}
+run_rc_command "$1"
