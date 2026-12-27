@@ -1,0 +1,16 @@
+#
+# RPI4 -- Kernel configuration for the Raspberry Pi 4 and Compute Module 4
+#
+# GENERIC with what is useful on these boards, but not enabled for all other
+# boards.  Use RPI4-NODEBUG for normal operation.
+#
+
+include		GENERIC
+
+ident		RPI4
+
+# Buttons on GPIO pins
+device		gpiokeys
+
+# /dev/spigenX.Y for programs that use SPI.  Needs dtparam=spi=on.
+device		spigen

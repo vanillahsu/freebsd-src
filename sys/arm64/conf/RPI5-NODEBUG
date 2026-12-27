@@ -1,0 +1,11 @@
+#
+# RPI5-NODEBUG -- RPI5 without the debugging options that make it slow
+#
+
+include		RPI5
+include		"std.nodebug"
+
+ident		RPI5-NODEBUG
+
+# Dump and reboot after a panic, there is often no console to use ddb(4) with.
+options 	KDB_UNATTENDED

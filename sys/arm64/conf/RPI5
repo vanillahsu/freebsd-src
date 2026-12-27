@@ -1,0 +1,24 @@
+#
+# RPI5 -- Kernel configuration for the Raspberry Pi 5
+#
+# GENERIC with what is useful on the Raspberry Pi 5, but not enabled
+# for all other boards.  Use RPI5-NODEBUG for normal operation.
+#
+
+include		GENERIC
+
+ident		RPI5
+
+# The power button.  Set hw.gpiokeys.poweroff=1 to shut down with it.
+device		gpiokeys
+
+# /dev/spigenX.Y for programs that use SPI.  Needs dtparam=spi=on.
+device		spigen
+
+# HDMI audio.  Set hw.bcm2712_hdmi_audio.enable=1 to use it.
+device		bcm2712_hdmi_audio
+
+# Camera Module 2.  Needs dtoverlay=imx219.
+device		video
+device		rp1_csi
+device		imx219
