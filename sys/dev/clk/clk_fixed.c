@@ -407,6 +407,9 @@ clk_fixed_probe(device_t dev)
 {
 	intptr_t clk_type;
 
+	if (!ofw_bus_status_okay(dev))
+		return (ENXIO);
+
 	clk_type = ofw_bus_search_compatible(dev, compat_data)->ocd_data;
 	switch (clk_type) {
 	case CLK_TYPE_FIXED:

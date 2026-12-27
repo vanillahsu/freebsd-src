@@ -1016,8 +1016,13 @@ _clknode_set_freq(struct clknode *clknode, uint64_t *freq, int flags,
 		if ((flags & CLK_SET_DRYRUN) == 0 || bootverbose)
 			printf("Cannot set frequency for clk: %s, error: %d\n",
 			    clknode->name, rv);
-		if ((flags & CLK_SET_DRYRUN) == 0)
-			clknode_refresh_cache(clknode, parent_freq);
+		if ((flags & CLK_SET_DRYRUN) == 0) {
+			/* The parent might have been changed before failing. */
+			if (clknode->parent_cnt == 0 ||
+			    clknode_get_freq(clknode->parent,
+			    &parent_freq) == 0)
+				clknode_refresh_cache(clknode, parent_freq);
+		}
 		return (rv);
 	}
 
