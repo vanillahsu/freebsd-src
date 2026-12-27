@@ -80,13 +80,7 @@ log=$ROOT/image.log
 dest=$work/root meta=$work/METALOG
 mkdir "$dest"
 
-mk() {
-	(cd "$SRC" && MAKEOBJDIRPREFIX="$ROOT/obj" python3 \
-	    tools/build/make.py --cross-bindir="$ROOT/tools-xbin" \
-	    TARGET=arm64 TARGET_ARCH=aarch64 -j"${JOBS:-10}" -DNO_ROOT \
-	    DESTDIR="$dest" METALOG="$meta" "$@") >> "$log" 2>&1 ||
-	    die "make $1 failed, see $log"
-}
+. "$HERE/board-files.sh"
 echo "installing the userland"
 # The same options as in build-world.sh
 mk installworld $(cat "$ROOT/obj/world.opts")
@@ -97,17 +91,6 @@ mk installkernel KERNCONF=$conf WITHOUT_KERNEL_SYMBOLS=yes \
     WITHOUT_MODULES="$skip"
 mk installkernel KERNCONF=$other KODIR=/boot/kernel.$other \
     WITHOUT_KERNEL_SYMBOLS=yes WITHOUT_MODULES="$skip"
-
-# dir PATH MODE / put PATH MODE [OWNER]: record a directory or file
-dir() {
-	mkdir -p "$dest/$1"
-	echo "./$1 type=dir uname=${3:-root} gname=${3:-wheel} mode=$2" >> "$meta"
-}
-put() {
-	grep -v "^\./$1 " "$meta" > "$meta.new" || :
-	mv "$meta.new" "$meta"
-	echo "./$1 type=file uname=${3:-root} gname=${3:-wheel} mode=$2" >> "$meta"
-}
 
 echo "configuring"
 dir boot/kernel.$other 0755
@@ -207,88 +190,7 @@ put etc/wpa_supplicant.conf 0600
 : > "$dest/firstboot"
 put firstboot 0644
 
-# Radio firmware and its licences
-dir boot/firmware 0755
-for f in "$ROOT"/firmware-rpi5-wifi/*; do
-	cp "$f" "$dest/boot/firmware/"
-	put "boot/firmware/${f##*/}" 0444
-done
-if [ $board = rpi5 ]; then
-	dir boot/firmware/rpibt 0755
-	for f in BCM4345C0.hcd LICENCE.cypress; do
-		cp "$ROOT/firmware-rpi5-bluetooth/$f" "$dest/boot/firmware/rpibt/"
-		put boot/firmware/rpibt/$f 0444
-	done
-fi
-# The on-board Wi-Fi at boot, as rpi5-wifi-boot/install.sh installs it
-for d in usr/local usr/local/bin usr/local/etc usr/local/etc/rc.d \
-    usr/local/libexec usr/local/sbin; do
-	dir $d 0755
-done
-# wifi SOURCE PATH: the scripts have the name of the board in all names
-wifi() {
-	sed "s/rpi5\([-_]wifi\)/$board\1/g" "$HERE/$1" > "$dest/$2"
-	put "$2" 0555
-}
-wifi rpi5-wifi-boot/rpi5_wifi usr/local/etc/rc.d/${board}_wifi
-wifi rpi5-wifi-boot/rpi5-wifi-boot usr/local/libexec/$board-wifi-boot
-wifi rpi5-wifi-up.sh usr/local/sbin/$board-wifi-up
-cp "$HERE/docs/$doc" "$dest/root/"
-put root/$doc 0644
-
-if [ $board = rpi5 ]; then
-	cp "$HERE/rpi5-check.sh" "$HERE/rpi5-nvme-root.sh" \
-	    "$HERE/rpi5-wifi-join-test.sh" "$HERE/rpi5-wifi-speed.sh" "$dest/root/"
-	put root/rpi5-wifi-join-test.sh 0755
-	put root/rpi5-wifi-speed.sh 0755
-	put root/rpi5-check.sh 0755
-	put root/rpi5-nvme-root.sh 0755
-	cp "$HERE/rpi5-gpu-boot/rpi5_gpu" "$dest/usr/local/etc/rc.d/"
-	put usr/local/etc/rc.d/rpi5_gpu 0555
-	gpu=$ROOT/rpi5-test-kernel/rpi5-kms-test.txz
-	if [ -f "$gpu" ]; then
-		echo "installing OpenGL ES"
-		cp "$HERE/rpi5-gpu-boot/rpi5-gpu-run" "$dest/usr/local/bin/"
-		put usr/local/bin/rpi5-gpu-run 0555
-		mkdir "$work/gpu"
-		# Without its modules: the image uses those of its own kernels.
-		tar xf "$gpu" -C "$work/gpu" --exclude 'kms/RPI5*' ||
-		    die "cannot unpack $gpu"
-		cp "$HERE/mesa-rpi5/kms-test.sh" "$work/gpu/kms/test.sh"
-		cp "$HERE/mesa-rpi5/desktop.sh" "$work/gpu/kms/"
-		mkdir -p "$work/gpu/kms/bin"
-		cp "$HERE/mesa-rpi5/gpu-run" "$HERE/mesa-rpi5/cpu-run" "$work/gpu/kms/bin/"
-		for f in mesa-26.3.3/docs/license.rst libdrm-2.4.134/xf86drm.h; do
-			tar xf "$ROOT/mesa-rpi5/distfiles/${f%%/*}.tar.xz" \
-			    -C "$work/gpu" "$f" || die "no $f"
-		done
-		cp "$work/gpu/mesa-26.3.3/docs/license.rst" \
-		    "$work/gpu/kms/LICENCE.mesa"
-		sed -n '/^ \* Copyright/,/\*\//p' \
-		    "$work/gpu/libdrm-2.4.134/xf86drm.h" \
-		    > "$work/gpu/kms/LICENCE.libdrm"
-		cp -R "$work/gpu/kms" "$dest/usr/local/rpi5-gpu"
-		(cd "$dest" && find usr/local/rpi5-gpu -type d) | sort |
-		    while read -r f; do dir "$f" 0755; done
-		(cd "$dest" && find usr/local/rpi5-gpu -type f) | sort |
-		    while read -r f; do
-			case $f in
-			*/LICENCE.*) put "$f" 0444 ;;
-			*) put "$f" 0555 ;;
-			esac
-		done
-	else
-		echo "without OpenGL ES, there is no $gpu"
-	fi
-	echo "building rp1cam"
-	(cd "$SRC" && MAKEOBJDIRPREFIX="$ROOT/obj" python3 tools/build/make.py \
-	    --cross-bindir="$ROOT/tools-xbin" TARGET=arm64 TARGET_ARCH=aarch64 \
-	    buildenv BUILDENV_SHELL='make -C tools/tools/rp1cam obj all' \
-	    $(cat "$ROOT/obj/world.opts")) >> "$log" 2>&1 ||
-	    die "building rp1cam failed, see $log"
-	cp "$obj/tools/tools/rp1cam/rp1cam" "$dest/usr/local/bin/"
-	put usr/local/bin/rp1cam 0555
-fi
+board_files
 
 if [ -n "$key" ]; then
 	# No password: the user logs in with the key only.  root has no

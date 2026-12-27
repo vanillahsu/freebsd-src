@@ -101,6 +101,55 @@ sudo dd if=rpi5.img of=/dev/rdiskN bs=4m
 - 要換核心,在 FreeBSD 裡用 `nextboot -k` 或改 `/boot/loader.conf`。
 - 找不到系統時,畫面會顯示 `SD check` 與 SD 卡的偵測結果。
 
+## 不換 SD 卡更新(`rpi5-update`)
+
+更新核心、模組,以及映像加上的檔案(Wi-Fi 與藍牙韌體、開機服務、GPU 函式庫與桌面腳本、測試程式)。**不更新** FreeBSD 本身的程式,也不改 `/etc`、`loader.conf`、`config.txt` 和 Wi-Fi 密碼;新版如果需要新的設定,要自己加。
+
+在 Mac 上,核心編譯完成後:
+
+```sh
+./build-update.sh                 # 產生 ../../../rpi5-update.txz,約 35 MB;-K RPI5 換成除錯核心
+scp ../../../rpi5-update.txz freebsd@<Pi 的位址>:/tmp/
+```
+
+核心和目前的原始碼不符,或編譯時有未 commit 的修改,會停下來;加 `-f` 可以略過。
+
+在 Pi 上以 root 執行:
+
+```sh
+rm -rf /var/tmp/rpi5-update; tar xf /tmp/rpi5-update.txz -C /var/tmp
+sh /var/tmp/rpi5-update/rpi5-update.sh install
+shutdown -r now
+```
+
+第一次 `install` 只準備一個開機程式的測試,不安裝任何東西。重開後再執行一次同樣的 `install`:它先確認 loader 真的能把「只用一次」寫回磁碟,才會安裝。不能寫的話,一個會當住的核心就會每次都被選中,所以會拒絕安裝。
+
+安裝後重開,用的是新核心。確認正常後:
+
+```sh
+rpi5-update confirm
+shutdown -r now
+```
+
+| 指令 | 作用 |
+|---|---|
+| `rpi5-update status` | 目前、預設與等待確認的版本 |
+| `rpi5-update try` | 下次開機再試一次新核心 |
+| `rpi5-update cancel` | 移除還沒確認的更新;新核心正在執行時,先重開再執行一次 |
+| `rpi5-update rollback` | 退回上一次確認之前,核心和檔案都還原;之後要重開機 |
+| `rpi5-update clean` | 列出不再需要的舊更新,加 `yes` 才刪除;不會刪不是它裝的核心 |
+
+目前只在虛擬機測過(2026-12-27),還沒有在板子上用過:連續更新兩次再退回、沒有確認、新核心當機或損壞、確認後第一次開機當住,以及 `install`、`confirm`、`rollback` 在每次 `fsync` 之前斷電(共 50 個時間點),全部通過。板子的 SD 卡是否真的依順序寫入,未測。
+
+保護方式:
+
+- 新核心放在 `/boot/kernel.<編號>`,原本的核心不動。沒有 `confirm` 以前只用 `nextboot` 選一次,當機、斷電或重開後都回到舊核心。
+- 其他檔案在 `confirm` 時才更換,舊的留在 `/var/db/rpi5-update/`。`confirm` 後的第一次開機如果沒有完成,再開機時 `rpi5_update` 服務會自動退回;這次開機仍是新核心,再重開一次才是舊核心。所以 `confirm` 後第一次開機的前兩分鐘不要直接拔電源,那也算沒有完成;正常重開機沒有關係。
+- 這個保護不包括新核心在 `confirm` 之後才出現、而且早於 `rc` 的問題。
+- 換掉的檔案如果自己改過,`rollback` 會把改過的版本留在 `/var/db/rpi5-update/edited/`。
+- 中途斷電後先看 `rpi5-update status`,再重新執行同一個指令。`confirm` 中斷後若回到舊核心,要先 `try` 並重開。
+- 用 `rpi5-nvme-root.sh` 把根目錄移到 NVMe 後,`/boot` 是共用的,但 `/var/db/rpi5-update/` 不是:只在 NVMe 的系統上使用這個工具。
+
 ## 把根目錄放在 NVMe
 
 目前的 U-Boot 不能從 NVMe 開機,所以 SD 卡要留著:它負責開機並保存 `/boot`(loader、核心、模組),其他都放在 NVMe。

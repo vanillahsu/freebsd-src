@@ -41,6 +41,8 @@ cd src/tools/rpi
 | 路徑 | 用途 |
 |---|---|
 | `build-world.sh`、`build-kernel.sh`、`build-image.sh` | 編譯使用者空間、核心,產生 SD 卡映像 |
+| `build-update.sh`、`rpi5-update.sh`、`rpi5_update` | 不換 SD 卡更新核心與模組:產生更新包、在板子上安裝與退回、開機失敗時自動退回,見 [docs/RPI5.md](docs/RPI5.md) |
+| `board-files.sh` | 映像和更新包共用的檔案清單 |
 | `build-arch.sh` | 確認其他平台的核心仍可編譯 |
 | [docs/RPI5.md](docs/RPI5.md)、[docs/RPI4.md](docs/RPI4.md) | 使用說明與實機測試結果 |
 | [docs/specs/](docs/specs/README.md) | 設計文件 |

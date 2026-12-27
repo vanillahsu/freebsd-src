@@ -1,0 +1,39 @@
+#!/bin/sh
+
+# Part of rpi5-update, which installs this.  If the first boot after
+# "rpi5-update confirm" does not finish, the next one undoes the update.
+
+# PROVIDE: rpi5_update
+# REQUIRE: FILESYSTEMS
+# BEFORE: NETWORKING LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=rpi5_update
+desc="Undo an update that does not start"
+start_cmd=rpi5_update_start
+stop_cmd=rpi5_update_stop
+tool=/usr/local/sbin/rpi5-update
+
+rpi5_update_start()
+{
+	[ -x $tool ] && [ -f /var/db/rpi5-update/unproven ] || return 0
+	$tool boot
+	# During a boot, $$ is /etc/rc itself: it runs its scripts in subshells.
+	# Looking for its name does not do, some of them stay in the background.
+	/usr/sbin/daemon -f /bin/sh -c "sleep 30
+	    while kill -0 $$; do sleep 10; done
+	    sleep 30; exec $tool booted"
+}
+
+# A restart soon after the boot is no failure.  This does not run when the system
+# is stopped while it still boots: init(8) then skips rc.shutdown.
+rpi5_update_stop()
+{
+	[ -x $tool ] && [ -f /var/db/rpi5-update/unproven ] || return 0
+	$tool booted
+}
+
+load_rc_config $name
+run_rc_command "$1"

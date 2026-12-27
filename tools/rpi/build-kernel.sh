@@ -9,12 +9,14 @@ CONF=${1:-GENERIC}; [ $# -gt 0 ] && shift
 # iwlwifi and rtw89 (PCIe Wi-Fi cards) need a newer clang than the one of Xcode.
 SKIP=${SKIP_MODULES-iwlwifi rtw89}
 cd "$SRC" || exit 1
+rm -f "$ROOT/obj/kernel.$CONF.ok"
 MAKEOBJDIRPREFIX="$ROOT/obj" python3 tools/build/make.py \
     --cross-bindir="$ROOT/tools-xbin" TARGET=arm64 TARGET_ARCH=aarch64 \
     -j${JOBS:-10} buildkernel KERNCONF="$CONF" -DWITHOUT_CLEAN \
     WITHOUT_MODULES="$SKIP" "$@" \
     > "$ROOT/kernel-$CONF.log" 2>&1
 rc=$?
+[ $rc != 0 ] || : > "$ROOT/obj/kernel.$CONF.ok"
 echo "rc=$rc"
 grep -n 'error:\|\*\*\* \[' "$ROOT/kernel-$CONF.log" | head -40
 exit $rc
