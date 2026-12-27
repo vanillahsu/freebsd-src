@@ -1100,6 +1100,25 @@ kms_dirty(struct kms_client *client, struct kms_dirty *arg)
 	return (error);
 }
 
+/*
+ * There is no hardware cursor.  Removing it works nevertheless: wlroots does
+ * so with each image, and gives up if that fails.
+ */
+static int
+kms_set_cursor(struct kms_client *client, struct kms_cursor *arg)
+{
+	if (client->sc->master != client)
+		return (EACCES);
+	if (arg->flags == 0 ||
+	    (arg->flags & ~(KMS_CURSOR_BO | KMS_CURSOR_MOVE)) != 0)
+		return (EINVAL);
+	if (arg->crtc_id != KMS_ID_CRTC)
+		return (ENOENT);
+	if ((arg->flags & KMS_CURSOR_BO) == 0 || arg->handle != 0)
+		return (ENXIO);
+	return (0);
+}
+
 static int
 kms_get_encoder(struct kms_softc *sc, struct kms_encoder *arg)
 {
@@ -1458,7 +1477,7 @@ kms_ioctl_locked(struct kms_client *client, u_long cmd, caddr_t data)
 	sc = client->sc;
 	switch (cmd) {
 	case KMS_GET_MAGIC:
-		/* Only root can open the device, so all are trusted. */
+		/* Who may open the device is trusted. */
 		((struct kms_auth *)data)->magic = 1;
 		return (0);
 	case KMS_AUTH_MAGIC:
@@ -1487,6 +1506,11 @@ kms_ioctl_locked(struct kms_client *client, u_long cmd, caddr_t data)
 		return (kms_get_crtc(sc, (struct kms_crtc *)data));
 	case KMS_SETCRTC:
 		return (kms_set_crtc(client, (struct kms_crtc *)data));
+	case KMS_CURSOR:
+		return (kms_set_cursor(client, (struct kms_cursor *)data));
+	case KMS_CURSOR2:
+		return (kms_set_cursor(client,
+		    &((struct kms_cursor2 *)data)->cursor));
 	case KMS_GETENCODER:
 		return (kms_get_encoder(sc, (struct kms_encoder *)data));
 	case KMS_GETCONNECTOR:

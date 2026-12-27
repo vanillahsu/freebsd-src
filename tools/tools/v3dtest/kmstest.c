@@ -531,6 +531,44 @@ test_position(int fd)
 	munmap(p, d.size);
 }
 
+static int
+cursor_set(int fd, uint32_t flags, uint32_t id, uint32_t handle)
+{
+	struct kms_cursor2 c2 = { .cursor = { .flags = flags, .crtc_id = id,
+	    .handle = handle, .width = 64, .height = 64 } };
+	int error;
+
+	error = req(fd, KMS_CURSOR, &(struct kms_cursor){ .flags = flags,
+	    .crtc_id = id, .handle = handle, .width = 64, .height = 64 });
+	return (req(fd, KMS_CURSOR2, &c2) == error ? error : -1);
+}
+
+/* None in hardware, but it can be removed */
+static void
+test_cursor(int fd)
+{
+	struct kms_create_dumb d;
+	int fd2;
+
+	check(cursor_set(fd, KMS_CURSOR_BO, crtc, 0) == 0 &&
+	    cursor_set(fd, KMS_CURSOR_BO | KMS_CURSOR_MOVE, crtc, 0) == 0,
+	    "the cursor is removed");
+	if (dumb_create(fd, 64, 64, &d) != 0)
+		err(1, "buffer");
+	check(cursor_set(fd, KMS_CURSOR_BO, crtc, d.handle) == ENXIO &&
+	    cursor_set(fd, KMS_CURSOR_MOVE, crtc, 0) == ENXIO,
+	    "no hardware cursor");
+	check(cursor_set(fd, 0, crtc, 0) == EINVAL &&
+	    cursor_set(fd, 0x5, crtc, 0) == EINVAL &&
+	    cursor_set(fd, KMS_CURSOR_BO, crtc + 1, 0) == ENOENT,
+	    "bad requests");
+	dumb_destroy(fd, d.handle);
+	fd2 = dev_open(card);
+	check(cursor_set(fd2, KMS_CURSOR_BO, crtc, 0) == EACCES,
+	    "not for a second program");
+	close(fd2);
+}
+
 static void
 test_flips(int fd)
 {
@@ -925,6 +963,7 @@ main(int argc, char **argv)
 	test_master(fd);
 	test_display(fd);
 	test_position(fd);
+	test_cursor(fd);
 	test_flips(fd);
 	test_prime(fd);
 	test_render(fd);

@@ -139,6 +139,24 @@ struct kms_crtc {
 	struct kms_mode	mode;
 };
 
+struct kms_cursor {
+	uint32_t	flags;
+#define	KMS_CURSOR_BO		0x01	/* Set or remove the image */
+#define	KMS_CURSOR_MOVE		0x02
+	uint32_t	crtc_id;
+	int32_t		x;
+	int32_t		y;
+	uint32_t	width;
+	uint32_t	height;
+	uint32_t	handle;		/* 0: no cursor */
+};
+
+struct kms_cursor2 {
+	struct kms_cursor	cursor;
+	int32_t			hot_x;
+	int32_t			hot_y;
+};
+
 struct kms_encoder {
 	uint32_t	encoder_id;
 	uint32_t	encoder_type;
@@ -307,6 +325,7 @@ struct kms_destroy_dumb {
 #define	KMS_GETRESOURCES	_IOWR('d', 0xa0, struct kms_resources)
 #define	KMS_GETCRTC		_IOWR('d', 0xa1, struct kms_crtc)
 #define	KMS_SETCRTC		_IOWR('d', 0xa2, struct kms_crtc)
+#define	KMS_CURSOR		_IOWR('d', 0xa3, struct kms_cursor)
 #define	KMS_GETENCODER		_IOWR('d', 0xa6, struct kms_encoder)
 #define	KMS_GETCONNECTOR	_IOWR('d', 0xa7, struct kms_connector)
 #define	KMS_GETPROPERTY		_IOWR('d', 0xaa, struct kms_get_property)
@@ -325,5 +344,6 @@ struct kms_destroy_dumb {
 #define	KMS_OBJ_GETPROPERTIES						\
 	_IOWR('d', 0xb9, struct kms_obj_get_properties)
 #define	KMS_OBJ_SETPROPERTY	_IOWR('d', 0xba, struct kms_obj_set_property)
+#define	KMS_CURSOR2		_IOWR('d', 0xbb, struct kms_cursor2)
 
 #endif /* !_BCM2712_RPI_KMS_DRM_H_ */
