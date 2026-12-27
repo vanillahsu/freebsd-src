@@ -1555,10 +1555,20 @@ do_lock_normal(struct thread *td, struct umutex *m, uint32_t flags,
 				continue;
 			}
 
-			/* rv == 1 with a real owner, fall through to sleep. */
 			rv = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 			if (rv != 0)
 				return (rv);
+
+			/*
+			 * The mutex was terminated after the owner was
+			 * read above.  Restart, there is no owner to
+			 * wake us up.
+			 */
+			if (owner == UMUTEX_RB_OWNERDEAD ||
+			    owner == UMUTEX_RB_NOTRECOV)
+				continue;
+
+			/* A real owner, fall through to sleep. */
 		}
 
 		if (mode == _UMUTEX_TRY)
@@ -1659,6 +1669,15 @@ again:
 		if (error == -1)
 			return (EFAULT);
 		if (error == 1) {
+			/*
+			 * If rb == true, the thread is exiting
+			 * anyway.  There is no point in handling
+			 * stops, and we must not abort rb list
+			 * handling.
+			 */
+			if (rb)
+				goto again;
+
 			error = thread_suspend_check_transient(td,
 			    TSC_NOSUSPEND);
 			if (error != 0)
@@ -1688,7 +1707,8 @@ again:
 		newlock |= UMUTEX_CONTESTED;
 	error = casueword32(&m->m_owner, owner, &old, newlock);
 	umtxq_lock(&key);
-	umtxq_signal(&key, 1);
+	/* Nobody unlocks a not-recoverable mutex, wake up all waiters. */
+	umtxq_signal(&key, newlock == UMUTEX_RB_NOTRECOV ? INT_MAX : 1);
 	umtxq_unbusy(&key);
 	umtxq_unlock(&key);
 	umtx_key_release(&key);
@@ -1697,6 +1717,8 @@ again:
 	if (error == 1) {
 		if (old != owner)
 			return (EINVAL);
+		if (rb)
+			goto again;
 		error = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 		if (error != 0)
 			return (error);
@@ -1768,7 +1790,7 @@ again:
 		MPASS((owner & ~UMUTEX_CONTESTED) == 0 ||
 		    owner == UMUTEX_RB_OWNERDEAD ||
 		    owner == UMUTEX_RB_NOTRECOV);
-		umtxq_signal(&key, 1);
+		umtxq_signal(&key, owner == UMUTEX_RB_NOTRECOV ? INT_MAX : 1);
 	}
 	umtxq_unbusy(&key);
 	umtxq_unlock(&key);
@@ -1844,10 +1866,10 @@ do_wake2_umutex(struct thread *td, struct umutex *m, uint32_t flags)
 	}
 
 	umtxq_lock(&key);
-	if (error == EFAULT) {
+	if (error == EFAULT || owner == UMUTEX_RB_NOTRECOV) {
 		umtxq_signal(&key, INT_MAX);
 	} else if (count != 0 && ((owner & ~UMUTEX_CONTESTED) == 0 ||
-	    owner == UMUTEX_RB_OWNERDEAD || owner == UMUTEX_RB_NOTRECOV))
+	    owner == UMUTEX_RB_OWNERDEAD))
 		umtxq_signal(&key, 1);
 	umtxq_unbusy(&key);
 	umtxq_unlock(&key);
@@ -2590,6 +2612,8 @@ usrloop:
 		if (error == -1)
 			return (EFAULT);
 		if (error == 1) {
+			if (rb)
+				goto usrloop;
 			error = thread_suspend_check_transient(td, TSC_SLEEPQ);
 			if (error != 0)
 				return (error);
@@ -2616,6 +2640,9 @@ usrloop:
 		/* userland messed the mutex */
 		return (error);
 	}
+	/* umtx_pi_drop() woke up one waiter, wake up the rest. */
+	if (new_owner == UMUTEX_RB_NOTRECOV)
+		umtxq_signal(&key, INT_MAX);
 	umtxq_unlock(&key);
 
 	/*
@@ -2628,7 +2655,11 @@ usrloop:
 		new_owner |= UMUTEX_CONTESTED;
 again:
 	error = casueword32(&m->m_owner, owner, &old, new_owner);
+	if (error == 1 && old != owner)
+		error = EINVAL;
 	if (error == 1) {
+		if (rb)
+			goto again;
 		error = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 		if (error == 0)
 			goto again;
@@ -2637,8 +2668,6 @@ again:
 	umtx_key_release(&key);
 	if (error == -1)
 		return (EFAULT);
-	if (error == 0 && old != owner)
-		return (EINVAL);
 	return (error);
 }
 
@@ -2822,7 +2851,7 @@ do_unlock_pp(struct thread *td, struct umutex *m, uint32_t flags, bool rb)
 	struct umtx_key key;
 	struct umtx_q *uq, *uq2;
 	struct umtx_pi *pi;
-	uint32_t id, owner, rceiling;
+	uint32_t id, newlock, owner, rceiling;
 	int error, pri, new_inherited_pri;
 	bool su;
 
@@ -2865,12 +2894,12 @@ do_unlock_pp(struct thread *td, struct umutex *m, uint32_t flags, bool rb)
 	 * to lock the mutex, it is necessary because thread priority
 	 * has to be adjusted for such mutex.
 	 */
-	error = suword32(&m->m_owner, umtx_unlock_val(flags, rb) |
-	    UMUTEX_CONTESTED);
+	newlock = umtx_unlock_val(flags, rb) | UMUTEX_CONTESTED;
+	error = suword32(&m->m_owner, newlock);
 
 	umtxq_lock(&key);
 	if (error == 0)
-		umtxq_signal(&key, 1);
+		umtxq_signal(&key, newlock == UMUTEX_RB_NOTRECOV ? INT_MAX : 1);
 	umtxq_unbusy(&key);
 	umtxq_unlock(&key);
 
