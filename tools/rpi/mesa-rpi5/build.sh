@@ -11,6 +11,7 @@ R=$(cd "${RPI_WORK:-$SRC/..}" && pwd)
 mkdir -p "$1"; W=$(cd "$1" && pwd); D=$R/mesa-rpi5/distfiles
 [ -z "$(ls -A "$W")" ] || { echo "$W is not empty"; exit 1; }
 A=$R/obj$SRC/arm64.aarch64; O=$A/tmp; P=/opt/v3d-mesa; J=${J:-10}
+[ -f "$D/wayland-1.26.0_1.pkg" ] || { echo "sh setup.sh mesa tells what is missing"; exit 1; }
 (cd "$D" && shasum -a 256 -c -s "$T/distfiles/SHA256SUMS")
 
 echo "== tools"
@@ -21,6 +22,19 @@ mkdir "$W/src" "$W/bison-obj" "$W/pc"
 for f in bison-3.8.2 libdrm-2.4.134 mesa-26.3.3; do tar xf "$D/$f.tar.xz" -C "$W/src"; done
 (cd "$W/bison-obj" && ../src/bison-3.8.2/configure --prefix="$W/bison" --disable-nls --disable-dependency-tracking && make -j$J && make install) > "$W/bison.log" 2>&1
 (cd "$W/src/libdrm-2.4.134" && patch -s -p1 < "$T/../libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch")
+# Official packages of FreeBSD, only to link with: nothing of them runs here.
+Y=$W/wayland; mkdir "$Y"
+for f in wayland-1.26.0_1 wayland-protocols-1.49 libffi-3.8.2 libepoll-shim-0.0.20240608; do
+	tar xf "$D/$f.pkg" -C "$Y" '/usr/local/*'; done
+for f in wayland-client wayland-server wayland-egl-backend epoll-shim libffi; do
+	sed "s|^prefix=.*|prefix=$Y/usr/local|; s|=/usr/local|=$Y/usr/local|" "$Y/usr/local/libdata/pkgconfig/$f.pc" > "$W/pc/$f.pc"; done
+# libEGL has to name these two as well: its path to them does not hold for the
+# libraries that libwayland-client needs.
+sed "s|-lwayland-client|& -Wl,--no-as-needed -lepoll-shim -lffi -Wl,--as-needed|" "$W/pc/wayland-client.pc" > "$W/pc/new"
+mv "$W/pc/new" "$W/pc/wayland-client.pc"
+sed "s|^prefix=.*|prefix=$Y/usr/local|" "$Y/usr/local/share/pkgconfig/wayland-protocols.pc" > "$W/pc/wayland-protocols.pc"
+printf '#!/bin/sh\nexec python3 -I "%s" "$@"\n' "$T/wayland-scanner.py" > "$W/venv/bin/wayland-scanner"
+chmod 755 "$W/venv/bin/wayland-scanner"
 export PATH="$W/venv/bin:$W/bison/bin:$PATH"
 cat > "$W/cross.ini" <<E
 [constants]
@@ -37,8 +51,8 @@ pkg-config = 'pkgconf'
 [built-in options]
 c_args = f + ['-Wno-unused-command-line-argument']
 cpp_args = f + ['-Wno-unused-command-line-argument', '-stdlib=libc++']
-c_link_args = f + ['-Wl,--undefined-version']
-cpp_link_args = f + ['-Wl,--undefined-version', '-stdlib=libc++']
+c_link_args = f + ['-Wl,--undefined-version', '-Wl,-z,origin', '-Wl,-rpath,\$ORIGIN/wayland']
+cpp_link_args = f + ['-Wl,--undefined-version', '-Wl,-z,origin', '-Wl,-rpath,\$ORIGIN/wayland', '-stdlib=libc++']
 [properties]
 pkg_config_libdir = ['$W/pc']
 needs_exe_wrapper = true
@@ -58,7 +72,7 @@ build() {	# name source options...
 build libdrm libdrm-2.4.134 -Dauto_features=disabled -Dtests=false -Dudev=false
 sed "s|^prefix=.*|prefix=$W/stage$P|" "$W/stage$P/libdata/pkgconfig/libdrm.pc" > "$W/pc/libdrm.pc"
 sed "s|=/usr|=$O/usr|; s|=/lib|=$O/lib|" "$O/usr/libdata/pkgconfig/zlib.pc" > "$W/pc/zlib.pc"
-build mesa mesa-26.3.3 -Dgallium-drivers=v3d,softpipe -Dvulkan-drivers= -Dplatforms= -Degl-native-platform=surfaceless \
+build mesa mesa-26.3.3 -Dgallium-drivers=v3d,softpipe -Dvulkan-drivers= -Dplatforms=wayland -Dlegacy-wayland= -Degl-native-platform=surfaceless \
     -Degl=enabled -Dgles2=enabled -Dgles1=disabled -Dopengl=true -Dgbm=enabled -Dglx=disabled -Dglvnd=disabled \
     -Dllvm=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dzstd=disabled -Dzlib=enabled -Dshader-cache=enabled \
     -Dlibunwind=disabled -Dvalgrind=disabled -Dlmsensors=disabled -Ddisplay-info=disabled -Dxlib-lease=disabled \
@@ -70,6 +84,13 @@ G=$W/pack/gles; L=$W/stage$P; mkdir -p "$G/lib"
     -O2 -Wall -Wextra -I"$L/include" -o "$G/glestest" "$T/glestest.c" -L"$L/lib" -lEGL -lGLESv2 -lm -Wl,-rpath-link,"$L/lib"
 for l in libEGL.so.1 libGLESv2.so.2 libdrm.so.2 libgallium-26.3.3.so; do
 	cp -L "$L/lib/$l" "$G/lib/$l"; "$O/usr/bin/llvm-objcopy" --strip-unneeded "$G/lib/$l"; done
+# For systems without the package wayland.  Its own libraries come first, as the
+# programs that use Wayland load them before libEGL.
+mkdir "$G/lib/wayland"
+for l in libwayland-client.so.0 libepoll-shim.so.0 libffi.so.8; do
+	cp -L "$Y/usr/local/lib/$l" "$G/lib/wayland/$l"; done
+for f in wayland-1.26.0_1 wayland-protocols-1.49 libepoll-shim-0.0.20240608 libffi-3.8.2; do
+	cp "$Y/usr/local/share/licenses/$f/MIT" "$G/lib/wayland/LICENCE.${f%%-[0-9]*}"; done
 cp "$T/test.sh" "$G/"
 for K in RPI5 RPI5-NODEBUG; do mkdir "$G/$K"; cp "$A/sys/$K/modules$SRC/sys/modules/v3d/v3d.ko" "$G/$K/"; done
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname wheel -cJf "$W/rpi5-gles-test.txz" -C "$W/pack" gles
@@ -80,6 +101,12 @@ for l in libgbm.so.1 gbm/dri_gbm.so; do
 	cp -L "$L/lib/$l" "$k/lib/$l"; "$O/usr/bin/llvm-objcopy" --strip-unneeded "$k/lib/$l"; done
 $CC -I"$L/include" -o "$k/gpubench" "$T/gpubench.c" -L"$L/lib" -lEGL -lGLESv2 -Wl,-rpath-link,"$L/lib"
 $CC -I"$L/include" -I"$L/include/libdrm" -o "$k/kmsgles" "$T/kmsgles.c" -L"$L/lib" -lEGL -lGLESv2 -lgbm -ldrm -lm -Wl,-rpath-link,"$L/lib"
+for m in client-header private-code; do
+	wayland-scanner --include-core-only $m "$Y/usr/local/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml" "$W/xdg-shell-$m"; done
+mv "$W/xdg-shell-client-header" "$W/xdg-shell-client-protocol.h"; mv "$W/xdg-shell-private-code" "$W/xdg-shell.c"
+mkdir "$k/bin"; cp "$T/gpu-run" "$k/bin/"
+$CC -I"$L/include" -I"$Y/usr/local/include" -I"$W" -o "$k/bin/wlgles" "$T/wlgles.c" "$W/xdg-shell.c" -L"$L/lib" -L"$Y/usr/local/lib" \
+    -lEGL -lGLESv2 -lwayland-egl -lwayland-client -lm -Wl,-rpath-link,"$L/lib:$Y/usr/local/lib"
 $CC -o "$k/fbprobe" "$T/fbprobe.c"
 for t in kmstest drmtest drmjob; do $CC -Wno-unused-const-variable -Wno-unused-parameter -I"$SRC/sys" -o "$k/$t" "$SRC/tools/tools/v3dtest/$t.c"; done
 $CC -o "$k/asuser" "$T/asuser.c" -lutil

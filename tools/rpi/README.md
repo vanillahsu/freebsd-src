@@ -31,7 +31,7 @@ cd src/tools/rpi
 | `boot-rpi4/` | 同上,Pi 4 / CM4 | [boot-rpi4/README.txt](boot-rpi4/README.txt) |
 | `firmware-rpi5-wifi/` | Wi-Fi 晶片韌體(Pi 4 也用這份) | [firmware-rpi5-wifi/README.md](firmware-rpi5-wifi/README.md) |
 | `firmware-rpi5-bluetooth/` | 藍牙晶片韌體 | [firmware-rpi5-bluetooth/README.md](firmware-rpi5-bluetooth/README.md) |
-| `mesa-rpi5/distfiles/` | Mesa、libdrm、bison 與 Python 套件的原始檔 | 各專案的官方發行檔,PyPI |
+| `mesa-rpi5/distfiles/` | Mesa、libdrm、bison 與 Python 套件的原始檔,以及連結用的四個 FreeBSD 套件(`wayland`、`wayland-protocols`、`libffi`、`libepoll-shim`) | 各專案的官方發行檔,PyPI,`pkg.freebsd.org`(`FreeBSD:16:aarch64`) |
 | `rpi5-test-kernel/rpi5-kms-test.txz` | 編譯好的 Mesa 與 GPU 測試,由 `mesa-rpi5/build.sh` 產生;沒有它也能做映像,只是沒有 OpenGL ES | 自己編譯 |
 
 只做 Pi 5 映像時執行 `./setup.sh`;其他情況用 `./setup.sh rpi4` 或 `./setup.sh mesa`。

@@ -13,8 +13,8 @@
 # stays root.  The GPU and the display belong to the user until it ends.
 # TIME=0 is no limit.
 # All programs that were started from the desktop end with it, also services.
-# Start programs from the terminal: those from the menu of labwc get our
-# libraries, which cannot draw into windows of Wayland.
+# Programs draw with the CPU, unless they are started with bin/gpu-run, such as
+# "gpu-run wlgles" in the terminal.  Those from the menu of labwc get our Mesa.
 #
 # It runs on ttyv8, where no getty reads what the keyboard sends to the console.
 cd "$(dirname "$0")" || exit 1
@@ -199,7 +199,7 @@ compositor() {	# name default-time user command...
 	[ -t 0 ] && set -m
 	# The inner sh makes timeout end what is left when the compositor is gone.
 	rm -f $EXIT
-	env -i PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin \
+	env -i PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin:$D/bin" \
 	    XDG_RUNTIME_DIR="$run" LANG=C.UTF-8 WLR_RENDERER=gles2 \
 	    WLR_BACKENDS=libinput,drm WLR_DRM_DEVICES=/dev/dri/card1 \
 	    LIBSEAT_BACKEND=seatd \
