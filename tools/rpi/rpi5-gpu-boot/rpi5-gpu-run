@@ -1,8 +1,9 @@
 #!/bin/sh
-# Runs a program with the OpenGL ES of /usr/local/rpi5-gpu, for example
+# Runs a program with the OpenGL of /usr/local/rpi5-gpu, for example
 #	rpi5-gpu-run /usr/local/rpi5-gpu/kmsgles -r V3D -s 10
 [ $# -gt 0 ] || { echo "usage: rpi5-gpu-run program [argument ...]" >&2; exit 2; }
 d=/usr/local/rpi5-gpu/lib
+[ ! -x "$d/../bin/gpu-run" ] || exec "$d/../bin/gpu-run" "$@"
 export LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GBM_BACKENDS_PATH="$d/gbm"
 exec "$@"

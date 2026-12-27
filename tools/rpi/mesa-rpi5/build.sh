@@ -11,7 +11,7 @@ R=$(cd "${RPI_WORK:-$SRC/..}" && pwd)
 mkdir -p "$1"; W=$(cd "$1" && pwd); D=$R/mesa-rpi5/distfiles
 [ -z "$(ls -A "$W")" ] || { echo "$W is not empty"; exit 1; }
 A=$R/obj$SRC/arm64.aarch64; O=$A/tmp; P=/opt/v3d-mesa; J=${J:-10}
-[ -f "$D/wayland-1.26.0_1.pkg" ] || { echo "sh setup.sh mesa tells what is missing"; exit 1; }
+[ -f "$D/libglvnd-1.7.0.pkg" ] || { echo "sh setup.sh mesa tells what is missing"; exit 1; }
 (cd "$D" && shasum -a 256 -c -s "$T/distfiles/SHA256SUMS")
 
 echo "== tools"
@@ -24,9 +24,9 @@ for f in bison-3.8.2 libdrm-2.4.134 mesa-26.3.3; do tar xf "$D/$f.tar.xz" -C "$W
 (cd "$W/src/libdrm-2.4.134" && patch -s -p1 < "$T/../libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch")
 # Official packages of FreeBSD, only to link with: nothing of them runs here.
 Y=$W/wayland; mkdir "$Y"
-for f in wayland-1.26.0_1 wayland-protocols-1.49 libffi-3.8.2 libepoll-shim-0.0.20240608; do
+for f in wayland-1.26.0_1 wayland-protocols-1.49 libffi-3.8.2 libepoll-shim-0.0.20240608 libglvnd-1.7.0; do
 	tar xf "$D/$f.pkg" -C "$Y" '/usr/local/*'; done
-for f in wayland-client wayland-server wayland-egl-backend epoll-shim libffi; do
+for f in wayland-client wayland-server wayland-egl-backend epoll-shim libffi libglvnd; do
 	sed "s|^prefix=.*|prefix=$Y/usr/local|; s|=/usr/local|=$Y/usr/local|" "$Y/usr/local/libdata/pkgconfig/$f.pc" > "$W/pc/$f.pc"; done
 # libEGL has to name these two as well: its path to them does not hold for the
 # libraries that libwayland-client needs.
@@ -51,8 +51,8 @@ pkg-config = 'pkgconf'
 [built-in options]
 c_args = f + ['-Wno-unused-command-line-argument']
 cpp_args = f + ['-Wno-unused-command-line-argument', '-stdlib=libc++']
-c_link_args = f + ['-Wl,--undefined-version', '-Wl,-z,origin', '-Wl,-rpath,\$ORIGIN/wayland']
-cpp_link_args = f + ['-Wl,--undefined-version', '-Wl,-z,origin', '-Wl,-rpath,\$ORIGIN/wayland', '-stdlib=libc++']
+c_link_args = f + ['-Wl,--undefined-version', '-Wl,-z,origin', '-Wl,-rpath,\$ORIGIN/wayland:\$ORIGIN/../wayland:\$ORIGIN/..']
+cpp_link_args = f + ['-Wl,--undefined-version', '-Wl,-z,origin', '-Wl,-rpath,\$ORIGIN/wayland:\$ORIGIN/../wayland:\$ORIGIN/..', '-stdlib=libc++']
 [properties]
 pkg_config_libdir = ['$W/pc']
 needs_exe_wrapper = true
@@ -67,16 +67,22 @@ build() {	# name source options...
 	n=$1; s=$2; shift 2
 	echo "== $n"
 	{ meson setup "$W/$n" "$W/src/$s" --cross-file "$W/cross.ini" --prefix=$P --libdir=lib --buildtype=release --wrap-mode=nodownload "$@" &&
-	    ninja -C "$W/$n" -j$J && DESTDIR=$W/stage meson install -C "$W/$n"; } > "$W/$n.log" 2>&1 || { tail -20 "$W/$n.log"; exit 1; }
+	    ninja -C "$W/$n" -j$J && DESTDIR=$DEST meson install -C "$W/$n"; } > "$W/$n.log" 2>&1 || { tail -20 "$W/$n.log"; exit 1; }
 }
-build libdrm libdrm-2.4.134 -Dauto_features=disabled -Dtests=false -Dudev=false
+DEST=$W/stage; build libdrm libdrm-2.4.134 -Dauto_features=disabled -Dtests=false -Dudev=false
 sed "s|^prefix=.*|prefix=$W/stage$P|" "$W/stage$P/libdata/pkgconfig/libdrm.pc" > "$W/pc/libdrm.pc"
 sed "s|=/usr|=$O/usr|; s|=/lib|=$O/lib|" "$O/usr/libdata/pkgconfig/zlib.pc" > "$W/pc/zlib.pc"
-build mesa mesa-26.3.3 -Dgallium-drivers=v3d,softpipe -Dvulkan-drivers= -Dplatforms=wayland -Dlegacy-wayland= -Degl-native-platform=surfaceless \
-    -Degl=enabled -Dgles2=enabled -Dgles1=disabled -Dopengl=true -Dgbm=enabled -Dglx=disabled -Dglvnd=disabled \
+mesa() {	# name glvnd
+	build $1 mesa-26.3.3 -Dglvnd=$2 -Dgallium-drivers=v3d,softpipe -Dvulkan-drivers= -Dplatforms=wayland -Dlegacy-wayland= -Degl-native-platform=surfaceless \
+    -Degl=enabled -Dgles2=enabled -Dgles1=disabled -Dopengl=true -Dgbm=enabled -Dglx=disabled \
     -Dllvm=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dzstd=disabled -Dzlib=enabled -Dshader-cache=enabled \
     -Dlibunwind=disabled -Dvalgrind=disabled -Dlmsensors=disabled -Ddisplay-info=disabled -Dxlib-lease=disabled \
     -Dspirv-tools=disabled -Dbuild-tests=false -Dvideo-codecs= -Dallow-kcmp=disabled
+}
+# The second one is for programs that use the libraries of the package libglvnd.
+# Only its libEGL_mesa differs, which works with the libgallium of the first.
+DEST=$W/stage; mesa mesa disabled
+DEST=$W/stage-glvnd; mesa mesa-glvnd enabled
 
 echo "== package"
 G=$W/pack/gles; L=$W/stage$P; mkdir -p "$G/lib"
@@ -99,14 +105,20 @@ k=$W/packk/kms; mkdir -p "$k"; cp -R "$G/lib" "$G/glestest" "$G/RPI5" "$G/RPI5-N
 CC="$R/tools-xbin/clang -target aarch64-unknown-freebsd16.0 --sysroot=$O -B$R/tools-xbin --ld-path=$R/tools-xbin/ld.lld -O2 -Wall -Wextra"
 for l in libgbm.so.1 gbm/dri_gbm.so; do
 	cp -L "$L/lib/$l" "$k/lib/$l"; "$O/usr/bin/llvm-objcopy" --strip-unneeded "$k/lib/$l"; done
+mkdir "$k/lib/glvnd"; cp "$k/lib/libdrm.so.2" "$k/lib/libgbm.so.1" "$k/lib/glvnd/"
+cp -L "$W/stage-glvnd$P/lib/libEGL_mesa.so.0" "$W/stage-glvnd$P/share/glvnd/egl_vendor.d/50_mesa.json" "$k/lib/glvnd/"
+"$O/usr/bin/llvm-objcopy" --strip-unneeded "$k/lib/glvnd/libEGL_mesa.so.0"
 $CC -I"$L/include" -o "$k/gpubench" "$T/gpubench.c" -L"$L/lib" -lEGL -lGLESv2 -Wl,-rpath-link,"$L/lib"
 $CC -I"$L/include" -I"$L/include/libdrm" -o "$k/kmsgles" "$T/kmsgles.c" -L"$L/lib" -lEGL -lGLESv2 -lgbm -ldrm -lm -Wl,-rpath-link,"$L/lib"
-for m in client-header private-code; do
-	wayland-scanner --include-core-only $m "$Y/usr/local/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml" "$W/xdg-shell-$m"; done
-mv "$W/xdg-shell-client-header" "$W/xdg-shell-client-protocol.h"; mv "$W/xdg-shell-private-code" "$W/xdg-shell.c"
+for x in stable/xdg-shell/xdg-shell unstable/xdg-decoration/xdg-decoration-unstable-v1; do
+	n=$(basename "$x" -unstable-v1); x=$Y/usr/local/share/wayland-protocols/$x.xml
+	wayland-scanner --include-core-only client-header "$x" "$W/$n-client-protocol.h"
+	wayland-scanner --include-core-only private-code "$x" "$W/$n.c"; done
 mkdir "$k/bin"; cp "$T/gpu-run" "$k/bin/"
-$CC -I"$L/include" -I"$Y/usr/local/include" -I"$W" -o "$k/bin/wlgles" "$T/wlgles.c" "$W/xdg-shell.c" -L"$L/lib" -L"$Y/usr/local/lib" \
+$CC -I"$L/include" -I"$Y/usr/local/include" -I"$W" -o "$k/bin/wlgles" "$T/wlgles.c" "$W/xdg-shell.c" "$W/xdg-decoration.c" -L"$L/lib" -L"$Y/usr/local/lib" \
     -lEGL -lGLESv2 -lwayland-egl -lwayland-client -lm -Wl,-rpath-link,"$L/lib:$Y/usr/local/lib"
+$CC -DDESKTOP_GL -I"$L/include" -I"$Y/usr/local/include" -I"$W" -o "$k/bin/wlgl" "$T/wlgles.c" "$W/xdg-shell.c" "$W/xdg-decoration.c" -L"$L/lib" -L"$Y/usr/local/lib" \
+    -lEGL -lGL -lwayland-egl -lwayland-client -lm -Wl,-rpath-link,"$L/lib:$Y/usr/local/lib" -Wl,--allow-shlib-undefined
 $CC -o "$k/fbprobe" "$T/fbprobe.c"
 for t in kmstest drmtest drmjob; do $CC -Wno-unused-const-variable -Wno-unused-parameter -I"$SRC/sys" -o "$k/$t" "$SRC/tools/tools/v3dtest/$t.c"; done
 $CC -o "$k/asuser" "$T/asuser.c" -lutil

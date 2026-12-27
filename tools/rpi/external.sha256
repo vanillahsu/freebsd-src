@@ -34,6 +34,7 @@ mesa 9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2 mesa-rpi5/
 mesa ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95 mesa-rpi5/distfiles/libdrm-2.4.134.tar.xz
 mesa a1bf6b332c8614dc6509847915a6364af1d7adbbe7dc4ae4eb91b46ecb672807 mesa-rpi5/distfiles/libepoll-shim-0.0.20240608.pkg
 mesa 4440dbe382720334b686aa4f8d7173be92b7c7d27f86e25fdac664dc4f396969 mesa-rpi5/distfiles/libffi-3.8.2.pkg
+mesa d938e0a34466ff5f2a2df4bb55832a0557ea3c8c043438a1478de56cf1f6f391 mesa-rpi5/distfiles/libglvnd-1.7.0.pkg
 mesa 723296007c870bfd6b3f0c3230dba7198096e5269297ebf5e4eff9e7ffa39d4f mesa-rpi5/distfiles/mako-1.4.3-py3-none-any.whl
 mesa ae9dcb8fbe244cb82f8a6458b455b927a03685e383d9bacf1ea5ce180b96dc97 mesa-rpi5/distfiles/markupsafe-3.0.4-cp315-cp315-macosx_11_0_arm64.whl
 mesa 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025 mesa-rpi5/distfiles/mesa-26.3.3.tar.xz

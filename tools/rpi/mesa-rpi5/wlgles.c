@@ -1,11 +1,12 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * wlgles [-r word] [-s seconds] [-b bits] [-f] [-i]
+ * wlgles|wlgl [-r word] [-s seconds] [-b bits] [-f] [-i]
  *
- * Test of OpenGL ES in a window of Wayland: draws a turning cube until the
- * window is closed, or for some seconds, and counts the images.  Pixels of the
- * first images are read back.
+ * Test of OpenGL ES (wlgles) or, built with DESKTOP_GL, of the OpenGL of the
+ * desktop (wlgl) in a window of Wayland: draws a turning cube until the window
+ * is closed, or for some seconds, and counts the images.  Pixels of the first
+ * images are read back.
  *	-r	the renderer has to contain this word (default: V3D)
  *	-b	bits of each colour: 8 (default) or 10
  *	-f	the whole screen
@@ -28,12 +29,20 @@
 #include <wayland-egl.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#ifdef DESKTOP_GL
+#define GL_GLEXT_PROTOTYPES
+#include <GL/gl.h>
+#include <GL/glext.h>
+#else
 #include <GLES2/gl2.h>
+#endif
 
 #include "xdg-shell-client-protocol.h"
+#include "xdg-decoration-client-protocol.h"
 
 static struct wl_compositor *compositor;
 static struct xdg_wm_base *shell;
+static struct zxdg_decoration_manager_v1 *decorations;
 static struct wl_egl_window *window;
 static int width = 800, height = 600, failures, resized;
 static bool configured, closed, waiting;
@@ -71,7 +80,9 @@ global(void *data __unused, struct wl_registry *reg, uint32_t name,
 	else if (strcmp(interface, "xdg_wm_base") == 0) {
 		shell = wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
 		xdg_wm_base_add_listener(shell, &shell_listener, NULL);
-	}
+	} else if (strcmp(interface, "zxdg_decoration_manager_v1") == 0)
+		decorations = wl_registry_bind(reg, name,
+		    &zxdg_decoration_manager_v1_interface, 1);
 }
 
 static void
@@ -162,7 +173,19 @@ now(void)
 	return (ts.tv_sec + ts.tv_nsec / 1e9);
 }
 
-static const char vertex_source[] =
+#ifdef DESKTOP_GL
+#define VERSION "#version 120\n"
+#define PRECISION ""
+#define API EGL_OPENGL_API
+#define API_BIT EGL_OPENGL_BIT
+#else
+#define VERSION ""
+#define PRECISION "precision mediump float;\n"
+#define API EGL_OPENGL_ES_API
+#define API_BIT EGL_OPENGL_ES2_BIT
+#endif
+
+static const char vertex_source[] = VERSION
     "attribute vec3 position;\n"
     "attribute vec3 colour;\n"
     "uniform vec2 turn;\n"
@@ -179,8 +202,7 @@ static const char vertex_source[] =
     "	    (2.0 - p.z) * w / 4.0 - w * 0.5, w);\n"
     "	c = colour;\n"
     "}\n";
-static const char fragment_source[] =
-    "precision mediump float;\n"
+static const char fragment_source[] = VERSION PRECISION
     "varying vec3 c;\n"
     "void main() { gl_FragColor = vec4(c, 1.0); }\n";
 
@@ -243,13 +265,41 @@ pixel(int x, int y, int r, int g, int b)
 	return (false);
 }
 
+#ifdef DESKTOP_GL
+/*
+ * What OpenGL ES does not have: fixed functions, glBegin and quads.  Draws a
+ * yellow square in the lower left corner, from pixel 10 to 50.
+ */
+static void
+old_square(GLuint prog)
+{
+	glUseProgram(0);
+	glDisable(GL_DEPTH_TEST);
+	glMatrixMode(GL_PROJECTION);
+	glLoadIdentity();
+	glOrtho(0, width, 0, height, -1, 1);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glTranslatef(10, 10, 0);
+	glBegin(GL_QUADS);
+	glColor3f(1, 1, 0);
+	glVertex2f(0, 0);
+	glVertex2f(40, 0);
+	glVertex2f(40, 40);
+	glVertex2f(0, 40);
+	glEnd();
+	glEnable(GL_DEPTH_TEST);
+	glUseProgram(prog);
+}
+#endif
+
 /* Mesa sorts more bits first, which this display cannot show directly. */
 static EGLConfig
 choose(EGLDisplay egl, int bits)
 {
 	static const EGLint attr[] = {
 		EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-		EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+		EGL_RENDERABLE_TYPE, API_BIT,
 		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
 		EGL_DEPTH_SIZE, 16, EGL_NONE
 	};
@@ -274,7 +324,12 @@ int
 main(int argc, char **argv)
 {
 	static const EGLint context_attr[] = {
-		EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE
+#ifdef DESKTOP_GL
+		EGL_CONTEXT_MAJOR_VERSION, 2, EGL_CONTEXT_MINOR_VERSION, 1,
+#else
+		EGL_CONTEXT_CLIENT_VERSION, 2,
+#endif
+		EGL_NONE
 	};
 	const char *word = "V3D", *renderer;
 	struct wl_display *display;
@@ -282,6 +337,7 @@ main(int argc, char **argv)
 	struct wl_surface *surface;
 	struct xdg_surface *xsurface;
 	struct xdg_toplevel *top;
+	struct zxdg_toplevel_decoration_v1 *deco = NULL;
 	EGLDisplay egl;
 	EGLContext context;
 	EGLSurface target;
@@ -302,7 +358,7 @@ main(int argc, char **argv)
 		case 'r': word = optarg; break;
 		case 's': seconds = atoi(optarg); break;
 		default:
-			errx(1, "usage: wlgles [-r word] [-s seconds] "
+			errx(1, "usage: wlgles|wlgl [-r word] [-s seconds] "
 			    "[-b bits] [-f] [-i]");
 		}
 	}
@@ -321,7 +377,7 @@ main(int argc, char **argv)
 	egl = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, display, NULL);
 	if (egl == EGL_NO_DISPLAY || !eglInitialize(egl, NULL, NULL))
 		errx(1, "EGL for Wayland: 0x%x", eglGetError());
-	eglBindAPI(EGL_OPENGL_ES_API);
+	eglBindAPI(API);
 	config = choose(egl, bits);
 	context = eglCreateContext(egl, config, EGL_NO_CONTEXT, context_attr);
 	if (context == EGL_NO_CONTEXT)
@@ -334,6 +390,13 @@ main(int argc, char **argv)
 	xdg_toplevel_add_listener(top, &top_listener, NULL);
 	xdg_toplevel_set_title(top, "wlgles");
 	xdg_toplevel_set_app_id(top, "wlgles");
+	/* Without this, labwc draws no title and no border to pull at. */
+	if (decorations != NULL) {
+		deco = zxdg_decoration_manager_v1_get_toplevel_decoration(
+		    decorations, top);
+		zxdg_toplevel_decoration_v1_set_mode(deco,
+		    ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+	}
 	if (full)
 		xdg_toplevel_set_fullscreen(top, NULL);
 	wl_surface_commit(surface);
@@ -349,6 +412,8 @@ main(int argc, char **argv)
 	/* Mesa would wait without end while the window cannot be seen. */
 	eglSwapInterval(egl, 0);
 	renderer = (const char *)glGetString(GL_RENDERER);
+	if (renderer == NULL)
+		errx(1, "no OpenGL, start this with gpu-run");
 	printf("%s, %s, %dx%d\n", renderer, glGetString(GL_VERSION), width,
 	    height);
 	check(strstr(renderer, word) != NULL, "renderer");
@@ -384,6 +449,12 @@ main(int argc, char **argv)
 		glUniform2f(turn, a, a * 0.7f);
 		glUniform1f(aspect, (float)width / height);
 		glDrawArrays(GL_TRIANGLES, 0, 36);
+#ifdef DESKTOP_GL
+		old_square(prog);
+		if (frames < 3)
+			check(pixel(30, 30, 255, 255, 0) &&
+			    pixel(55, 30, 51, 51, 51), "fixed functions");
+#endif
 		if (frames < 3)
 			check(pixel(width / 2, height / 2, 0, 0, 255) &&
 			    pixel(2, 2, 51, 51, 51) &&
@@ -413,7 +484,7 @@ main(int argc, char **argv)
 		last = t;
 		frames++;
 	}
-	check(glGetError() == GL_NO_ERROR, "no error of OpenGL ES");
+	check(glGetError() == GL_NO_ERROR, "no error of OpenGL");
 	t = last - begin;
 	printf("%ld images in %.1f seconds, %.1f per second, longest pause "
 	    "%.0f ms, %d changes of the size, last %dx%d\n", frames, t,
@@ -423,6 +494,8 @@ main(int argc, char **argv)
 	eglDestroySurface(egl, target);
 	wl_egl_window_destroy(window);
 	eglTerminate(egl);
+	if (deco != NULL)
+		zxdg_toplevel_decoration_v1_destroy(deco);
 	xdg_toplevel_destroy(top);
 	xdg_surface_destroy(xsurface);
 	wl_surface_destroy(surface);
