@@ -54,6 +54,7 @@ struct gpioregulator_init_def {
 	struct gpiobus_pin		*enable_pin;
 	int				enable_pin_valid;
 	int				startup_delay_us;
+	int				settling_time_us;
 	int				nstates;
 	struct gpioregulator_state	*states;
 	int				npins;
@@ -147,7 +148,7 @@ gpioregulator_regnode_set_voltage(struct regnode *regnode, int min_uvolt,
 			return (error);
 	}
 
-	*udelay = sc->def->startup_delay_us;
+	*udelay = sc->def->settling_time_us;
 
 	return (0);
 }
@@ -161,6 +162,9 @@ gpioregulator_regnode_get_voltage(struct regnode *regnode, int *uvolt)
 	bool active;
 
 	sc = regnode_get_softc(regnode);
+	/* The sysctl of a regulator that failed to register remains. */
+	if (sc->def == NULL)
+		return (ENXIO);
 	mask = 0;
 
 	for (n = 0; n < sc->def->npins; n++) {
@@ -192,6 +196,23 @@ DEFINE_CLASS_1(gpioregulator_regnode, gpioregulator_regnode_class,
     gpioregulator_regnode_methods, sizeof(struct gpioregulator_reg_sc),
     regnode_class);
 
+static void
+gpioregulator_free_def(struct gpioregulator_init_def *def)
+{
+	int n;
+
+	for (n = 0; n < def->npins; n++) {
+		if (def->pins[n] != NULL)
+			gpio_pin_release(def->pins[n]);
+	}
+	if (def->enable_pin_valid == 1)
+		gpio_pin_release(def->enable_pin);
+	free(def->states, M_DEVBUF);
+	free(def->pins, M_DEVBUF);
+	OF_prop_free(def->reg_init_def.name);
+	OF_prop_free(def->reg_init_def.parent_name);
+}
+
 static int
 gpioregulator_parse_fdt(struct gpioregulator_softc *sc)
 {
@@ -212,7 +233,7 @@ gpioregulator_parse_fdt(struct gpioregulator_softc *sc)
 	/* "states" property (required) */
 	len = OF_getencprop_alloc_multi(node, "states", sizeof(*pstates),
 	    (void **)&pstates);
-	if (len < 2) {
+	if (len < 2 || len % 2 != 0) {
 		device_printf(sc->dev, "invalid 'states' property\n");
 		error = EINVAL;
 		goto done;
@@ -233,6 +254,13 @@ gpioregulator_parse_fdt(struct gpioregulator_softc *sc)
 	if (len <= 0)
 		sc->init_def.startup_delay_us = 0;
 
+	/* "regulator-settling-time-us" property (optional) */
+	len = OF_getencprop(node, "regulator-settling-time-us",
+	    &sc->init_def.settling_time_us,
+	    sizeof(sc->init_def.settling_time_us));
+	if (len <= 0)
+		sc->init_def.settling_time_us = sc->init_def.startup_delay_us;
+
 	/* "enable-gpio" property (optional) */
 	error = gpio_pin_get_by_ofw_property(sc->dev, node, "enable-gpio",
 	    &sc->init_def.enable_pin);
@@ -240,7 +268,7 @@ gpioregulator_parse_fdt(struct gpioregulator_softc *sc)
 		sc->init_def.enable_pin_valid = 1;
 
 	/* "gpios" property */
-	sc->init_def.npins = 32 - __builtin_clz(mask);
+	sc->init_def.npins = fls(mask);		/* 0 without any bit set */
 	sc->init_def.pins = malloc(sc->init_def.npins *
 	    sizeof(sc->init_def.pins), M_DEVBUF, M_WAITOK | M_ZERO);
 	for (n = 0; n < sc->init_def.npins; n++) {
@@ -253,16 +281,8 @@ gpioregulator_parse_fdt(struct gpioregulator_softc *sc)
 	}
 
 done:
-	if (error != 0) {
-		for (n = 0; n < sc->init_def.npins; n++) {
-			if (sc->init_def.pins[n] != NULL)
-				gpio_pin_release(sc->init_def.pins[n]);
-		}
-
-		free(sc->init_def.states, M_DEVBUF);
-		free(sc->init_def.pins, M_DEVBUF);
-
-	}
+	if (error != 0)
+		gpioregulator_free_def(&sc->init_def);
 	OF_prop_free(pstates);
 
 	return (error);
@@ -271,8 +291,14 @@ done:
 static int
 gpioregulator_probe(device_t dev)
 {
+	pcell_t xref;
 
 	if (!ofw_bus_is_compatible(dev, "regulator-gpio"))
+		return (ENXIO);
+
+	/* Try again in a later pass if there is no GPIO controller yet. */
+	if (OF_getencprop(ofw_bus_get_node(dev), "gpios", &xref,
+	    sizeof(xref)) > 0 && OF_device_from_xref(xref) == NULL)
 		return (ENXIO);
 
 	device_set_desc(dev, "GPIO controlled regulator");
@@ -303,6 +329,7 @@ gpioregulator_attach(device_t dev)
 	    &sc->init_def.reg_init_def);
 	if (regnode == NULL) {
 		device_printf(dev, "cannot create regulator\n");
+		gpioregulator_free_def(&sc->init_def);
 		return (ENXIO);
 	}
 
@@ -312,7 +339,12 @@ gpioregulator_attach(device_t dev)
 	sc->reg_sc->param = regnode_get_stdparam(regnode);
 	sc->reg_sc->def = &sc->init_def;
 
-	regnode_register(regnode);
+	if (regnode_register(regnode) == NULL) {
+		device_printf(dev, "cannot register regulator\n");
+		sc->reg_sc->def = NULL;
+		gpioregulator_free_def(&sc->init_def);
+		return (ENXIO);
+	}
 
 	return (0);
 }

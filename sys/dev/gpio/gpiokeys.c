@@ -40,6 +40,8 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/kdb.h>
+#include <sys/reboot.h>
+#include <sys/sysctl.h>
 
 #include <sys/ioccom.h>
 #include <sys/filio.h>
@@ -61,6 +63,14 @@
 #endif
 
 #define	KBD_DRIVER_NAME	"gpiokeys"
+
+#define	LINUX_KEY_POWER	116
+
+static SYSCTL_NODE(_hw, OID_AUTO, gpiokeys, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "GPIO keyboard");
+static int gpiokeys_poweroff = 0;
+SYSCTL_INT(_hw_gpiokeys, OID_AUTO, poweroff, CTLFLAG_RWTUN,
+    &gpiokeys_poweroff, 0, "Shut down when the power button is pressed");
 
 #define	GPIOKEYS_LOCK(_sc)		mtx_lock(&(_sc)->sc_mtx)
 #define	GPIOKEYS_UNLOCK(_sc)		mtx_unlock(&(_sc)->sc_mtx)
@@ -108,6 +118,7 @@ struct gpiokey
 #endif
 	uint32_t		keycode;
 	int			autorepeat;
+	bool			power;
 	struct callout		debounce_callout;
 	struct callout		repeat_callout;
 	int			repeat_delay;
@@ -184,6 +195,12 @@ static void
 gpiokeys_key_event(struct gpiokeys_softc *sc, struct gpiokey *key, int pressed)
 {
 	uint32_t code;
+
+	if (key->power && pressed && gpiokeys_poweroff) {
+		device_printf(sc->sc_dev, "power button pressed\n");
+		shutdown_nice(RB_POWEROFF);
+		return;
+	}
 
 	GPIOKEYS_LOCK(sc);
 #ifdef EVDEV_SUPPORT
@@ -313,8 +330,10 @@ gpiokeys_attach_key(struct gpiokeys_softc *sc, phandle_t node,
 		key->keycode = fdt32_to_cpu(prop);
 	else if ((OF_getprop(node, "linux,code", &prop, sizeof(prop))) > 0) {
 		code = fdt32_to_cpu(prop);
+		key->power = code == LINUX_KEY_POWER;
 		key->keycode = gpiokey_map_linux_code(code);
-		if (key->keycode == GPIOKEY_NONE)
+		/* The power key has no scan code, but it is handled. */
+		if (key->keycode == GPIOKEY_NONE && !key->power)
 			device_printf(sc->sc_dev, "<%s> failed to map linux,code value 0x%x\n",
 			    key_name, code);
 #ifdef EVDEV_SUPPORT
@@ -372,19 +391,19 @@ static void
 gpiokeys_detach_key(struct gpiokeys_softc *sc, struct gpiokey *key)
 {
 
-	GPIOKEY_LOCK(key);
+	/*
+	 * The interrupt handler and the callouts take the lock.  The handler
+	 * starts the debounce callout and that the repeat one.
+	 */
 	if (key->intr_hl)
 		bus_teardown_intr(sc->sc_dev, key->irq_res, key->intr_hl);
 	if (key->irq_res)
 		bus_release_resource(sc->sc_dev, SYS_RES_IRQ,
 		    key->irq_rid, key->irq_res);
-	if (callout_pending(&key->repeat_callout))
-		callout_drain(&key->repeat_callout);
-	if (callout_pending(&key->debounce_callout))
-		callout_drain(&key->debounce_callout);
+	callout_drain(&key->debounce_callout);
+	callout_drain(&key->repeat_callout);
 	if (key->pin)
 		gpio_pin_release(key->pin);
-	GPIOKEY_UNLOCK(key);
 	GPIOKEY_LOCK_DESTROY(key);
 }
 
