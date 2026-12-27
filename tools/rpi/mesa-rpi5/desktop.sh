@@ -44,10 +44,15 @@ ours() {
 }
 
 system() {
-	case $(sysctl -n kern.bootfile) in
-	/boot/kernel.dma/kernel) ok "kernel kernel.dma" ;;
-	*) bad "the kernel kernel.dma: nextboot -k kernel.dma, then shutdown -r now" ;;
-	esac
+	# rpi_kms needs this function of the kernel.
+	k=$(sysctl -n kern.bootfile)
+	if grep -q bcm_dma40_alloc_copy "$k"; then
+		ok "kernel $k"
+	else
+		bad "a kernel that copies with DMA, $k is too old"
+	fi
+	[ "$(uname -i)" != RPI5 ] ||
+	    note "RPI5 is slow, for speed: nextboot -k kernel.RPI5-NODEBUG"
 	if [ "$(date +%Y)" -ge 2026 ]; then
 		ok "clock: $(date)"
 	else

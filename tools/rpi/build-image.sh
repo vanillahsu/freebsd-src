@@ -255,6 +255,9 @@ if [ $board = rpi5 ]; then
 		tar xf "$gpu" -C "$work/gpu" --exclude 'kms/RPI5*' ||
 		    die "cannot unpack $gpu"
 		cp "$HERE/mesa-rpi5/kms-test.sh" "$work/gpu/kms/test.sh"
+		cp "$HERE/mesa-rpi5/desktop.sh" "$work/gpu/kms/"
+		mkdir -p "$work/gpu/kms/bin"
+		cp "$HERE/mesa-rpi5/gpu-run" "$work/gpu/kms/bin/"
 		for f in mesa-26.3.3/docs/license.rst libdrm-2.4.134/xf86drm.h; do
 			tar xf "$ROOT/mesa-rpi5/distfiles/${f%%/*}.tar.xz" \
 			    -C "$work/gpu" "$f" || die "no $f"

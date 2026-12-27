@@ -84,7 +84,9 @@ sudo dd if=rpi5.img of=/dev/rdiskN bs=4m
 
 映像含有你的帳號名稱與電腦名稱(寫在核心版本字串裡),要給別人之前請留意。
 
-2026-12-27 重做的 `rpi5.img` 以當天的 FreeBSD `main`(`43b3eea902c`)為基礎,加上 GPU 與螢幕輸出(預設關閉)、OpenGL ES 和 GPIO 修正。同一天已在 Pi 5 上從新的 SD 卡開機並通過測試(見「實機測試結果」);之前也在 QEMU 確認兩個核心都能開機、螢幕輸出測試與映像自己的 `bhyve`(1 和 4 個 vCPU)通過。
+2026-12-27 晚上再次重做的 `rpi5.img`(核心版本 `0ab18a484d29`)另外包含:用 DMA 複製影像、支援 OpenGL 與 OpenGL ES 的 Mesa(`rpi5-gpu-run`),以及 Wayland 桌面的啟動腳本 `/usr/local/rpi5-gpu/desktop.sh`(桌面套件要自己安裝,見「Wayland 桌面」一節)。
+
+2026-12-27 上午重做的 `rpi5.img` 以當天的 FreeBSD `main`(`43b3eea902c`)為基礎,加上 GPU 與螢幕輸出(預設關閉)、OpenGL ES 和 GPIO 修正。同一天已在 Pi 5 上從新的 SD 卡開機並通過測試(見「實機測試結果」);之前也在 QEMU 確認兩個核心都能開機、螢幕輸出測試與映像自己的 `bhyve`(1 和 4 個 vCPU)通過。
 
 2026-12-26 重做的 `rpi5.img` 包含到當天為止的所有修正,並在 QEMU 確認兩個核心都能開機、重新開機,自動連線服務會啟動,映像自己的 `bhyve` 可執行 1 和 4 個 vCPU 的虛擬機。2026-12-26 已在 Pi 5 上從 SD 卡開機(`RPI5` 核心),並在開機後自動連上 Wi-Fi。
 
@@ -489,6 +491,8 @@ sh desktop.sh cage freebsd       # 最多 120 秒
 sh desktop.sh labwc freebsd      # 最多 600 秒;TIME=0 不限時間
 sh desktop.sh stop
 ```
+
+用 `build-image.sh` 做的映像已經有這個腳本,先執行 `cd /usr/local/rpi5-gpu`。預設核心 `RPI5` 有除錯檢查,會比較慢;要順暢請用 `RPI5-NODEBUG`。
 
 - 有寫使用者名稱時,合成器與桌面裡的程式都以該使用者執行,只有 `seatd` 是 root。兩個 `/dev/dri` 裝置在執行期間屬於該使用者,結束後還給 root。不寫名稱就全部以 root 執行。
 - 合成器結束時,從桌面啟動的程式也會一起結束。
