@@ -1,0 +1,504 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+/*
+ * Capture frames of a camera with raw output, like the one of rp1_csi(4), and
+ * convert them to something that can be looked at.  The image has half the
+ * width and height of the frame.
+ */
+
+#include <sys/param.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/videoio.h>
+
+#include <err.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "convert.h"
+
+#define	NBUFS		4
+#define	TIMEOUT_SEC	5
+#define	MAX_ERRORS	10
+
+/* Number of tries to find the exposure, and frames until one has effect. */
+#define	MAX_ADJUST	12
+#define	ADJUST_DELAY	(NBUFS + 2)
+
+#define	DEF_BLACK	64
+#define	DEF_GAMMA	2.2
+#define	DEF_TARGET	0.18
+
+struct buffer {
+	void	*data;
+	size_t	len;
+};
+
+static const char *device = "/dev/video0";
+static struct buffer bufs[NBUFS];
+static unsigned int nbufs;
+static bool quiet;
+
+static void
+usage(void)
+{
+	fprintf(stderr, "usage: rp1cam [-lqr] [-B black] [-b bits] [-d device] "
+	    "[-e lines] [-G gamma]\n"
+	    "              [-g gain] [-n frames] [-o file] [-s widthxheight] "
+	    "[-t pattern]\n"
+	    "              [-w red,blue]\n");
+	exit(1);
+}
+
+static int
+xioctl(int fd, unsigned long cmd, void *arg)
+{
+	int error;
+
+	do {
+		error = ioctl(fd, cmd, arg);
+	} while (error == -1 && errno == EINTR);
+	return (error);
+}
+
+static int
+get_number(const char *arg, int min, int max)
+{
+	char *end;
+	long val;
+
+	errno = 0;
+	val = strtol(arg, &end, 0);
+	if (errno != 0 || *arg == '\0' || *end != '\0' || val < min ||
+	    val > max)
+		errx(1, "%s: not a number from %d to %d", arg, min, max);
+	return (val);
+}
+
+static double
+get_positive(const char *arg, char **endp)
+{
+	char *end;
+	double val;
+
+	val = strtod(arg, &end);
+	if (end == arg || !(val > 0 && val < 1000) ||
+	    (endp == NULL && *end != '\0'))
+		errx(1, "%s: not a positive number", arg);
+	if (endp != NULL)
+		*endp = end;
+	return (val);
+}
+
+static void
+set_control(int fd, uint32_t id, const char *name, int val)
+{
+	struct v4l2_control ctrl;
+
+	memset(&ctrl, 0, sizeof(ctrl));
+	ctrl.id = id;
+	ctrl.value = val;
+	if (xioctl(fd, VIDIOC_S_CTRL, &ctrl) != 0)
+		err(1, "cannot set %s to %d", name, val);
+}
+
+/* Returns whether the control exists. */
+static bool
+get_control(int fd, uint32_t id, int *min, int *max, int *val)
+{
+	struct v4l2_control ctrl;
+	struct v4l2_queryctrl desc;
+
+	memset(&desc, 0, sizeof(desc));
+	desc.id = id;
+	memset(&ctrl, 0, sizeof(ctrl));
+	ctrl.id = id;
+	if (xioctl(fd, VIDIOC_QUERYCTRL, &desc) != 0 ||
+	    xioctl(fd, VIDIOC_G_CTRL, &ctrl) != 0)
+		return (false);
+	*min = desc.minimum;
+	*max = desc.maximum;
+	*val = ctrl.value;
+	return (true);
+}
+
+static void
+list_modes(int fd)
+{
+	struct v4l2_frmsizeenum size;
+	struct v4l2_fmtdesc fmt;
+	struct v4l2_queryctrl desc;
+
+	memset(&fmt, 0, sizeof(fmt));
+	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	for (; xioctl(fd, VIDIOC_ENUM_FMT, &fmt) == 0; fmt.index++) {
+		memset(&size, 0, sizeof(size));
+		size.pixel_format = fmt.pixelformat;
+		for (; xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &size) == 0 &&
+		    size.type == V4L2_FRMSIZE_TYPE_DISCRETE; size.index++)
+			printf("%.4s %ux%u\n", (const char *)&fmt.pixelformat,
+			    size.discrete.width, size.discrete.height);
+	}
+	memset(&desc, 0, sizeof(desc));
+	desc.id = V4L2_CTRL_FLAG_NEXT_CTRL;
+	while (xioctl(fd, VIDIOC_QUERYCTRL, &desc) == 0) {
+		printf("%s: %d to %d, default %d\n", (const char *)desc.name,
+		    desc.minimum, desc.maximum, desc.default_value);
+		desc.id |= V4L2_CTRL_FLAG_NEXT_CTRL;
+	}
+}
+
+static void
+set_format(int fd, unsigned int width, unsigned int height, unsigned int bits,
+    struct bayer_image *img, size_t *size)
+{
+	struct v4l2_format fmt;
+	uint32_t pixelformat;
+
+	pixelformat = bits == 8 ? V4L2_PIX_FMT_SRGGB8 : V4L2_PIX_FMT_SRGGB10P;
+	memset(&fmt, 0, sizeof(fmt));
+	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	fmt.fmt.pix.width = width;
+	fmt.fmt.pix.height = height;
+	fmt.fmt.pix.pixelformat = pixelformat;
+	fmt.fmt.pix.field = V4L2_FIELD_NONE;
+	if (xioctl(fd, VIDIOC_S_FMT, &fmt) != 0)
+		err(1, "cannot set the format");
+	if (fmt.fmt.pix.pixelformat != pixelformat ||
+	    fmt.fmt.pix.width != width || fmt.fmt.pix.height != height)
+		errx(1, "%ux%u with %u bits is not supported, see -l", width,
+		    height, bits);
+
+	img->width = width;
+	img->height = height;
+	img->bits = bits;
+	img->stride = fmt.fmt.pix.bytesperline;
+	*size = (size_t)img->stride * height;
+	if (bayer_check(img) != 0 || fmt.fmt.pix.sizeimage < *size)
+		errx(1, "the driver gave a strange format");
+}
+
+static void
+queue_buffer(int fd, unsigned int idx)
+{
+	struct v4l2_buffer buf;
+
+	memset(&buf, 0, sizeof(buf));
+	buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	buf.memory = V4L2_MEMORY_MMAP;
+	buf.index = idx;
+	if (xioctl(fd, VIDIOC_QBUF, &buf) != 0)
+		err(1, "cannot queue a buffer");
+}
+
+static void
+start_stream(int fd)
+{
+	struct v4l2_requestbuffers req;
+	struct v4l2_buffer buf;
+	unsigned int i;
+	int type;
+
+	memset(&req, 0, sizeof(req));
+	req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	req.memory = V4L2_MEMORY_MMAP;
+	req.count = NBUFS;
+	if (xioctl(fd, VIDIOC_REQBUFS, &req) != 0)
+		err(1, "cannot get buffers");
+	if (req.count == 0)
+		errx(1, "no buffers");
+	nbufs = MIN(req.count, NBUFS);
+	for (i = 0; i < nbufs; i++) {
+		memset(&buf, 0, sizeof(buf));
+		buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		buf.memory = V4L2_MEMORY_MMAP;
+		buf.index = i;
+		if (xioctl(fd, VIDIOC_QUERYBUF, &buf) != 0)
+			err(1, "cannot query a buffer");
+		bufs[i].len = buf.length;
+		bufs[i].data = mmap(NULL, buf.length, PROT_READ, MAP_SHARED,
+		    fd, buf.m.offset);
+		if (bufs[i].data == MAP_FAILED)
+			err(1, "cannot map a buffer");
+		queue_buffer(fd, i);
+	}
+	type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	if (xioctl(fd, VIDIOC_STREAMON, &type) != 0)
+		err(1, "cannot start the camera");
+}
+
+/* Wait for a frame and return the index of its buffer. */
+static unsigned int
+get_frame(int fd, size_t size)
+{
+	struct v4l2_buffer buf;
+	struct pollfd pfd;
+	int errors, n;
+
+	for (errors = 0; errors < MAX_ERRORS;) {
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		n = poll(&pfd, 1, TIMEOUT_SEC * 1000);
+		if (n == -1 && errno == EINTR)
+			continue;
+		if (n == -1)
+			err(1, "poll");
+		if (n == 0)
+			errx(1, "no frame within %d seconds, see dmesg(8)",
+			    TIMEOUT_SEC);
+		memset(&buf, 0, sizeof(buf));
+		buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		buf.memory = V4L2_MEMORY_MMAP;
+		if (xioctl(fd, VIDIOC_DQBUF, &buf) != 0)
+			err(1, "cannot get a frame");
+		if (buf.index >= nbufs)
+			errx(1, "unknown buffer %u", buf.index);
+		if ((buf.flags & V4L2_BUF_FLAG_ERROR) == 0 &&
+		    buf.bytesused >= size && bufs[buf.index].len >= size)
+			return (buf.index);
+		errors++;
+		queue_buffer(fd, buf.index);
+	}
+	errx(1, "only broken frames");
+}
+
+static void
+skip_frames(int fd, size_t size, int count)
+{
+	while (count-- > 0)
+		queue_buffer(fd, get_frame(fd, size));
+}
+
+static void
+find_exposure(int fd, struct bayer_image *img, size_t size, unsigned int black)
+{
+	struct exposure_limits lim;
+	struct exposure exp;
+	struct bayer_stats st;
+	unsigned int idx;
+	int again, i;
+
+	if (!get_control(fd, V4L2_CID_EXPOSURE, &lim.min_lines, &lim.max_lines,
+	    &exp.lines) ||
+	    !get_control(fd, V4L2_CID_GAIN, &lim.min_gain, &lim.max_gain,
+	    &exp.gain)) {
+		warnx("the exposure cannot be controlled");
+		return;
+	}
+	lim.max_gain = MIN(lim.max_gain, 255);
+	for (i = 0; i < MAX_ADJUST; i++) {
+		idx = get_frame(fd, size);
+		img->data = bufs[idx].data;
+		bayer_measure(img, black, &st);
+		queue_buffer(fd, idx);
+		again = exposure_adjust(&st, black, DEF_TARGET, &lim, &exp);
+		if (!again)
+			break;
+		set_control(fd, V4L2_CID_EXPOSURE, "the exposure", exp.lines);
+		set_control(fd, V4L2_CID_GAIN, "the gain", exp.gain);
+		/* Some frames with the old values are already there. */
+		skip_frames(fd, size, ADJUST_DELAY);
+	}
+	if (!quiet)
+		fprintf(stderr, "exposure %d lines, gain %d\n", exp.lines,
+		    exp.gain);
+}
+
+int
+main(int argc, char **argv)
+{
+	struct bayer_params par;
+	struct bayer_image img;
+	struct bayer_stats st;
+	struct v4l2_capability cap;
+	FILE *out;
+	const char *outname;
+	uint8_t *rgb;
+	char *end;
+	size_t rgb_size, size;
+	unsigned int bits, height, idx, width;
+	int ch, exposure, fd, frames, gain, i, pattern, type;
+	bool auto_wb, list, raw;
+
+	bits = 8;
+	width = 1920;
+	height = 1080;
+	exposure = gain = -1;
+	pattern = 0;
+	frames = 1;
+	outname = NULL;
+	auto_wb = true;
+	list = raw = false;
+	par.black = DEF_BLACK;
+	par.red = par.blue = 1;
+	par.gamma = DEF_GAMMA;
+	while ((ch = getopt(argc, argv, "B:b:d:e:G:g:ln:o:qrs:t:w:")) != -1) {
+		switch (ch) {
+		case 'B':
+			par.black = get_number(optarg, 0, BAYER_MAX - 1);
+			break;
+		case 'b':
+			bits = get_number(optarg, 8, 10);
+			if (bits == 9)
+				errx(1, "either 8 or 10 bits");
+			break;
+		case 'd':
+			device = optarg;
+			break;
+		case 'e':
+			exposure = get_number(optarg, 0, INT32_MAX);
+			break;
+		case 'G':
+			par.gamma = get_positive(optarg, NULL);
+			break;
+		case 'g':
+			gain = get_number(optarg, 0, INT32_MAX);
+			break;
+		case 'l':
+			list = true;
+			break;
+		case 'n':
+			frames = get_number(optarg, 1, INT32_MAX);
+			break;
+		case 'o':
+			outname = optarg;
+			break;
+		case 'q':
+			quiet = true;
+			break;
+		case 'r':
+			raw = true;
+			break;
+		case 's':
+			if (sscanf(optarg, "%ux%u", &width, &height) != 2)
+				usage();
+			break;
+		case 't':
+			pattern = get_number(optarg, 0, INT32_MAX);
+			break;
+		case 'w':
+			auto_wb = false;
+			par.red = get_positive(optarg, &end);
+			if (*end != ',')
+				usage();
+			par.blue = get_positive(end + 1, NULL);
+			break;
+		default:
+			usage();
+		}
+	}
+	if (argc != optind)
+		usage();
+
+	fd = open(device, O_RDWR);
+	if (fd == -1)
+		err(1, "%s", device);
+	if (xioctl(fd, VIDIOC_QUERYCAP, &cap) != 0)
+		err(1, "%s", device);
+	if ((cap.capabilities & V4L2_CAP_VIDEO_CAPTURE) == 0 ||
+	    (cap.capabilities & V4L2_CAP_STREAMING) == 0)
+		errx(1, "%s: not a camera", device);
+	if (list) {
+		printf("%s\n", (const char *)cap.card);
+		list_modes(fd);
+		return (0);
+	}
+	if (outname == NULL && isatty(STDOUT_FILENO))
+		errx(1, "will not write an image to the terminal, use -o");
+
+	set_format(fd, width, height, bits, &img, &size);
+	rgb_size = (size_t)(width / 2) * (height / 2) * 3;
+	rgb = malloc(rgb_size);
+	if (rgb == NULL)
+		err(1, "malloc");
+
+	if (exposure >= 0)
+		set_control(fd, V4L2_CID_EXPOSURE, "the exposure", exposure);
+	if (gain >= 0)
+		set_control(fd, V4L2_CID_GAIN, "the gain", gain);
+	/* The driver remembers the last one. */
+	set_control(fd, V4L2_CID_PRIVATE_BASE, "the test pattern", pattern);
+
+	out = stdout;
+	if (outname != NULL) {
+		out = fopen(outname, "w");
+		if (out == NULL)
+			err(1, "%s", outname);
+	}
+
+	start_stream(fd);
+	/* The first ones may be incomplete. */
+	skip_frames(fd, size, 2);
+	if (exposure < 0 && gain < 0 && pattern == 0)
+		find_exposure(fd, &img, size, par.black);
+
+	/* A test pattern has no black level, and its colours are right. */
+	if (pattern != 0) {
+		par.black = 0;
+		auto_wb = false;
+	}
+	for (i = 0; i < frames; i++) {
+		idx = get_frame(fd, size);
+		img.data = bufs[idx].data;
+		if (raw) {
+			if (fwrite(img.data, 1, size, out) != size)
+				err(1, "write");
+			queue_buffer(fd, idx);
+			continue;
+		}
+		/* Do it once, so that the colours of a film don't change. */
+		if (auto_wb && i == 0) {
+			bayer_measure(&img, par.black, &st);
+			bayer_white_balance(&st, &par.red, &par.blue);
+			if (!quiet)
+				fprintf(stderr, "white balance: red %.2f, "
+				    "blue %.2f\n", par.red, par.blue);
+		}
+		if (bayer_to_rgb(&img, &par, rgb) != 0)
+			errx(1, "cannot convert the frame");
+		queue_buffer(fd, idx);
+		fprintf(out, "P6\n%u %u\n255\n", width / 2, height / 2);
+		if (fwrite(rgb, 1, rgb_size, out) != rgb_size)
+			err(1, "write");
+	}
+	if (fflush(out) != 0)
+		err(1, "write");
+
+	type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	if (xioctl(fd, VIDIOC_STREAMOFF, &type) != 0)
+		warn("cannot stop the camera");
+	if (raw && !quiet)
+		fprintf(stderr, "%ux%u, %u bits, %u bytes per line\n", width,
+		    height, bits, img.stride);
+	return (0);
+}

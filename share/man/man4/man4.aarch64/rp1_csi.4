@@ -1,0 +1,136 @@
+.\"-
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions
+.\" are met:
+.\" 1. Redistributions of source code must retain the above copyright
+.\"    notice, this list of conditions and the following disclaimer.
+.\" 2. Redistributions in binary form must reproduce the above copyright
+.\"    notice, this list of conditions and the following disclaimer in the
+.\"    documentation and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+.\" ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+.\" ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+.\" OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+.\" HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+.\" LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+.\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+.\" SUCH DAMAGE.
+.\"
+.Dd December 25, 2026
+.Dt RP1_CSI 4 aarch64
+.Os
+.Sh NAME
+.Nm rp1_csi
+.Nd driver for the camera connectors of the Raspberry Pi 5
+.Sh SYNOPSIS
+To compile this driver into the kernel, place the following lines in the
+kernel configuration file:
+.Bd -ragged -offset indent
+.Cd "device iicbus"
+.Cd "device video"
+.Cd "device rp1_csi"
+.Cd "device imx219"
+.Ed
+.Sh DESCRIPTION
+The
+.Nm
+driver supports the MIPI CSI-2 receivers in the RP1 chip of the Raspberry Pi 5.
+There is one for each of the two connectors CAM/DISP 0 and CAM/DISP 1.
+It receives frames from an image sensor, see
+.Xr imx219 4 ,
+and passes them on through
+.Xr video 4 .
+.Pp
+The frames are the raw data of the sensor.
+The image signal processor is not used, so each pixel has only one color, and
+there is no automatic exposure or white balance.
+The program in
+.Pa /usr/src/tools/tools/rp1cam
+captures frames and converts them to PPM images.
+.Pp
+The device tree has to describe the camera.
+For the Camera Module 2 copy
+.Pa imx219.dtbo
+to the
+.Pa overlays
+directory of the boot partition and add one of these lines to
+.Pa config.txt :
+.Bd -literal -offset indent
+dtoverlay=imx219
+dtoverlay=imx219,cam0
+.Ed
+.Pp
+The first one is for connector CAM/DISP 1, the second one for CAM/DISP 0.
+.Pp
+.Pa /dev/video%d
+appears only if the sensor answered during boot.
+A camera cannot be added later, and the driver cannot be detached.
+.Sh SYSCTL VARIABLES
+The following read-only variables are available under
+.Va dev.rp1_csi.%d :
+.Bl -tag -width "dphy_version"
+.It Va dphy_version
+Version register of the D-PHY.
+.It Va frames
+Frames passed on to a program.
+.It Va unwanted
+Frames thrown away because no program had queued a buffer.
+.It Va dropped
+Frames dropped because the driver had no free buffer.
+.It Va lost_ends
+Frames whose end was not seen, or together with the start because the interrupt
+handler ran late.
+.It Va overflow , inactive , unmatched , len_limit
+Amount of data that the receiver discarded for each of these reasons, read when
+the last stream stopped or failed to deliver a frame.
+.El
+.Sh FILES
+.Bl -tag -width "/dev/video%d" -compact
+.It Pa /dev/video%d
+capture device
+.El
+.Sh EXAMPLES
+Look for the camera, capture the color bars of the sensor and then a picture:
+.Bd -literal -offset indent
+dmesg | grep -E 'rp1_csi|imx219'
+rp1cam -l
+rp1cam -t 2 -o bars.ppm
+rp1cam -o picture.ppm
+.Ed
+.Sh DIAGNOSTICS
+.Bl -diag
+.It "rp1_csi%d: no camera: imx219%d failed"
+The sensor did not answer or is of another type.
+Check the cable, and that the overlay is for the connector in use.
+.It "rp1_csi%d: no complete frame for %d s, %u started"
+Nothing arrived since the start of the stream, or the frames stopped later.
+The number is that of the frames started since the start of the stream.
+The state of the receiver follows.
+This is printed once, and again only if frames arrived in between.
+.It "rp1_csi%d: the connector is used by a display"
+The device tree enables the DSI interface of the same connector.
+.It "rp1_csi%d: only sensors with two lanes are supported"
+The device tree describes a sensor with another number of data lanes.
+.El
+.Sh SEE ALSO
+.Xr iicbus 4 ,
+.Xr imx219 4 ,
+.Xr video 4
+.Sh HISTORY
+The
+.Nm
+driver first appeared in
+.Fx 16.0 .
+.Sh BUGS
+The driver was written without access to the hardware and has only been tested
+with a software model.
+.Pp
+If a new frame starts at the very moment when the driver sets the address of the
+next buffer, after it had run out of buffers, then one frame may contain parts
+of two.

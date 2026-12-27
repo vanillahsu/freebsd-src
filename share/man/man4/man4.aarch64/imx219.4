@@ -1,0 +1,86 @@
+.\"-
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions
+.\" are met:
+.\" 1. Redistributions of source code must retain the above copyright
+.\"    notice, this list of conditions and the following disclaimer.
+.\" 2. Redistributions in binary form must reproduce the above copyright
+.\"    notice, this list of conditions and the following disclaimer in the
+.\"    documentation and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+.\" ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+.\" ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+.\" OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+.\" HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+.\" LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+.\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+.\" SUCH DAMAGE.
+.\"
+.Dd December 25, 2026
+.Dt IMX219 4 aarch64
+.Os
+.Sh NAME
+.Nm imx219
+.Nd driver for the Sony IMX219 image sensor
+.Sh SYNOPSIS
+To compile this driver into the kernel, place the following lines in the
+kernel configuration file:
+.Bd -ragged -offset indent
+.Cd "device iicbus"
+.Cd "device imx219"
+.Ed
+.Sh DESCRIPTION
+The
+.Nm
+driver controls the Sony IMX219 image sensor, which is used in the Raspberry Pi
+Camera Module 2.
+It is attached to an
+.Xr iicbus 4
+and needs a camera receiver such as
+.Xr rp1_csi 4 ,
+which provides the
+.Xr video 4
+device.
+The sensor has power only while frames are captured and when it is identified
+during boot.
+.Pp
+These modes are supported, all with 30 frames per second:
+.Bl -column "1640x1232" "V4L2_PIX_FMT_SRGGB10P" "center of the sensor"
+.It Sy Size Ta Sy Format Ta Sy Picture
+.It 1920x1080 Ta Dv V4L2_PIX_FMT_SRGGB8 Ta center of the sensor
+.It 1920x1080 Ta Dv V4L2_PIX_FMT_SRGGB10P Ta center of the sensor
+.It 1640x1232 Ta Dv V4L2_PIX_FMT_SRGGB10P Ta whole sensor, binned
+.El
+.Pp
+The controls keep their values while the sensor is off:
+.Bl -tag -width "V4L2_CID_PRIVATE_BASE"
+.It Dv V4L2_CID_EXPOSURE
+Exposure time in lines, 4 to 1759.
+A line takes about 19 microseconds.
+.It Dv V4L2_CID_GAIN
+Analogue gain, 0 to 232.
+The gain is 256 / (256 \- value).
+.It Dv V4L2_CID_PRIVATE_BASE
+Test pattern: 0 for none, 1 for a solid color, 2 for color bars, 3 for fading
+color bars and 4 for pseudorandom data.
+.El
+.Sh SEE ALSO
+.Xr iicbus 4 ,
+.Xr rp1_csi 4 ,
+.Xr video 4
+.Sh HISTORY
+The
+.Nm
+driver first appeared in
+.Fx 16.0 .
+.Sh BUGS
+The driver has only been tested with a software model of the sensor.
+.Pp
+The sensor needs a clock of 24 MHz and two data lanes.
+The digital gain, flipping and the full resolution are not supported.

@@ -191,7 +191,10 @@ device		bcm2835_spi	# Broadcom BCM283x SPI bus
 device		dw_spi		# DesignWare SPI bus
 
 # Raspberry Pi 5
+device		video		# V4L2 compatible video capture
 device		bcm2712_hdmi_audio # HDMI audio
+device		rp1_csi		# Camera receiver
+device		imx219		# Sony IMX219 image sensor
 
 # PWM
 device		pwm

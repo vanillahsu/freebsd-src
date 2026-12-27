@@ -5,11 +5,13 @@ MAN=	\
 	bcm2712_hdmi_audio.4 \
 	enetc.4 \
 	felix.4 \
+	imx219.4 \
 	rk_gpio.4 \
 	rk_grf.4 \
 	rk_grf_gpio.4 \
 	rk_i2c.4 \
 	rk_pinctrl.4 \
+	rp1_csi.4 \
 
 # Install manpages shared with arm only if not installing manpages
 # for all architectures, otherwise arm takes care of installing them.

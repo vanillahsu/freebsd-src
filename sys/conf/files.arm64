@@ -648,6 +648,7 @@ arm64/broadcom/bcm2712/bcm2712_uart.c		optional soc_brcm_bcm2712 fdt uart uart_n
 arm64/broadcom/bcm2712/rp1.c			optional soc_brcm_bcm2712 fdt pci
 arm64/broadcom/bcm2712/rp1_adc.c		optional soc_brcm_bcm2712 fdt pci
 arm64/broadcom/bcm2712/rp1_clk.c		optional soc_brcm_bcm2712 fdt pci
+arm64/broadcom/bcm2712/rp1_csi.c		optional rp1_csi video soc_brcm_bcm2712 fdt pci
 arm64/broadcom/bcm2712/rp1_gpio.c		optional soc_brcm_bcm2712 fdt pci gpio
 arm64/broadcom/bcm2712/rp1_i2s.c		optional sound soc_brcm_bcm2712 fdt pci
 arm64/broadcom/bcm2712/rp1_pwm.c		optional soc_brcm_bcm2712 fdt pci pwm
