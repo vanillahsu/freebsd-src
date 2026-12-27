@@ -30,6 +30,7 @@
 | Wayland 桌面(`desktop.sh`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),1920×1080,官方套件加上我們的 Mesa 與 libdrm。`cage` 由 V3D 7.1.10.2 繪圖,沒有錯誤訊息;終端機、鍵盤與滑鼠正常。`labwc` 視窗操作順暢。兩者結束後文字畫面都恢復。`labwc` 以一般使用者 `freebsd` 執行也正常,結束後文字畫面恢復 |
 | Wayland 視窗裡的 OpenGL ES(`gpu-run wlgles`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),`labwc`,一般使用者。V3D 7.1.10.2 在 800×600 視窗、1920×1080 全螢幕與 10-bit 顏色都是每秒 60 張,最長間隔 18 ms,像素檢查全部通過,GPU 沒有失敗的工作或重置。執行中改變視窗大小見下一列 |
 | 桌面版 OpenGL(`gpu-run wlgl`,2026-12-27) | 同上,經由官方套件 `libglvnd` 1.7.0。V3D 7.1.10.2 回報 OpenGL 3.1,包含固定管線與 `glBegin`:800×600 視窗、1920×1080 全螢幕與 10-bit 顏色都是每秒 60 張(第一次執行有一次停頓 332 ms,原因不明,重測時沒有再出現),像素檢查全部通過,GPU 沒有失敗的工作或重置。30 秒內改變視窗大小 250 次,仍是每秒 60 張,最長間隔 18 ms |
+| 桌面程式自動用 GPU(不加 `gpu-run`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),`labwc` 0.20.3,一般使用者。`wlgl`(OpenGL 3.1)與 `wlgles`(OpenGL ES 3.0)都由 V3D 7.1.10.2 繪圖,像素檢查全部通過,每秒 59 到 60 張;從 `labwc` 選單開的終端機也一樣。第一次執行 `wlgl` 有一次停頓 179 ms,後兩次最長間隔 17 ms;先前第一次執行也停頓過,原因不明。只用自己的測試程式測過,還沒有測實際的應用程式 |
 
 ## 建置
 
@@ -496,8 +497,9 @@ sh desktop.sh stop
 
 - 有寫使用者名稱時,合成器與桌面裡的程式都以該使用者執行,只有 `seatd` 是 root。兩個 `/dev/dri` 裝置在執行期間屬於該使用者,結束後還給 root。不寫名稱就全部以 root 執行。
 - 合成器結束時,從桌面啟動的程式也會一起結束。
-- 桌面裡的程式預設用 CPU 繪圖。使用 EGL 的程式可以用 GPU,OpenGL 與 OpenGL ES 都行:在桌面的終端機以 `bin/gpu-run 程式` 啟動,例如 `gpu-run wlgles`(OpenGL ES 的旋轉方塊)或 `gpu-run wlgl`(桌面版 OpenGL)。桌面版 OpenGL 需要套件 `libglvnd`(桌面套件已包含);相容模式最高到 OpenGL 3.1。使用 X11 或 GLX 的程式不支援,請不要用 `gpu-run` 啟動,或讓程式改用 Wayland(例如 `SDL_VIDEODRIVER=wayland`、`QT_QPA_PLATFORM=wayland`)。
-- 從 `labwc` 選單啟動的程式會沿用我們的函式庫,建議從終端機啟動。
+- 桌面裡使用 EGL 的程式會自動用 GPU,OpenGL 與 OpenGL ES 都行,從終端機或選單啟動都一樣,例如 `wlgl`(桌面版 OpenGL)或 `wlgles`(OpenGL ES)。做法是 `desktop.sh` 讓合成器和它啟動的程式共用同一組環境變數,由套件 `libglvnd`(桌面套件已包含)載入我們的 Mesa;系統檔案不變,離開桌面就沒有作用。最高到 OpenGL 3.1 與 OpenGL ES 3.0。
+- 需要 OpenGL 3.2 以上、OpenGL ES 1,或在 X11 上使用 EGL 的程式會無法啟動,請用 `cpu-run 程式` 啟動,它就只用官方的 Mesa。X11 不支援 GPU,請讓程式改用 Wayland(例如 `SDL_VIDEODRIVER=wayland`、`QT_QPA_PLATFORM=wayland`)。
+- 桌面之外(例如從 ssh)仍要用 `bin/gpu-run 程式`。
 - 桌面在 `ttyv8` 執行,執行期間主控台不繪圖,核心 panic 時螢幕上看不到訊息。
 - 記錄在腳本旁的 `desktop-log/`。
 

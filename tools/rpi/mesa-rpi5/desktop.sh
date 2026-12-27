@@ -1,6 +1,6 @@
 #!/bin/sh
-# Starts a Wayland compositor from the official packages with the V3D: our Mesa
-# and libdrm are only used by the compositor, by means of its environment.
+# Starts a Wayland compositor from the official packages with the V3D.  The
+# compositor and its programs find our Mesa and libdrm by their environment.
 # Nothing is installed or replaced, and no service is enabled.
 # Log in with ssh and run this there as root.  Needs a monitor and a keyboard.
 # usage: sh desktop.sh check [user] | list | cage [user] | labwc [user] | stop
@@ -13,8 +13,10 @@
 # stays root.  The GPU and the display belong to the user until it ends.
 # TIME=0 is no limit.
 # All programs that were started from the desktop end with it, also services.
-# Programs draw with the CPU, unless they are started with bin/gpu-run, such as
-# "gpu-run wlgles" in the terminal.  Those from the menu of labwc get our Mesa.
+# Programs that use OpenGL with EGL draw with the V3D, such as "wlgl" in the
+# terminal.  "cpu-run program" starts one with the official Mesa instead: for
+# those that need OpenGL 3.2 or later, OpenGL ES 1, or EGL with X11.
+# Programs of X11 that use GLX get the official Mesa in any case.
 #
 # It runs on ttyv8, where no getty reads what the keyboard sends to the console.
 cd "$(dirname "$0")" || exit 1
@@ -38,9 +40,11 @@ active() {
 	vidcontrol -i active < /dev/ttyv0
 }
 
-# The environment of the compositor
+# The environment of the compositor and its programs, as in bin/gpu-run: the
+# libraries of the package libglvnd stay in use and load our libEGL_mesa.
 ours() {
-	env LD_LIBRARY_PATH="$D/lib" GBM_BACKENDS_PATH="$D/lib/gbm" "$@"
+	env LD_LIBRARY_PATH="$D/lib/glvnd" GBM_BACKENDS_PATH="$D/lib/gbm" \
+	    __EGL_VENDOR_LIBRARY_FILENAMES="$D/lib/glvnd/50_mesa.json" "$@"
 }
 
 system() {
@@ -94,7 +98,8 @@ user() {
 	u=$(id -un "$u")
 	uh=$(pw usershow "$u" | cut -d : -f 9); us=$(pw usershow "$u" | cut -d : -f 10)
 	[ "$(id -u "$u")" = 0 ] && return
-	if as_user sh -c 'test -r "$1/libEGL.so.1" -a -r "$1/gbm"' sh "$D/lib"; then
+	if as_user sh -c 'test -r "$1/glvnd/libEGL_mesa.so.0" && test -r "$1/gbm" &&
+	    test -r "$1/glvnd/50_mesa.json"' sh "$D/lib"; then
 		ok "$u can read our libraries"
 	else
 		bad "read permission for $u in $D"
@@ -135,13 +140,28 @@ programs() {
 			bad "$p with our libraries: $(echo "$out" | head -3)"
 		fi
 		out=$(ours ldd /usr/local/bin/$p 2>&1)
-		for l in libEGL.so.1 libGLESv2.so.2 libgbm.so.1 libdrm.so.2; do
+		for l in libgbm.so.1 libdrm.so.2; do
 			case $out in
-			*"$l => $D/lib/"*) ;;
+			*"$l => $D/lib/glvnd/"*) ;;
 			*) bad "$p does not use our $l" ;;
 			esac
 		done
 	done
+	# libEGL loads our library when a program needs it, and ignores errors.
+	[ -s "$D/lib/glvnd/50_mesa.json" ] || bad "$D/lib/glvnd/50_mesa.json"
+	[ -e /usr/local/lib/libGLdispatch.so.0 ] || bad "the package libglvnd"
+	out=$(ours ldd "$D/lib/glvnd/libEGL_mesa.so.0" 2>&1)
+	r=$?
+	own=$(echo "$out" | sed -n 's/^.*libgallium[^ ]* => \(.*\) (0x.*/\1/p')
+	case $out in *"not found"*) r=1 ;; esac
+	if [ $r != 0 ] || [ ! "$own" -ef "$D/lib/${own##*/}" ]; then
+		bad "our libEGL_mesa: $out"
+	else
+		ok "our libEGL_mesa"
+		# A program that loads both would get only the first one.
+		[ ! -e "/usr/local/lib/${own##*/}" ] || note "the official Mesa has" \
+		    "the version of ours: programs with GLX may need cpu-run"
+	fi
 }
 
 # Undoes what the state file tells, also after a script that was killed.
@@ -210,7 +230,8 @@ compositor() {	# name default-time user command...
 	    LIBSEAT_BACKEND=seatd \
 	    HOME="$uh" USER="$u" LOGNAME="$u" SHELL="${us:-/bin/sh}" \
 	    ENV="$uh/.shrc" \
-	    LD_LIBRARY_PATH="$D/lib" GBM_BACKENDS_PATH="$D/lib/gbm" \
+	    LD_LIBRARY_PATH="$D/lib/glvnd" GBM_BACKENDS_PATH="$D/lib/gbm" \
+	    __EGL_VENDOR_LIBRARY_FILENAMES="$D/lib/glvnd/50_mesa.json" \
 	    timeout -k 5 "$time" sh -c '
 		exit=$1; shift
 		seatd-launch -- "$@"
@@ -245,8 +266,7 @@ compositor() {	# name default-time user command...
 	return $r
 }
 
-# The clients do not use our libraries.
-TERMINAL="env -u LD_LIBRARY_PATH -u GBM_BACKENDS_PATH foot -t xterm-256color -f monospace:size=14"
+TERMINAL="foot -t xterm-256color -f monospace:size=14"
 
 case $1 in
 check)

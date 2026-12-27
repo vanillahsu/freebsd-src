@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs a program without our Mesa: cpu-run program ...
+# In the desktop of desktop.sh all programs with EGL draw with the V3D.  This is
+# for those that do not work so: they need OpenGL 3.2 or later, OpenGL ES 1, or
+# EGL with X11.
+[ $# != 0 ] || { echo "usage: cpu-run program [argument ...]"; exit 1; }
+unset LD_LIBRARY_PATH GBM_BACKENDS_PATH __EGL_VENDOR_LIBRARY_FILENAMES
+exec "$@"

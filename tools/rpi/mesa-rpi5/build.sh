@@ -114,7 +114,7 @@ for x in stable/xdg-shell/xdg-shell unstable/xdg-decoration/xdg-decoration-unsta
 	n=$(basename "$x" -unstable-v1); x=$Y/usr/local/share/wayland-protocols/$x.xml
 	wayland-scanner --include-core-only client-header "$x" "$W/$n-client-protocol.h"
 	wayland-scanner --include-core-only private-code "$x" "$W/$n.c"; done
-mkdir "$k/bin"; cp "$T/gpu-run" "$k/bin/"
+mkdir "$k/bin"; cp "$T/gpu-run" "$T/cpu-run" "$k/bin/"
 $CC -I"$L/include" -I"$Y/usr/local/include" -I"$W" -o "$k/bin/wlgles" "$T/wlgles.c" "$W/xdg-shell.c" "$W/xdg-decoration.c" -L"$L/lib" -L"$Y/usr/local/lib" \
     -lEGL -lGLESv2 -lwayland-egl -lwayland-client -lm -Wl,-rpath-link,"$L/lib:$Y/usr/local/lib"
 $CC -DDESKTOP_GL -I"$L/include" -I"$Y/usr/local/include" -I"$W" -o "$k/bin/wlgl" "$T/wlgles.c" "$W/xdg-shell.c" "$W/xdg-decoration.c" -L"$L/lib" -L"$Y/usr/local/lib" \

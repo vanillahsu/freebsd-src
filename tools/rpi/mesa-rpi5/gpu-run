@@ -3,7 +3,8 @@
 # For programs that use OpenGL or OpenGL ES with EGL, also in windows of
 # Wayland.  With the package libglvnd, which the desktop needs anyway, its
 # libraries stay in use and find our Mesa.  Without it, only OpenGL ES works.
-# Not for programs that use X11: start those without it.
+# Not for programs that use X11: start those without it, or with cpu-run in the
+# desktop of desktop.sh, which gives this environment to all programs.
 D=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 [ $# != 0 ] || { echo "usage: gpu-run program [argument ...]"; exit 1; }
 if [ -e /usr/local/lib/libGLdispatch.so.0 ] && [ -d "$D/lib/glvnd" ]; then
