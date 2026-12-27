@@ -35,6 +35,7 @@ options 	SOC_ALLWINNER_A64
 options 	SOC_ALLWINNER_H5
 options 	SOC_ALLWINNER_H6
 options 	SOC_ALLWINNER_H616
+options 	SOC_BRCM_BCM2712
 options 	SOC_BRCM_BCM2837
 options 	SOC_BRCM_BCM2838
 options 	SOC_BRCM_NS2
@@ -188,6 +189,8 @@ device		mv_thermal	# Marvell Thermal Sensor Controller
 # SPI
 device		bcm2835_spi	# Broadcom BCM283x SPI bus
 device		dw_spi		# DesignWare SPI bus
+
+# Raspberry Pi 5
 
 # PWM
 device		pwm

@@ -477,7 +477,7 @@ dev/ixl/i40e_dcb.c		optional	ixl pci \
 	compile-with "${NORMAL_C} -I$S/dev/ixl"
 
 dev/mailbox/arm/arm_doorbell.c			optional fdt arm_doorbell
-dev/mbox/mbox_if.m				optional soc_brcm_bcm2837
+dev/mbox/mbox_if.m				optional soc_brcm_bcm2712 | soc_brcm_bcm2837
 
 dev/mmc/host/dwmmc_altera.c			optional dwmmc dwmmc_altera fdt
 dev/mmc/host/dwmmc_hisi.c			optional dwmmc dwmmc_hisi fdt
@@ -635,6 +635,25 @@ arm64/apple/apple_wdog.c			optional soc_apple_t8103 fdt
 arm64/apple/exynos_uart.c			optional soc_apple_t8103 fdt
 
 # Broadcom
+arm64/broadcom/bcm2712/bcm2712_gpio.c		optional soc_brcm_bcm2712 fdt gpio
+arm64/broadcom/bcm2712/bcm2712_l2.c		optional soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/bcm2712_mip.c		optional soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/bcm2712_pcie.c		optional soc_brcm_bcm2712 fdt pci
+arm64/broadcom/bcm2712/bcm2712_pinctrl.c	optional soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/bcm2712_reset.c		optional soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/bcm2712_sdhci.c		optional soc_brcm_bcm2712 fdt sdhci regulator
+arm64/broadcom/bcm2712/bcm2712_uart.c		optional soc_brcm_bcm2712 fdt uart uart_ns8250
+arm64/broadcom/bcm2712/rp1.c			optional soc_brcm_bcm2712 fdt pci
+arm64/broadcom/bcm2712/rp1_adc.c		optional soc_brcm_bcm2712 fdt pci
+arm64/broadcom/bcm2712/rp1_clk.c		optional soc_brcm_bcm2712 fdt pci
+arm64/broadcom/bcm2712/rp1_gpio.c		optional soc_brcm_bcm2712 fdt pci gpio
+arm64/broadcom/bcm2712/rp1_i2s.c		optional sound soc_brcm_bcm2712 fdt pci
+arm64/broadcom/bcm2712/rp1_pwm.c		optional soc_brcm_bcm2712 fdt pci pwm
+arm64/broadcom/bcm2712/rp1_uart.c		optional soc_brcm_bcm2712 fdt pci uart pl011
+arm64/broadcom/bcm2712/rpi_fan.c		optional soc_brcm_bcm2712 fdt pci pwm
+arm64/broadcom/bcm2712/rpi_pmic.c		optional soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/rpi_rtc.c		optional soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/rpi_throttle.c		optional soc_brcm_bcm2712 fdt
 arm64/broadcom/brcmmdio/mdio_mux_iproc.c		optional soc_brcm_ns2 fdt
 arm64/broadcom/brcmmdio/mdio_nexus_iproc.c		optional soc_brcm_ns2 fdt
 arm64/broadcom/brcmmdio/mdio_ns2_pcie_phy.c		optional soc_brcm_ns2 fdt pci
@@ -643,21 +662,21 @@ arm/broadcom/bcm2835/bcm2835_audio.c			optional sound vchiq fdt \
 	compile-with "${NORMAL_C} -DUSE_VCHIQ_ARM -D__VCCOREVER__=0x04000000 -I$S/contrib/vchiq"
 arm/broadcom/bcm2835/bcm2835_bsc.c			optional bcm2835_bsc fdt
 arm/broadcom/bcm2835/bcm2835_clkman.c			optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
-arm/broadcom/bcm2835/bcm2835_cpufreq.c			optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
+arm/broadcom/bcm2835/bcm2835_cpufreq.c			optional soc_brcm_bcm2712 fdt | soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
 arm/broadcom/bcm2835/bcm2835_dma.c			optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
-arm/broadcom/bcm2835/bcm2835_fbd.c			optional vt soc_brcm_bcm2837 fdt | vt soc_brcm_bcm2838 fdt
-arm/broadcom/bcm2835/bcm2835_firmware.c			optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
+arm/broadcom/bcm2835/bcm2835_fbd.c			optional vt soc_brcm_bcm2712 fdt | vt soc_brcm_bcm2837 fdt | vt soc_brcm_bcm2838 fdt
+arm/broadcom/bcm2835/bcm2835_firmware.c			optional soc_brcm_bcm2712 fdt | soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
 arm/broadcom/bcm2835/bcm2835_ft5406.c			optional evdev bcm2835_ft5406 fdt
 arm/broadcom/bcm2835/bcm2835_gpio.c			optional gpio soc_brcm_bcm2837 fdt | gpio soc_brcm_bcm2838 fdt
 arm/broadcom/bcm2835/bcm2835_intr.c			optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
-arm/broadcom/bcm2835/bcm2835_mbox.c			optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
-arm/broadcom/bcm2835/bcm2835_rng.c			optional !random_loadable soc_brcm_bcm2837 fdt | !random_loadable soc_brcm_bcm2838 fdt
+arm/broadcom/bcm2835/bcm2835_mbox.c			optional soc_brcm_bcm2712 fdt | soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
+arm/broadcom/bcm2835/bcm2835_rng.c			optional !random_loadable soc_brcm_bcm2712 fdt | !random_loadable soc_brcm_bcm2837 fdt | !random_loadable soc_brcm_bcm2838 fdt
 arm/broadcom/bcm2835/bcm2835_sdhci.c			optional sdhci soc_brcm_bcm2837 fdt | sdhci soc_brcm_bcm2838 fdt
 arm/broadcom/bcm2835/bcm2835_sdhost.c			optional sdhci soc_brcm_bcm2837 fdt | sdhci soc_brcm_bcm2838 fdt
 arm/broadcom/bcm2835/bcm2835_spi.c			optional bcm2835_spi fdt
-arm/broadcom/bcm2835/bcm2835_vcbus.c			optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
-arm/broadcom/bcm2835/bcm2835_vcio.c			optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
-arm/broadcom/bcm2835/bcm2835_wdog.c			optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
+arm/broadcom/bcm2835/bcm2835_vcbus.c			optional soc_brcm_bcm2712 fdt | soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
+arm/broadcom/bcm2835/bcm2835_vcio.c			optional soc_brcm_bcm2712 fdt | soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
+arm/broadcom/bcm2835/bcm2835_wdog.c			optional soc_brcm_bcm2712 fdt | soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
 arm/broadcom/bcm2835/bcm2836.c				optional soc_brcm_bcm2837 fdt | soc_brcm_bcm2838 fdt
 arm/broadcom/bcm2835/bcm283x_dwc_fdt.c			optional dwcotg fdt soc_brcm_bcm2837 | dwcotg fdt soc_brcm_bcm2838
 arm/broadcom/bcm2835/bcm2838_pci.c			optional soc_brcm_bcm2838 fdt pci

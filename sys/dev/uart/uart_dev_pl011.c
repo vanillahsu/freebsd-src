@@ -370,7 +370,7 @@ static kobj_method_t uart_pl011_methods[] = {
 	KOBJMETHOD_END
 };
 
-static struct uart_class uart_pl011_class = {
+struct uart_class uart_pl011_class = {
 	"pl011",
 	uart_pl011_methods,
 	sizeof(struct uart_pl011_softc),
