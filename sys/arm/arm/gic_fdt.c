@@ -43,6 +43,7 @@
 #include <sys/module.h>
 
 #include <machine/intr.h>
+#include <machine/resource.h>
 
 #include <dev/ofw/openfirm.h>
 #include <dev/ofw/ofw_bus.h>
@@ -67,6 +68,9 @@ static device_attach_t gic_fdt_attach;
 static ofw_bus_get_devinfo_t gic_ofw_get_devinfo;
 static bus_get_resource_list_t gic_fdt_get_resource_list;
 static bool arm_gic_add_children(device_t);
+#ifdef __aarch64__
+static void arm_gic_add_vgic(device_t, bool);
+#endif
 
 static struct ofw_compat_data compat_data[] = {
 	{"arm,gic",		true},	/* Non-standard, used in FreeBSD dts. */
@@ -183,8 +187,12 @@ gic_fdt_attach(device_t dev)
 
 	OF_device_register_xref(xref, dev);
 
+#ifdef __aarch64__
+	arm_gic_add_vgic(dev, pxref == 0 || xref == pxref);
+#endif
+
 	/* If we have children probe and attach them */
-	if (arm_gic_add_children(dev)) {
+	if (arm_gic_add_children(dev) || sc->base.gic_has_vgic) {
 		bus_identify_children(dev);
 		bus_attach_children(dev);
 	}
@@ -195,6 +203,41 @@ cleanup:
 	arm_gic_detach(dev);
 	return(ENXIO);
 }
+
+#ifdef __aarch64__
+/*
+ * Add a child for the virtual GIC driver of vmm(4) when the GIC has the
+ * virtualization extensions: the virtual interface control registers (GICH),
+ * the virtual CPU interface (GICV) and the maintenance interrupt.  The driver
+ * allocates these resources when it attaches.
+ */
+static void
+arm_gic_add_vgic(device_t dev, bool root)
+{
+	struct arm_gic_fdt_softc *sc;
+	struct arm_gic_devinfo *dinfo;
+	device_t cdev;
+
+	sc = device_get_softc(dev);
+	if (!root ||
+	    bus_get_resource_start(dev, SYS_RES_MEMORY, 2) == 0 ||
+	    bus_get_resource_start(dev, SYS_RES_MEMORY, 3) == 0 ||
+	    bus_get_resource_count(dev, SYS_RES_IRQ, 0) != 1)
+		return;
+
+	cdev = device_add_child(dev, "vgic", DEVICE_UNIT_ANY);
+	if (cdev == NULL) {
+		device_printf(dev, "Could not add vgic child\n");
+		return;
+	}
+	dinfo = malloc(sizeof(*dinfo), M_DEVBUF, M_WAITOK | M_ZERO);
+	/* This child has no node of its own. */
+	dinfo->obdinfo.obd_node = -1;
+	resource_list_init(&dinfo->rl);
+	device_set_ivars(cdev, dinfo);
+	sc->base.gic_has_vgic = true;
+}
+#endif
 
 static struct resource_list *
 gic_fdt_get_resource_list(device_t bus, device_t child)

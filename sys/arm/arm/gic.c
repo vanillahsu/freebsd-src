@@ -129,6 +129,18 @@ static u_int sgi_first_unused = GIC_FIRST_SGI;
 
 #define GIC_INTR_ISRC(sc, irq)	(&sc->gic_irqs[irq].gi_isrc)
 
+struct gic_ppi_args {
+	struct arm_gic_softc	*sc;
+	struct intr_irqsrc	*isrc;
+};
+
+/* Return the hardware interrupt number, for MSI controllers using the GIC. */
+u_int
+arm_gic_isrc_irq(struct intr_irqsrc *isrc)
+{
+	return (((struct gic_irqsrc *)isrc)->gi_irq);
+}
+
 static struct resource_spec arm_gic_spec[] = {
 	{ SYS_RES_MEMORY,	0,	RF_ACTIVE },	/* Distributor registers */
 	{ SYS_RES_MEMORY,	1,	RF_ACTIVE },	/* CPU Interrupt Intf. registers */
@@ -527,7 +539,7 @@ arm_gic_read_ivar(device_t dev, device_t child, int which, uintptr_t *result)
 		*result = sc->gic_bus;
 		return (0);
 	case GIC_IVAR_VGIC:
-		*result = 0;
+		*result = sc->gic_has_vgic ? 1 : 0;
 		return (0);
 	case GIC_IVAR_SUPPORT_LPIS:
 		*result = false;
@@ -855,12 +867,29 @@ arm_gic_map_intr(device_t dev, struct intr_map_data *data,
 	return (error);
 }
 
+static void
+gic_ppi_setup_cpu(void *arg)
+{
+	struct gic_ppi_args *args = arg;
+
+	CPU_SET_ATOMIC(PCPU_GET(cpuid), &args->isrc->isrc_cpu);
+}
+
+static void
+gic_ppi_enable_cpu(void *arg)
+{
+	struct gic_ppi_args *args = arg;
+
+	gic_irq_unmask(args->sc, ((struct gic_irqsrc *)args->isrc)->gi_irq);
+}
+
 static int
 arm_gic_setup_intr(device_t dev, struct intr_irqsrc *isrc,
     struct resource *res, struct intr_map_data *data)
 {
 	struct arm_gic_softc *sc = device_get_softc(dev);
 	struct gic_irqsrc *gi = (struct gic_irqsrc *)isrc;
+	struct gic_ppi_args args;
 	enum intr_trigger trig;
 	enum intr_polarity pol;
 
@@ -909,14 +938,14 @@ arm_gic_setup_intr(device_t dev, struct intr_irqsrc *isrc,
 	}
 
 	/*
-	 * XXX - In case that per CPU interrupt is going to be enabled in time
-	 *       when SMP is already started, we need some IPI call which
-	 *       enables it on others CPUs. Further, it's more complicated as
-	 *       pic_enable_source() and pic_disable_source() should act on
-	 *       per CPU basis only. Thus, it should be solved here somehow.
+	 * A PPI belongs to all CPUs.  Before the APs are started this runs on
+	 * the current CPU only and arm_gic_init_secondary() does the rest.
 	 */
-	if (isrc->isrc_flags & INTR_ISRCF_PPI)
-		CPU_SET(PCPU_GET(cpuid), &isrc->isrc_cpu);
+	if (isrc->isrc_flags & INTR_ISRCF_PPI) {
+		args.sc = sc;
+		args.isrc = isrc;
+		smp_rendezvous(NULL, gic_ppi_setup_cpu, NULL, &args);
+	}
 
 	gic_config(sc, gi->gi_irq, gi->gi_trig, gi->gi_pol);
 	arm_gic_bind_intr(dev, isrc);
@@ -941,9 +970,16 @@ arm_gic_enable_intr(device_t dev, struct intr_irqsrc *isrc)
 {
 	struct arm_gic_softc *sc = device_get_softc(dev);
 	struct gic_irqsrc *gi = (struct gic_irqsrc *)isrc;
+	struct gic_ppi_args args;
 
 	arm_irq_memory_barrier(gi->gi_irq);
-	gic_irq_unmask(sc, gi->gi_irq);
+	if (isrc->isrc_flags & INTR_ISRCF_PPI) {
+		/* The enable bits of PPIs are banked. */
+		args.sc = sc;
+		args.isrc = isrc;
+		smp_rendezvous(NULL, gic_ppi_enable_cpu, NULL, &args);
+	} else
+		gic_irq_unmask(sc, gi->gi_irq);
 }
 
 static void
@@ -968,9 +1004,12 @@ arm_gic_pre_ithread(device_t dev, struct intr_irqsrc *isrc)
 static void
 arm_gic_post_ithread(device_t dev, struct intr_irqsrc *isrc)
 {
+	struct arm_gic_softc *sc = device_get_softc(dev);
+	struct gic_irqsrc *gi = (struct gic_irqsrc *)isrc;
 
+	/* Undo arm_gic_pre_ithread(), which acts on the current CPU only. */
 	arm_irq_memory_barrier(0);
-	arm_gic_enable_intr(dev, isrc);
+	gic_irq_unmask(sc, gi->gi_irq);
 }
 
 static void

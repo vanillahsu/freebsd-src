@@ -51,6 +51,7 @@ struct arm_gic_softc {
 #define	GIC_RES_DIST		0
 #define	GIC_RES_CPU		1
 	struct resource *	gic_res[3];
+	bool			gic_has_vgic;	/* Usable by vmm(4) */
 	uint8_t			ver;
 	struct mtx		mutex;
 	uint32_t		nirqs;
@@ -75,6 +76,8 @@ struct arm_gicv2m_softc {
 
 DECLARE_CLASS(arm_gicv2m_driver);
 
+struct intr_irqsrc;
+u_int arm_gic_isrc_irq(struct intr_irqsrc *isrc);
 int arm_gic_attach(device_t);
 int arm_gic_detach(device_t);
 int arm_gicv2m_attach(device_t);
