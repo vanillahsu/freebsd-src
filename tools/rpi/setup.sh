@@ -1,6 +1,6 @@
 #!/bin/sh
-# Prepares the directory next to the source tree, on macOS: makes tools-xbin/
-# and checks the files that are not in the repository.  Downloads nothing.
+# Prepares the directory next to the source tree, on macOS: makes obj/ and
+# tools-xbin/, and checks the files that are not in the repository.  Downloads nothing.
 # usage: setup.sh [rpi5|rpi4|mesa ...]   (default: rpi5)
 #   LLD=path   the linker, if it is not found
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -11,6 +11,7 @@ for b; do
 	case $b in rpi5|rpi4|mesa) ;; *) echo "unknown: $b" >&2; exit 2 ;; esac
 done
 bad=0
+mkdir -p "$ROOT/obj" || exit 1
 
 t=$ROOT/tools-xbin
 if [ -x "$t/clang" ] && [ -x "$t/ld.lld" ]; then
