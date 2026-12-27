@@ -110,8 +110,9 @@ bcm2835_firmware_attach(device_t dev)
 	return (0);
 }
 
-int
-bcm2835_firmware_property(device_t dev, uint32_t prop, void *data, size_t len)
+static int
+bcm2835_firmware_property_impl(uint32_t prop, void *data, size_t len,
+    bool quiet)
 {
 	struct {
 		struct bcm2835_mbox_hdr hdr;
@@ -139,7 +140,10 @@ bcm2835_firmware_property(device_t dev, uint32_t prop, void *data, size_t len)
 	memcpy(msg_hdr->data, data, len);
 	msg_hdr->data[len / sizeof(uint32_t)] = 0;
 
-	err = bcm2835_mbox_property(msg_hdr, msg_len);
+	if (quiet)
+		err = bcm2835_mbox_property_quiet(msg_hdr, msg_len);
+	else
+		err = bcm2835_mbox_property(msg_hdr, msg_len);
 	if (err == 0) {
 		memcpy(data, msg_hdr->data, len);
 	}
@@ -149,6 +153,22 @@ bcm2835_firmware_property(device_t dev, uint32_t prop, void *data, size_t len)
 	return (err);
 }
 
+int
+bcm2835_firmware_property(device_t dev, uint32_t prop, void *data, size_t len)
+{
+
+	return (bcm2835_firmware_property_impl(prop, data, len, false));
+}
+
+/* Doesn't complain on the console if the firmware rejects the property. */
+int
+bcm2835_firmware_property_quiet(device_t dev, uint32_t prop, void *data,
+    size_t len)
+{
+
+	return (bcm2835_firmware_property_impl(prop, data, len, true));
+}
+
 static int
 sysctl_bcm2835_firmware_get_revision(SYSCTL_HANDLER_ARGS)
 {
@@ -156,6 +176,7 @@ sysctl_bcm2835_firmware_get_revision(SYSCTL_HANDLER_ARGS)
 	uint32_t rev;
 	int err;
 
+	rev = 0;
 	if (bcm2835_firmware_property(sc->dev,
 	    BCM2835_MBOX_TAG_FIRMWARE_REVISION, &rev, sizeof(rev)) != 0)
 		return (ENXIO);

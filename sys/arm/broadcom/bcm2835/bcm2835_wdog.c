@@ -28,7 +28,10 @@
 
 #include <sys/param.h>
 #include <sys/bus.h>
+#include <sys/callout.h>
+#include <sys/conf.h>
 #include <sys/eventhandler.h>
+#include <sys/kdb.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/module.h>
@@ -36,6 +39,7 @@
 #include <sys/reboot.h>
 #include <sys/rman.h>
 #include <sys/systm.h>
+#include <sys/time.h>
 #include <sys/watchdog.h>
 
 #include <dev/ofw/openfirm.h>
@@ -67,6 +71,15 @@
 #define	BCM2835_RSTS_REG	0x04
 #define	BCM2835_WDOG_REG	0x08
 
+/* The timer has 16 fractional bits. */
+#define	BCMWD_SBT_TO_TICKS(sbt)	((uint32_t)((sbt) >> 16))
+#define	BCMWD_HW_MAX		(15 * SBT_1S)
+#define	BCMWD_RELOAD		(5 * SBT_1S)
+#define	BCMWD_REBOOT_GUARD	(5 * SBT_1S)
+
+/* From the start of the registers, not shifted by regs_offset. */
+#define	BCM2712_PM_GRAFX	0x304
+
 static struct bcmwd_softc *bcmwd_lsc = NULL;
 
 struct bcmwd_softc {
@@ -79,6 +92,9 @@ struct bcmwd_softc {
 	char			wdog_passwd;
 	struct mtx		mtx;
 	int			regs_offset;
+	/* Only used on the BCM2712 */
+	struct callout		reload;
+	sbintime_t		deadline;	/* 0 if not armed */
 };
 
 #define	BSD_DTB		1
@@ -87,6 +103,7 @@ struct bcmwd_softc {
 
 static struct ofw_compat_data compat_data[] = {
 	{"broadcom,bcm2835-wdt",	BSD_DTB},
+	{"brcm,bcm2712-pm",		UPSTREAM_DTB},
 	{"brcm,bcm2835-pm-wdt",		UPSTREAM_DTB},
 	{"brcm,bcm2835-pm",		UPSTREAM_DTB},
 	{NULL,				0}
@@ -94,6 +111,10 @@ static struct ofw_compat_data compat_data[] = {
 
 static void bcmwd_watchdog_fn(void *private, u_int cmd, int *error);
 static void bcmwd_reboot_system(void *, int);
+static void bcmwd_bcm2712_watchdog_sbt_fn(void *, sbintime_t, sbintime_t *,
+    int *);
+static void bcmwd_bcm2712_watchdog_fn(void *, u_int, int *);
+static void bcmwd_bcm2712_reboot(void *, int);
 
 static int
 bcmwd_probe(device_t dev)
@@ -141,7 +162,20 @@ bcmwd_attach(device_t dev)
 		sc->regs_offset = UPSTREAM_DTB_REGS_OFFSET;
 
 	bcmwd_lsc = sc;
-	mtx_init(&sc->mtx, "BCM2835 Watchdog", "bcmwd", MTX_DEF);
+	mtx_init(&sc->mtx, "BCM2835 Watchdog", "bcmwd", MTX_SPIN);
+
+	if (ofw_bus_node_is_compatible(OF_finddevice("/"), "brcm,bcm2712")) {
+		callout_init(&sc->reload, 1);
+		EVENTHANDLER_REGISTER(watchdog_sbt_list,
+		    bcmwd_bcm2712_watchdog_sbt_fn, sc, 0);
+		EVENTHANDLER_REGISTER(watchdog_list,
+		    bcmwd_bcm2712_watchdog_fn, sc, 0);
+		/* After shutdown_panic, which may wait, but before PSCI. */
+		EVENTHANDLER_REGISTER(shutdown_final, bcmwd_bcm2712_reboot, sc,
+		    SHUTDOWN_PRI_LAST + 140);
+		return (0);
+	}
+
 	EVENTHANDLER_REGISTER(watchdog_list, bcmwd_watchdog_fn, sc, 0);
 
 	/*
@@ -157,14 +191,38 @@ bcmwd_attach(device_t dev)
 }
 
 static void
+bcmwd_start(struct bcmwd_softc *sc, uint32_t ticks)
+{
+	uint32_t reg;
+
+	reg = (BCM2835_PASSWORD << BCM2835_PASSWORD_SHIFT) |
+	    (ticks & BCM2835_WDOG_TIME_MASK);
+	WRITE(sc, BCM2835_WDOG_REG, reg);
+
+	reg = READ(sc, BCM2835_RSTC_REG);
+	reg &= BCM2835_RSTC_WRCFG_CLR;
+	reg |= BCM2835_RSTC_WRCFG_FULL_RESET;
+	reg |= (BCM2835_PASSWORD << BCM2835_PASSWORD_SHIFT);
+	WRITE(sc, BCM2835_RSTC_REG, reg);
+}
+
+static void
+bcmwd_stop(struct bcmwd_softc *sc)
+{
+
+	WRITE(sc, BCM2835_RSTC_REG,
+	    (BCM2835_PASSWORD << BCM2835_PASSWORD_SHIFT) |
+	    BCM2835_RSTC_RESET);
+}
+
+static void
 bcmwd_watchdog_fn(void *private, u_int cmd, int *error)
 {
 	struct bcmwd_softc *sc;
 	uint64_t sec;
-	uint32_t ticks, reg;
 
 	sc = private;
-	mtx_lock(&sc->mtx);
+	mtx_lock_spin(&sc->mtx);
 
 	cmd &= WD_INTERVAL;
 
@@ -175,34 +233,127 @@ bcmwd_watchdog_fn(void *private, u_int cmd, int *error)
 			 * Can't arm
 			 * disable watchdog as watchdog(9) requires
 			 */
+			bcmwd_stop(sc);
+			mtx_unlock_spin(&sc->mtx);
 			device_printf(sc->dev,
 			    "Can't arm, timeout must be between 1-15 seconds\n");
-			WRITE(sc, BCM2835_RSTC_REG,
-			    (BCM2835_PASSWORD << BCM2835_PASSWORD_SHIFT) |
-			    BCM2835_RSTC_RESET);
-			mtx_unlock(&sc->mtx);
 			*error = EINVAL;
 			return;
 		}
 
-		ticks = (sec << 16) & BCM2835_WDOG_TIME_MASK;
-		reg = (BCM2835_PASSWORD << BCM2835_PASSWORD_SHIFT) | ticks;
-		WRITE(sc, BCM2835_WDOG_REG, reg);
-
-		reg = READ(sc, BCM2835_RSTC_REG);
-		reg &= BCM2835_RSTC_WRCFG_CLR;
-		reg |= BCM2835_RSTC_WRCFG_FULL_RESET;
-		reg |= (BCM2835_PASSWORD << BCM2835_PASSWORD_SHIFT);
-		WRITE(sc, BCM2835_RSTC_REG, reg);
-
+		bcmwd_start(sc, sec << 16);
 		*error = 0;
-	}
-	else
-		WRITE(sc, BCM2835_RSTC_REG,
-		    (BCM2835_PASSWORD << BCM2835_PASSWORD_SHIFT) |
-		    BCM2835_RSTC_RESET);
+	} else
+		bcmwd_stop(sc);
 
-	mtx_unlock(&sc->mtx);
+	mtx_unlock_spin(&sc->mtx);
+}
+
+/*
+ * Timeouts beyond the limit of the hardware: a callout reloads the timer until
+ * the rest of the requested time fits.  Callouts don't run in the debugger and
+ * after a panic, so there an armed watchdog resets the board within 15 seconds
+ * after the last reload, unless something (as the dump code) pats it.
+ */
+static void
+bcmwd_bcm2712_reload(void *arg)
+{
+	struct bcmwd_softc *sc;
+	sbintime_t left;
+
+	sc = arg;
+	mtx_lock_spin(&sc->mtx);
+	/* Disarmed while the callout was about to run. */
+	if (sc->deadline == 0)
+		goto out;
+
+	left = sc->deadline - sbinuptime();
+	bcmwd_start(sc, MAX(1, BCMWD_SBT_TO_TICKS(MAX(0,
+	    MIN(left, BCMWD_HW_MAX)))));
+	/* The locks of the callout code are no use if the CPUs are stopped. */
+	if (left > BCMWD_HW_MAX && !SCHEDULER_STOPPED())
+		callout_reset_sbt(&sc->reload, BCMWD_RELOAD, 0,
+		    bcmwd_bcm2712_reload, sc, 0);
+out:
+	mtx_unlock_spin(&sc->mtx);
+}
+
+static void
+bcmwd_bcm2712_disarm(struct bcmwd_softc *sc)
+{
+
+	mtx_lock_spin(&sc->mtx);
+	sc->deadline = 0;
+	bcmwd_stop(sc);
+	if (!SCHEDULER_STOPPED())
+		callout_stop(&sc->reload);
+	mtx_unlock_spin(&sc->mtx);
+}
+
+static void
+bcmwd_bcm2712_watchdog_sbt_fn(void *private, sbintime_t sbt,
+    sbintime_t *error_sbt __unused, int *error)
+{
+	struct bcmwd_softc *sc;
+	sbintime_t now;
+
+	sc = private;
+	if (sbt < SBT_1S) {
+		/* watchdog(9) requires to disable it if it can't be armed. */
+		bcmwd_bcm2712_disarm(sc);
+		if (sbt != 0) {
+			device_printf(sc->dev,
+			    "Can't arm, timeout must be at least 1 second\n");
+			*error = EINVAL;
+		}
+		return;
+	}
+
+	mtx_lock_spin(&sc->mtx);
+	now = sbinuptime();
+	sc->deadline = sbt < SBT_MAX - now ? now + sbt : SBT_MAX;
+	mtx_unlock_spin(&sc->mtx);
+	bcmwd_bcm2712_reload(sc);
+	*error = 0;
+}
+
+/*
+ * The debugger only knows the legacy interface.  Everything else has called
+ * the handler above already, with the time before it was rounded.
+ */
+static void
+bcmwd_bcm2712_watchdog_fn(void *private, u_int cmd, int *error)
+{
+	sbintime_t error_sbt, sbt;
+
+	if (!kdb_active || dumping)
+		return;
+
+	cmd &= WD_INTERVAL;
+	/* 2^60 ns are more than 36 years and don't overflow. */
+	sbt = cmd == WD_TO_NEVER ? 0 : nstosbt(1ULL << MIN(cmd, 60));
+	error_sbt = 0;
+	bcmwd_bcm2712_watchdog_sbt_fn(private, sbt, &error_sbt, error);
+}
+
+/*
+ * PSCI resets the BCM2712: this is what happens without this driver, and it
+ * comes late enough to let the panic message be read.  The watchdog, armed for
+ * a short time, is the fallback if the firmware hangs or returns.
+ */
+static void
+bcmwd_bcm2712_reboot(void *private, int howto)
+{
+	struct bcmwd_softc *sc;
+
+	if ((howto & (RB_HALT | RB_POWEROFF)) != 0)
+		return;
+
+	sc = private;
+	bcmwd_bcm2712_disarm(sc);
+	mtx_lock_spin(&sc->mtx);
+	bcmwd_start(sc, BCMWD_SBT_TO_TICKS(BCMWD_REBOOT_GUARD));
+	mtx_unlock_spin(&sc->mtx);
 }
 
 void
@@ -219,6 +370,57 @@ bcmwd_watchdog_reset(void)
 	    (READ(bcmwd_lsc, BCM2835_RSTC_REG) & BCM2835_RSTC_WRCFG_CLR) |
 		(BCM2835_PASSWORD << BCM2835_PASSWORD_SHIFT) |
 		BCM2835_RSTC_WRCFG_FULL_RESET);
+}
+
+/*
+ * The power manager of the BCM2712 also has the reset of the V3D.  Other
+ * models have something else at this offset.
+ */
+static struct bcmwd_softc *
+bcm2712_pm_get_softc(void)
+{
+	struct bcmwd_softc *sc;
+
+	sc = bcmwd_lsc;
+	if (sc == NULL || !ofw_bus_is_compatible(sc->dev, "brcm,bcm2712-pm") ||
+	    rman_get_size(sc->res) < BCM2712_PM_GRAFX + sizeof(uint32_t))
+		return (NULL);
+	return (sc);
+}
+
+int
+bcm2712_pm_v3d_get(uint32_t *val)
+{
+	struct bcmwd_softc *sc;
+
+	sc = bcm2712_pm_get_softc();
+	if (sc == NULL)
+		return (ENXIO);
+	mtx_lock_spin(&sc->mtx);
+	*val = bus_space_read_4(sc->bst, sc->bsh, BCM2712_PM_GRAFX);
+	mtx_unlock_spin(&sc->mtx);
+	return (0);
+}
+
+/* Takes the V3D out of reset or puts it into reset. */
+int
+bcm2712_pm_v3d_set(bool on)
+{
+	struct bcmwd_softc *sc;
+	uint32_t reg;
+
+	sc = bcm2712_pm_get_softc();
+	if (sc == NULL)
+		return (ENXIO);
+	mtx_lock_spin(&sc->mtx);
+	reg = bus_space_read_4(sc->bst, sc->bsh, BCM2712_PM_GRAFX);
+	reg &= ~(BCM2835_PASSWORD_MASK | BCM2712_PM_GRAFX_V3DRSTN);
+	reg |= (uint32_t)BCM2835_PASSWORD << BCM2835_PASSWORD_SHIFT;
+	if (on)
+		reg |= BCM2712_PM_GRAFX_V3DRSTN;
+	bus_space_write_4(sc->bst, sc->bsh, BCM2712_PM_GRAFX, reg);
+	mtx_unlock_spin(&sc->mtx);
+	return (0);
 }
 
 static void

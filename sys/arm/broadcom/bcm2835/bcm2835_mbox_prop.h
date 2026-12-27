@@ -487,5 +487,6 @@ struct msg_fb_setup {
 int bcm2835_mbox_fb_init(struct bcm2835_fb_config *);
 
 int bcm2835_mbox_property(void *, size_t);
+int bcm2835_mbox_property_quiet(void *, size_t);
 
 #endif /* _BCM2835_MBOX_PROP_H_ */

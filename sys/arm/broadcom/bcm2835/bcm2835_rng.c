@@ -145,6 +145,7 @@ struct bcm2835_rng_softc {
 	uint32_t		sc_buf[RNG_FIFO_WORDS];
 	struct callout		sc_rngto;
 	int			sc_stall_count;
+	bool			sc_stalled;
 	int			sc_rbg2x;
 	long			sc_underrun;
 };
@@ -160,6 +161,14 @@ static struct ofw_compat_data compat_data[] = {
 	{"brcm,bcm7278-rng",		(uintptr_t)&bcm2838_rng_conf},
 	{"brcm,iproc-rng200",		(uintptr_t)&bcm2838_rng_conf},
 	{NULL,				0}
+};
+
+/* The data is pushed by the callout, so there is no read function. */
+static const struct random_source bcm2835_rng_source = {
+	.rs_ident = "Broadcom RNG",
+	.rs_source = RANDOM_PURE_BROADCOM,
+	.rs_read = NULL,
+	.rs_min_entropy = 8,
 };
 
 static __inline void
@@ -327,15 +336,15 @@ bcm2835_rng_harvest(void *arg)
 	uint32_t *dest;
 	uint32_t hwcount;
 	u_int cnt, nread, num_avail, num_words;
-	int seen_underrun, num_stalls;
+	int seen_underrun;
 	struct bcm2835_rng_softc *sc = arg;
 
 	dest = sc->sc_buf;
-	nread = num_words = 0;
-	seen_underrun = num_stalls = 0;
+	nread = 0;
+	seen_underrun = 0;
 
-	for (cnt = sizeof(sc->sc_buf) / sizeof(uint32_t); cnt > 0;
-	    cnt -= num_words) {
+	cnt = nitems(sc->sc_buf);
+	while (cnt > 0) {
 		/* Read count register to find out how many words available */
 		hwcount = bcm2835_rng_read4(sc, sc->conf->count_reg);
 		num_avail = (hwcount >> sc->conf->count_value_shift) &
@@ -344,23 +353,26 @@ bcm2835_rng_harvest(void *arg)
 		/* If we have none... */
 		if (num_avail == 0) {
 			bcm2835_rng_stat_inc_underrun(sc);
-			if (++seen_underrun >= sc->sc_stall_count) {
-				if (num_stalls++ > 0) {
-					device_printf(sc->sc_dev,
-					    "RNG stalled, disabling device\n");
-					bcm2835_rng_stop(sc);
-					break;
-				} else {
-					device_printf(sc->sc_dev,
-					    "Too many underruns, resetting\n");
-					bcm2835_rng_stop(sc);
-					bcm2835_rng_start(sc);
-					seen_underrun = 0;
-				}
-			}
+			/* The rest has to wait for the next time. */
+			if (nread > 0)
+				break;
 			/* Try again */
-			continue;
+			if (++seen_underrun < sc->sc_stall_count)
+				continue;
+			bcm2835_rng_stop(sc);
+			if (sc->sc_stalled) {
+				device_printf(sc->sc_dev,
+				    "RNG stalled, disabling device\n");
+				return;
+			}
+			/* It has until the next harvest to recover. */
+			device_printf(sc->sc_dev,
+			    "Too many underruns, resetting\n");
+			sc->sc_stalled = true;
+			bcm2835_rng_start(sc);
+			break;
 		}
+		sc->sc_stalled = false;
 
 		CTR2(KTR_DEV, "%s: %d words available in RNG FIFO",
 		    device_get_nameunit(sc->sc_dev), num_avail);
@@ -371,6 +383,7 @@ bcm2835_rng_harvest(void *arg)
 		    num_words);
 		dest += num_words;
 		nread += num_words;
+		cnt -= num_words;
 	}
 
 	bcm2835_rng_enqueue_harvest(sc, nread);
@@ -463,10 +476,8 @@ bcm2835_rng_attach(device_t dev)
 	rid = 0;
 	sc->sc_mem_res = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid,
 	    RF_ACTIVE);
-	if (sc->sc_mem_res == NULL) {
-		bcm2835_rng_detach(dev);
+	if (sc->sc_mem_res == NULL)
 		return (ENXIO);
-	}
 
 	/* Start the RNG */
 	bcm2835_rng_start(sc);
@@ -503,6 +514,8 @@ bcm2835_rng_attach(device_t dev)
 	    sysctl_bcm2835_rng_dump, "S", "Dump RNG registers");
 #endif
 
+	random_source_register(&bcm2835_rng_source);
+
 	/*
 	 * Schedule the initial harvesting one second from now, which should give the
 	 * hardware RNG plenty of time to generate the first random bytes.
@@ -519,15 +532,15 @@ bcm2835_rng_detach(device_t dev)
 
 	sc = device_get_softc(dev);
 
+	/* The callout may restart the RNG, so drain it first. */
+	callout_drain(&sc->sc_rngto);
+	random_source_deregister(&bcm2835_rng_source);
+
 	/* Stop the RNG */
 	bcm2835_rng_stop(sc);
 
-	/* Drain the callout it */
-	callout_drain(&sc->sc_rngto);
-
 	/* Release memory resource */
-	if (sc->sc_mem_res != NULL)
-		bus_release_resource(dev, SYS_RES_MEMORY, 0, sc->sc_mem_res);
+	bus_release_resource(dev, SYS_RES_MEMORY, 0, sc->sc_mem_res);
 
 	return (0);
 }

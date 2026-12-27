@@ -29,5 +29,10 @@
 #ifndef _BCM2835_WDOG_H_
 #define _BCM2835_WDOG_H_
 
+/* Reset of the V3D (BCM2712 only), 1 = out of reset */
+#define	BCM2712_PM_GRAFX_V3DRSTN	(1u << 6)
+
 void bcmwd_watchdog_reset(void);
+int bcm2712_pm_v3d_get(uint32_t *);
+int bcm2712_pm_v3d_set(bool);
 #endif

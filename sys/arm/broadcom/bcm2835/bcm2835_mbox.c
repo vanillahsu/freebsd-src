@@ -75,6 +75,21 @@
 #define dprintf(fmt, args...)
 #endif
 
+#define	MBOX_TIMEOUT		10	/* seconds */
+#define	MBOX_MAX_LOST		8
+
+/*
+ * A property request that was given up.  The firmware may still write to the
+ * buffer, so it is only freed after the reply has arrived.
+ */
+struct bcm_mbox_lost {
+	enum { LOST_FREE = 0, LOST_PENDING, LOST_REPLIED } state;
+	bus_dma_tag_t		tag;
+	bus_dmamap_t		map;
+	bus_addr_t		phys;
+	void			*buf;
+};
+
 struct bcm_mbox_softc {
 	struct mtx		lock;
 	struct resource *	mem_res;
@@ -85,6 +100,8 @@ struct bcm_mbox_softc {
 	int			msg[BCM2835_MBOX_CHANS];
 	int			have_message[BCM2835_MBOX_CHANS];
 	struct sx		property_chan_lock;
+	struct bcm_mbox_lost	lost[MBOX_MAX_LOST];
+	bool			lost_warned;
 };
 
 #define	mbox_read_4(sc, reg)		\
@@ -98,14 +115,18 @@ static struct ofw_compat_data compat_data[] = {
 	{NULL,				0}
 };
 
-static int
-bcm_mbox_read_msg(struct bcm_mbox_softc *sc, int *ochan)
+/*
+ * If a message was not read then the reader has given up waiting for it, and
+ * the new one replaces it.
+ */
+static void
+bcm_mbox_read_msg(struct bcm_mbox_softc *sc)
 {
 #ifdef DEBUG
 	uint32_t data;
 #endif
 	uint32_t msg;
-	int chan;
+	int chan, i;
 
 	msg = mbox_read_4(sc, REG_READ);
 	dprintf("bcm_mbox_intr: raw data %08x\n", msg);
@@ -113,31 +134,30 @@ bcm_mbox_read_msg(struct bcm_mbox_softc *sc, int *ochan)
 #ifdef DEBUG
 	data = MBOX_DATA(msg);
 #endif
-	if (sc->msg[chan]) {
-		printf("bcm_mbox_intr: channel %d oveflow\n", chan);
-		return (1);
-	}
 	dprintf("bcm_mbox_intr: chan %d, data %08x\n", chan, data);
+	if (chan == BCM2835_MBOX_CHAN_PROP) {
+		/* Late replies are of no use to the current request. */
+		for (i = 0; i < MBOX_MAX_LOST; i++) {
+			if (sc->lost[i].state == LOST_PENDING &&
+			    (uint32_t)sc->lost[i].phys == MBOX_DATA(msg)) {
+				sc->lost[i].state = LOST_REPLIED;
+				return;
+			}
+		}
+	}
 	sc->msg[chan] = msg;
-
-	if (ochan != NULL)
-		*ochan = chan;
-
-	return (0);
+	sc->have_message[chan] = 1;
+	wakeup(&sc->have_message[chan]);
 }
 
 static void
 bcm_mbox_intr(void *arg)
 {
 	struct bcm_mbox_softc *sc = arg;
-	int chan;
 
 	MBOX_LOCK(sc);
 	while (!(mbox_read_4(sc, REG_STATUS) & STATUS_EMPTY))
-		if (bcm_mbox_read_msg(sc, &chan) == 0) {
-			sc->have_message[chan] = 1;
-			wakeup(&sc->have_message[chan]);
-		}
+		bcm_mbox_read_msg(sc);
 	MBOX_UNLOCK(sc);
 }
 
@@ -160,7 +180,6 @@ static int
 bcm_mbox_attach(device_t dev)
 {
 	struct bcm_mbox_softc *sc = device_get_softc(dev);
-	int i;
 
 	sc->mem_res = bus_alloc_resource_any(dev, SYS_RES_MEMORY, 0, RF_ACTIVE);
 	if (sc->mem_res == NULL) {
@@ -177,20 +196,14 @@ bcm_mbox_attach(device_t dev)
 		goto fail_mem;
 	}
 
-	/* Setup and enable the timer */
+	mtx_init(&sc->lock, "vcio mbox", NULL, MTX_DEF);
+	sx_init(&sc->property_chan_lock, "mboxprop");
+
 	if (bus_setup_intr(dev, sc->irq_res, INTR_MPSAFE | INTR_TYPE_MISC,
 	    NULL, bcm_mbox_intr, sc, &sc->intr_hl) != 0) {
-		device_printf(dev, "Unable to setup the clock irq handler.\n");
+		device_printf(dev, "Unable to setup the irq handler.\n");
 		goto fail_irq;
 	}
-
-	mtx_init(&sc->lock, "vcio mbox", NULL, MTX_DEF);
-	for (i = 0; i < BCM2835_MBOX_CHANS; i++) {
-		sc->msg[i] = 0;
-		sc->have_message[i] = 0;
-	}
-
-	sx_init(&sc->property_chan_lock, "mboxprop");
 
 	/* Read all pending messages */
 	while ((mbox_read_4(sc, REG_STATUS) & STATUS_EMPTY) == 0)
@@ -201,6 +214,8 @@ bcm_mbox_attach(device_t dev)
 	return (0);
 
 fail_irq:
+	sx_destroy(&sc->property_chan_lock);
+	mtx_destroy(&sc->lock);
 	bus_release_resource(dev, SYS_RES_IRQ, 0, sc->irq_res);
 	sc->irq_res = NULL;
 fail_mem:
@@ -220,11 +235,12 @@ bcm_mbox_write(device_t dev, int chan, uint32_t data)
 
 	dprintf("bcm_mbox_write: chan %d, data %08x\n", chan, data);
 	MBOX_LOCK(sc);
+	sc->msg[chan] = 0;
 	sc->have_message[chan] = 0;
 	while ((mbox_read_4(sc, REG_STATUS) & STATUS_FULL) && --limit)
 		DELAY(5);
 	if (limit == 0) {
-		printf("bcm_mbox_write: STATUS_FULL stuck");
+		printf("bcm_mbox_write: STATUS_FULL stuck\n");
 		MBOX_UNLOCK(sc);
 		return (EAGAIN);
 	}
@@ -238,32 +254,33 @@ static int
 bcm_mbox_read(device_t dev, int chan, uint32_t *data)
 {
 	struct bcm_mbox_softc *sc = device_get_softc(dev);
-	int err, read_chan;
+	int err, limit;
 
 	dprintf("bcm_mbox_read: chan %d\n", chan);
 
+	*data = 0;
 	err = 0;
+	limit = MBOX_TIMEOUT * (1000000 / 10);
 	MBOX_LOCK(sc);
-	if (!cold) {
-		if (sc->have_message[chan] == 0) {
-			if (mtx_sleep(&sc->have_message[chan], &sc->lock, 0,
-			    "mbox", 10*hz) != 0) {
-				device_printf(dev, "timeout waiting for message on chan %d\n", chan);
-				err = ETIMEDOUT;
-			}
-		}
-	} else {
-		do {
-			/* Wait for a message */
-			while ((mbox_read_4(sc, REG_STATUS) & STATUS_EMPTY))
-				;
-			/* Read the message */
-			if (bcm_mbox_read_msg(sc, &read_chan) != 0) {
-				err = EINVAL;
-				goto out;
-			}
-		} while (read_chan != chan);
+	while (sc->have_message[chan] == 0 && err == 0) {
+		if (!cold && !SCHEDULER_STOPPED())
+			err = mtx_sleep(&sc->have_message[chan], &sc->lock, 0,
+			    "mbox", MBOX_TIMEOUT * hz);
+		else if ((mbox_read_4(sc, REG_STATUS) & STATUS_EMPTY) == 0)
+			bcm_mbox_read_msg(sc);
+		else if (--limit == 0)
+			err = ETIMEDOUT;
+		else
+			DELAY(10);
 	}
+	if (sc->have_message[chan] == 0) {
+		device_printf(dev, "timeout waiting for message on chan %d\n",
+		    chan);
+		err = ETIMEDOUT;
+		goto out;
+	}
+	err = 0;
+
 	/*
 	 *  get data from intr handler, the same channel is never coming
 	 *  because of holding sc lock.
@@ -342,27 +359,75 @@ bcm2835_mbox_init_dma(device_t dev, size_t len, bus_dma_tag_t *tag,
 	return (buf);
 }
 
+static void
+bcm2835_mbox_free_dma(bus_dma_tag_t tag, bus_dmamap_t map, void *buf)
+{
+
+	bus_dmamap_unload(tag, map);
+	bus_dmamem_free(tag, buf, map);
+	bus_dma_tag_destroy(tag);
+}
+
+/*
+ * Free the buffers of the late replies.  Returns an unused entry, or NULL if
+ * the firmware owes too many replies.  Called with property_chan_lock held,
+ * only the change from LOST_PENDING to LOST_REPLIED happens without it.
+ */
+static struct bcm_mbox_lost *
+bcm2835_mbox_reap(struct bcm_mbox_softc *sc)
+{
+	struct bcm_mbox_lost *lost, *unused;
+	int i;
+
+	/* In case that interrupts do not work now. */
+	MBOX_LOCK(sc);
+	while ((mbox_read_4(sc, REG_STATUS) & STATUS_EMPTY) == 0)
+		bcm_mbox_read_msg(sc);
+	MBOX_UNLOCK(sc);
+
+	unused = NULL;
+	for (i = 0; i < MBOX_MAX_LOST; i++) {
+		lost = &sc->lost[i];
+		if (lost->state == LOST_REPLIED) {
+			bcm2835_mbox_free_dma(lost->tag, lost->map, lost->buf);
+			lost->state = LOST_FREE;
+		}
+		if (lost->state == LOST_FREE)
+			unused = lost;
+	}
+	return (unused);
+}
+
 static int
 bcm2835_mbox_err(device_t dev, bus_addr_t msg_phys, uint32_t resp_phys,
-	struct bcm2835_mbox_hdr *msg, size_t len)
+	struct bcm2835_mbox_hdr *msg, size_t len, bool quiet)
 {
 	int idx;
 	struct bcm2835_mbox_tag_hdr *tag;
-	uint8_t *last;
+	size_t left;
 
 	if ((uint32_t)msg_phys != resp_phys) {
 		device_printf(dev, "response channel mismatch\n");
 		return (EIO);
 	}
 	if (msg->code != BCM2835_MBOX_CODE_RESP_SUCCESS) {
-		device_printf(dev, "mbox response error\n");
+		if (!quiet)
+			device_printf(dev, "mbox response error\n");
 		return (EIO);
 	}
 
 	/* Loop until the end tag. */
 	tag = (struct bcm2835_mbox_tag_hdr *)(msg + 1);
-	last = (uint8_t *)msg + len;
-	for (idx = 0; tag->tag != 0; idx++) {
+	left = len - sizeof(*msg);
+	for (idx = 0;; idx++) {
+		if (left < sizeof(tag->tag))
+			goto bad_size;
+		if (tag->tag == 0)
+			break;
+		if (left < sizeof(*tag) ||
+		    left - sizeof(*tag) < tag->val_buf_size)
+			goto bad_size;
+
 		/*
 		 * When setting the GPIO config or state the firmware doesn't
 		 * set tag->val_len correctly.
@@ -374,29 +439,32 @@ bcm2835_mbox_err(device_t dev, bus_addr_t msg_phys, uint32_t resp_phys,
 			    tag->val_buf_size;
 		}
 		if ((tag->val_len & BCM2835_MBOX_TAG_VAL_LEN_RESPONSE) == 0) {
-			device_printf(dev, "tag %d response error\n", idx);
+			if (!quiet)
+				device_printf(dev, "tag %d response error\n",
+				    idx);
 			return (EIO);
 		}
 		/* Clear the response bit. */
 		tag->val_len &= ~BCM2835_MBOX_TAG_VAL_LEN_RESPONSE;
 
 		/* Next tag. */
+		left -= sizeof(*tag) + tag->val_buf_size;
 		tag = (struct bcm2835_mbox_tag_hdr *)((uint8_t *)tag +
 		    sizeof(*tag) + tag->val_buf_size);
-
-		if ((uint8_t *)tag > last) {
-			device_printf(dev, "mbox buffer size error\n");
-			return (EIO);
-		}
 	}
 
 	return (0);
+
+bad_size:
+	device_printf(dev, "mbox buffer size error\n");
+	return (EIO);
 }
 
-int
-bcm2835_mbox_property(void *msg, size_t msg_size)
+static int
+bcm2835_mbox_property_impl(void *msg, size_t msg_size, bool quiet)
 {
 	struct bcm_mbox_softc *sc;
+	struct bcm_mbox_lost *lost;
 	bus_dma_tag_t msg_tag;
 	bus_dmamap_t msg_map;
 	bus_addr_t msg_phys;
@@ -410,8 +478,21 @@ bcm2835_mbox_property(void *msg, size_t msg_size)
 	if (mbox == NULL)
 		return (ENXIO);
 
+	if (msg_size < sizeof(struct bcm2835_mbox_hdr))
+		return (EINVAL);
+
 	sc = device_get_softc(mbox);
 	sx_xlock(&sc->property_chan_lock);
+	lost = bcm2835_mbox_reap(sc);
+	if (lost == NULL) {
+		if (!sc->lost_warned)
+			device_printf(mbox, "firmware does not respond, "
+			    "no requests are sent until it does\n");
+		sc->lost_warned = true;
+		err = ENXIO;
+		goto out;
+	}
+	sc->lost_warned = false;
 
 	/* Allocate memory for the message */
 	buf = bcm2835_mbox_init_dma(mbox, msg_size, &msg_tag, &msg_map,
@@ -426,8 +507,23 @@ bcm2835_mbox_property(void *msg, size_t msg_size)
 	bus_dmamap_sync(msg_tag, msg_map,
 	    BUS_DMASYNC_PREWRITE);
 
-	MBOX_WRITE(mbox, BCM2835_MBOX_CHAN_PROP, (uint32_t)msg_phys);
-	MBOX_READ(mbox, BCM2835_MBOX_CHAN_PROP, &reg);
+	err = MBOX_WRITE(mbox, BCM2835_MBOX_CHAN_PROP, (uint32_t)msg_phys);
+	if (err != 0)
+		goto free;
+	err = MBOX_READ(mbox, BCM2835_MBOX_CHAN_PROP, &reg);
+	if (err != 0) {
+		MBOX_LOCK(sc);
+		lost->tag = msg_tag;
+		lost->map = msg_map;
+		lost->phys = msg_phys;
+		lost->buf = buf;
+		/* The reply may have arrived just now. */
+		lost->state = sc->have_message[BCM2835_MBOX_CHAN_PROP] != 0 &&
+		    MBOX_DATA(sc->msg[BCM2835_MBOX_CHAN_PROP]) ==
+		    (uint32_t)msg_phys ? LOST_REPLIED : LOST_PENDING;
+		MBOX_UNLOCK(sc);
+		goto out;
+	}
 
 	bus_dmamap_sync(msg_tag, msg_map,
 	    BUS_DMASYNC_PREREAD);
@@ -435,14 +531,28 @@ bcm2835_mbox_property(void *msg, size_t msg_size)
 	memcpy(msg, buf, msg_size);
 
 	err = bcm2835_mbox_err(mbox, msg_phys, reg,
-	    (struct bcm2835_mbox_hdr *)msg, msg_size);
+	    (struct bcm2835_mbox_hdr *)msg, msg_size, quiet);
 
-	bus_dmamap_unload(msg_tag, msg_map);
-	bus_dmamem_free(msg_tag, buf, msg_map);
-	bus_dma_tag_destroy(msg_tag);
+free:
+	bcm2835_mbox_free_dma(msg_tag, msg_map, buf);
 out:
 	sx_xunlock(&sc->property_chan_lock);
 	return (err);
+}
+
+int
+bcm2835_mbox_property(void *msg, size_t msg_size)
+{
+
+	return (bcm2835_mbox_property_impl(msg, msg_size, false));
+}
+
+/* For requests which not every firmware supports. */
+int
+bcm2835_mbox_property_quiet(void *msg, size_t msg_size)
+{
+
+	return (bcm2835_mbox_property_impl(msg, msg_size, true));
 }
 
 int

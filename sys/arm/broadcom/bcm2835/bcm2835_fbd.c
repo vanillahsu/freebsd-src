@@ -73,6 +73,53 @@ static struct ofw_compat_data compat_data[] = {
 static int bcm_fb_probe(device_t);
 static int bcm_fb_attach(device_t);
 
+/* The deepest supported mode with lines that fit into the pitch. */
+static uint32_t
+bcm_fb_depth_from_pitch(const struct bcm2835_fb_config *fb)
+{
+	static const uint32_t depths[] = { 32, 24, 16 };
+	int i;
+
+	for (i = 0; i < nitems(depths); i++)
+		if ((uint64_t)fb->xres * (depths[i] / NBBY) <= fb->pitch)
+			return (depths[i]);
+	return (0);
+}
+
+/*
+ * The firmware may allocate a framebuffer with another depth than the one
+ * requested, without reporting it.  On the BCM2712 the reported depth is known
+ * to be wrong, elsewhere it is only replaced if it cannot be right.
+ */
+static int
+bcm_fb_check_mode(struct bcmsc_softc *sc, struct bcm2835_fb_config *fb)
+{
+	uint32_t bpp;
+
+	if (fb->xres == 0 || fb->yres == 0) {
+		device_printf(sc->dev, "no display mode\n");
+		return (ENXIO);
+	}
+
+	bpp = fb->bpp;
+	if (ofw_bus_node_is_compatible(OF_finddevice("/"), "brcm,bcm2712") ||
+	    (uint64_t)fb->xres * howmany(bpp, NBBY) > fb->pitch)
+		bpp = bcm_fb_depth_from_pitch(fb);
+	if (bpp != fb->bpp) {
+		device_printf(sc->dev, "firmware uses %u bpp instead of %u\n",
+		    bpp, fb->bpp);
+		fb->bpp = bpp;
+	}
+
+	if (bpp == 0 || (uint64_t)fb->pitch * fb->yres > fb->size) {
+		device_printf(sc->dev, "%ux%u with pitch %u does not fit into "
+		    "a framebuffer of %u bytes\n", fb->xres, fb->yres,
+		    fb->pitch, fb->size);
+		return (ENXIO);
+	}
+	return (0);
+}
+
 static int
 bcm_fb_init(struct bcmsc_softc *sc, struct bcm2835_fb_config *fb)
 {
@@ -102,6 +149,8 @@ bcm_fb_init(struct bcmsc_softc *sc, struct bcm2835_fb_config *fb)
 		    err);
 		return (ENXIO);
 	}
+	if ((err = bcm_fb_check_mode(sc, fb)) != 0)
+		return (err);
 
 	/* Not fatal: without it the colors keep the default layout. */
 	fb->pixel_order = BCM2835_MBOX_PIXEL_ORDER_UNKNOWN;
@@ -203,9 +252,7 @@ bcm_fb_resync_sysctl(SYSCTL_HANDLER_ARGS)
 	if (err || !req->newptr) /* error || read request */
 		return (err);
 
-	bcm_fb_init(sc, &fb);
-
-	return (0);
+	return (bcm_fb_init(sc, &fb));
 }
 
 static void

@@ -48,6 +48,10 @@ static struct cdevsw vcio_devsw = {
 #define VCIO_IOC_MAGIC 100
 #define IOCTL_MBOX_PROPERTY _IOWR(VCIO_IOC_MAGIC, 0, char *)
 
+/* The smallest message is the header and the end tag. */
+#define	VCIO_MIN_SIZE	(sizeof(struct bcm2835_mbox_hdr) + sizeof(uint32_t))
+#define	VCIO_MAX_SIZE	(64 * 1024)
+
 int
 vcio_ioctl(struct cdev *dev, u_long cmd, caddr_t arg, int mode,
     struct thread *td)
@@ -65,6 +69,11 @@ vcio_ioctl(struct cdev *dev, u_long cmd, caddr_t arg, int mode,
 
 	if (error != 0)
 		break;
+	if (size < VCIO_MIN_SIZE || size > VCIO_MAX_SIZE ||
+	    (size % sizeof(uint32_t)) != 0) {
+		error = EINVAL;
+		break;
+	}
 	property = malloc(size, M_VCIO, M_WAITOK);
 
 	error = copyin(ptr, property, size);
@@ -72,6 +81,9 @@ vcio_ioctl(struct cdev *dev, u_long cmd, caddr_t arg, int mode,
 		free(property, M_VCIO);
 		break;
 	}
+
+	/* The size may have changed in user memory since it was checked. */
+	((struct bcm2835_mbox_hdr *)property)->buf_size = size;
 
 	error = bcm2835_mbox_property(property, size);
 	if (error) {

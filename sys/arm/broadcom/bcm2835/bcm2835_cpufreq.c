@@ -58,8 +58,9 @@
 #define DPRINTF(fmt, ...)
 #endif
 
-#define	HZ2MHZ(freq) ((freq) / (1000 * 1000))
-#define	MHZ2HZ(freq) ((freq) * (1000 * 1000))
+/* Rates in Hz are int64_t, the BCM2712 runs at more than INT_MAX Hz. */
+#define	HZ2MHZ(freq) ((int)((freq) / (1000 * 1000)))
+#define	MHZ2HZ(freq) ((int64_t)(freq) * (1000 * 1000))
 
 #define	OFFSET2MVOLT(val) (((val) / 1000))
 #define	MVOLT2OFFSET(val) (((val) * 1000))
@@ -71,6 +72,7 @@
 #define	MIN_OVER_VOLTAGE	 -16
 #define	MAX_OVER_VOLTAGE	   6
 #define	MSG_ERROR	  -999999999
+#define	VOLTAGE_INVALID		0x80000000
 #define	MHZSTEP			 100
 #define	HZSTEP	   (MHZ2HZ(MHZSTEP))
 #define	TZ_ZEROC		2731
@@ -90,6 +92,7 @@ static struct sysctl_ctx_list bcm2835_sysctl_ctx;
 struct bcm2835_cpufreq_softc {
 	device_t	dev;
 	device_t	firmware;
+	bool		is_bcm2712;
 	int		arm_max_freq;
 	int		arm_min_freq;
 	int		core_max_freq;
@@ -119,6 +122,7 @@ static struct ofw_compat_data compat_data[] = {
 	{ "brcm,bcm2836",	1 },
 	{ "brcm,bcm2837",	1 },
 	{ "brcm,bcm2711",	1 },
+	{ "brcm,bcm2712",	1 },
 	{ NULL, 0 }
 };
 
@@ -146,12 +150,12 @@ bcm2835_dump(const void *data, int len)
 }
 #endif
 
-static int
+static int64_t
 bcm2835_cpufreq_get_clock_rate(struct bcm2835_cpufreq_softc *sc,
     uint32_t clock_id)
 {
 	union msg_get_clock_rate_body msg;
-	int rate;
+	int64_t rate;
 	int err;
 
 	/*
@@ -182,17 +186,17 @@ bcm2835_cpufreq_get_clock_rate(struct bcm2835_cpufreq_softc *sc,
 	}
 
 	/* result (Hz) */
-	rate = (int)msg.resp.rate_hz;
-	DPRINTF("clock = %d(Hz)\n", rate);
+	rate = msg.resp.rate_hz;
+	DPRINTF("clock = %jd(Hz)\n", (intmax_t)rate);
 	return (rate);
 }
 
-static int
+static int64_t
 bcm2835_cpufreq_get_max_clock_rate(struct bcm2835_cpufreq_softc *sc,
     uint32_t clock_id)
 {
 	union msg_get_clock_rate_body msg;
-	int rate;
+	int64_t rate;
 	int err;
 
 	/*
@@ -223,17 +227,17 @@ bcm2835_cpufreq_get_max_clock_rate(struct bcm2835_cpufreq_softc *sc,
 	}
 
 	/* result (Hz) */
-	rate = (int)msg.resp.rate_hz;
-	DPRINTF("clock = %d(Hz)\n", rate);
+	rate = msg.resp.rate_hz;
+	DPRINTF("clock = %jd(Hz)\n", (intmax_t)rate);
 	return (rate);
 }
 
-static int
+static int64_t
 bcm2835_cpufreq_get_min_clock_rate(struct bcm2835_cpufreq_softc *sc,
     uint32_t clock_id)
 {
 	union msg_get_clock_rate_body msg;
-	int rate;
+	int64_t rate;
 	int err;
 
 	/*
@@ -264,17 +268,17 @@ bcm2835_cpufreq_get_min_clock_rate(struct bcm2835_cpufreq_softc *sc,
 	}
 
 	/* result (Hz) */
-	rate = (int)msg.resp.rate_hz;
-	DPRINTF("clock = %d(Hz)\n", rate);
+	rate = msg.resp.rate_hz;
+	DPRINTF("clock = %jd(Hz)\n", (intmax_t)rate);
 	return (rate);
 }
 
-static int
+static int64_t
 bcm2835_cpufreq_set_clock_rate(struct bcm2835_cpufreq_softc *sc,
     uint32_t clock_id, uint32_t rate_hz)
 {
 	union msg_set_clock_rate_body msg;
-	int rate;
+	int64_t rate;
 	int err;
 
 	/*
@@ -332,8 +336,8 @@ bcm2835_cpufreq_set_clock_rate(struct bcm2835_cpufreq_softc *sc,
 	}
 
 	/* result (Hz) */
-	rate = (int)msg.resp.rate_hz;
-	DPRINTF("clock = %d(Hz)\n", rate);
+	rate = msg.resp.rate_hz;
+	DPRINTF("clock = %jd(Hz)\n", (intmax_t)rate);
 	return (rate);
 }
 
@@ -441,7 +445,7 @@ bcm2835_cpufreq_get_voltage(struct bcm2835_cpufreq_softc *sc,
 	 *     Length: 8
 	 *     Value:
 	 *       u32: voltage id
-	 *       u32: value (offset from 1.2V in units of 0.025V)
+	 *       u32: value (in uV)
 	 */
 
 	/* setup single tag buffer */
@@ -456,7 +460,11 @@ bcm2835_cpufreq_get_voltage(struct bcm2835_cpufreq_softc *sc,
 		return (MSG_ERROR);
 	}
 
-	/* result (offset from 1.2V) */
+	/* the firmware doesn't know this voltage */
+	if (msg.resp.value == VOLTAGE_INVALID)
+		return (MSG_ERROR);
+
+	/* result (uV) */
 	value = (int)msg.resp.value;
 	DPRINTF("value = %d\n", value);
 	return (value);
@@ -481,7 +489,7 @@ bcm2835_cpufreq_get_max_voltage(struct bcm2835_cpufreq_softc *sc,
 	 *     Length: 8
 	 *     Value:
 	 *       u32: voltage id
-	 *       u32: value (offset from 1.2V in units of 0.025V)
+	 *       u32: value (in uV)
 	 */
 
 	/* setup single tag buffer */
@@ -496,7 +504,7 @@ bcm2835_cpufreq_get_max_voltage(struct bcm2835_cpufreq_softc *sc,
 		return (MSG_ERROR);
 	}
 
-	/* result (offset from 1.2V) */
+	/* result (uV) */
 	value = (int)msg.resp.value;
 	DPRINTF("value = %d\n", value);
 	return (value);
@@ -520,7 +528,7 @@ bcm2835_cpufreq_get_min_voltage(struct bcm2835_cpufreq_softc *sc,
 	 *     Length: 8
 	 *     Value:
 	 *       u32: voltage id
-	 *       u32: value (offset from 1.2V in units of 0.025V)
+	 *       u32: value (in uV)
 	 */
 
 	/* setup single tag buffer */
@@ -535,7 +543,7 @@ bcm2835_cpufreq_get_min_voltage(struct bcm2835_cpufreq_softc *sc,
 		return (MSG_ERROR);
 	}
 
-	/* result (offset from 1.2V) */
+	/* result (uV) */
 	value = (int)msg.resp.value;
 	DPRINTF("value = %d\n", value);
 	return (value);
@@ -636,15 +644,18 @@ static int
 sysctl_bcm2835_cpufreq_arm_freq(SYSCTL_HANDLER_ARGS)
 {
 	struct bcm2835_cpufreq_softc *sc = arg1;
-	int val;
+	int64_t rate;
+	uint32_t val;
 	int err;
 
 	/* get realtime value */
 	VC_LOCK(sc);
-	val = bcm2835_cpufreq_get_clock_rate(sc, BCM2835_FIRMWARE_CLOCK_ID_ARM);
+	rate = bcm2835_cpufreq_get_clock_rate(sc,
+	    BCM2835_FIRMWARE_CLOCK_ID_ARM);
 	VC_UNLOCK(sc);
-	if (val == MSG_ERROR)
+	if (rate == MSG_ERROR)
 		return (EIO);
+	val = rate;
 
 	err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err || !req->newptr) /* error || read request */
@@ -652,10 +663,10 @@ sysctl_bcm2835_cpufreq_arm_freq(SYSCTL_HANDLER_ARGS)
 
 	/* write request */
 	VC_LOCK(sc);
-	err = bcm2835_cpufreq_set_clock_rate(sc, BCM2835_FIRMWARE_CLOCK_ID_ARM,
-	    val);
+	rate = bcm2835_cpufreq_set_clock_rate(sc,
+	    BCM2835_FIRMWARE_CLOCK_ID_ARM, val);
 	VC_UNLOCK(sc);
-	if (err == MSG_ERROR) {
+	if (rate == MSG_ERROR) {
 		device_printf(sc->dev, "set clock arm_freq error\n");
 		return (EIO);
 	}
@@ -668,16 +679,18 @@ static int
 sysctl_bcm2835_cpufreq_core_freq(SYSCTL_HANDLER_ARGS)
 {
 	struct bcm2835_cpufreq_softc *sc = arg1;
-	int val;
+	int64_t rate;
+	uint32_t val;
 	int err;
 
 	/* get realtime value */
 	VC_LOCK(sc);
-	val = bcm2835_cpufreq_get_clock_rate(sc,
+	rate = bcm2835_cpufreq_get_clock_rate(sc,
 	    BCM2835_FIRMWARE_CLOCK_ID_CORE);
 	VC_UNLOCK(sc);
-	if (val == MSG_ERROR)
+	if (rate == MSG_ERROR)
 		return (EIO);
+	val = rate;
 
 	err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err || !req->newptr) /* error || read request */
@@ -685,9 +698,9 @@ sysctl_bcm2835_cpufreq_core_freq(SYSCTL_HANDLER_ARGS)
 
 	/* write request */
 	VC_LOCK(sc);
-	err = bcm2835_cpufreq_set_clock_rate(sc, BCM2835_FIRMWARE_CLOCK_ID_CORE,
-	    val);
-	if (err == MSG_ERROR) {
+	rate = bcm2835_cpufreq_set_clock_rate(sc,
+	    BCM2835_FIRMWARE_CLOCK_ID_CORE, val);
+	if (rate == MSG_ERROR) {
 		VC_UNLOCK(sc);
 		device_printf(sc->dev, "set clock core_freq error\n");
 		return (EIO);
@@ -702,16 +715,18 @@ static int
 sysctl_bcm2835_cpufreq_sdram_freq(SYSCTL_HANDLER_ARGS)
 {
 	struct bcm2835_cpufreq_softc *sc = arg1;
-	int val;
+	int64_t rate;
+	uint32_t val;
 	int err;
 
 	/* get realtime value */
 	VC_LOCK(sc);
-	val = bcm2835_cpufreq_get_clock_rate(sc,
+	rate = bcm2835_cpufreq_get_clock_rate(sc,
 	    BCM2835_FIRMWARE_CLOCK_ID_SDRAM);
 	VC_UNLOCK(sc);
-	if (val == MSG_ERROR)
+	if (rate == MSG_ERROR)
 		return (EIO);
+	val = rate;
 
 	err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err || !req->newptr) /* error || read request */
@@ -719,10 +734,10 @@ sysctl_bcm2835_cpufreq_sdram_freq(SYSCTL_HANDLER_ARGS)
 
 	/* write request */
 	VC_LOCK(sc);
-	err = bcm2835_cpufreq_set_clock_rate(sc,
+	rate = bcm2835_cpufreq_set_clock_rate(sc,
 	    BCM2835_FIRMWARE_CLOCK_ID_SDRAM, val);
 	VC_UNLOCK(sc);
-	if (err == MSG_ERROR) {
+	if (rate == MSG_ERROR) {
 		device_printf(sc->dev, "set clock sdram_freq error\n");
 		return (EIO);
 	}
@@ -1016,9 +1031,9 @@ bcm2835_cpufreq_init(void *arg)
 	struct bcm2835_cpufreq_softc *sc = arg;
 	struct sysctl_ctx_list *ctx;
 	device_t cpu;
-	int arm_freq, core_freq, sdram_freq;
-	int arm_max_freq, arm_min_freq, core_max_freq, core_min_freq;
-	int sdram_max_freq, sdram_min_freq;
+	int64_t arm_freq, core_freq, sdram_freq;
+	int64_t arm_max_freq, arm_min_freq, core_max_freq, core_min_freq;
+	int64_t sdram_max_freq, sdram_min_freq;
 	int voltage_core, voltage_sdram_c, voltage_sdram_i, voltage_sdram_p;
 	int max_voltage_core, min_voltage_core;
 	int max_voltage_sdram_c, min_voltage_sdram_c;
@@ -1067,7 +1082,7 @@ bcm2835_cpufreq_init(void *arg)
 	voltage_sdram_p = bcm2835_cpufreq_get_voltage(sc,
 	    BCM2835_FIRMWARE_VOLTAGE_ID_SDRAM_P);
 
-	/* current values (offset from 1.2V) */
+	/* current values (uV) */
 	sc->voltage_core = voltage_core;
 	sc->voltage_sdram = voltage_sdram_c;
 	sc->voltage_sdram_c = voltage_sdram_c;
@@ -1148,8 +1163,16 @@ bcm2835_cpufreq_init(void *arg)
 	sc->max_voltage_core = OFFSET2MVOLT(max_voltage_core);
 	sc->min_voltage_core = OFFSET2MVOLT(min_voltage_core);
 
-	/* if turbo is on, set to max values */
-	if (sc->turbo_mode == BCM2835_FIRMWARE_TURBO_ON) {
+	/*
+	 * If turbo is on, set to max values.  The BCM2712 also starts with the
+	 * highest rate, so that it isn't slow for good if powerd(8) is not
+	 * used.  Its firmware takes care of the other clocks.
+	 */
+	if (sc->is_bcm2712) {
+		bcm2835_cpufreq_set_clock_rate(sc,
+		    BCM2835_FIRMWARE_CLOCK_ID_ARM, arm_max_freq);
+		DELAY(TRANSITION_LATENCY);
+	} else if (sc->turbo_mode == BCM2835_FIRMWARE_TURBO_ON) {
 		bcm2835_cpufreq_set_clock_rate(sc,
 		    BCM2835_FIRMWARE_CLOCK_ID_ARM, arm_max_freq);
 		DELAY(TRANSITION_LATENCY);
@@ -1221,6 +1244,23 @@ bcm2835_cpufreq_probe(device_t dev)
 	return (0);
 }
 
+/*
+ * Voltages are read in uV, but written as an offset from 1.2V.  On the BCM2712
+ * they are read-only, because the firmware controls them together with the
+ * PMIC.  SYSCTL_ADD_PROC() only takes constant flags.
+ */
+static void
+bcm2835_cpufreq_add_voltage(struct bcm2835_cpufreq_softc *sc,
+    struct sysctl_oid_list *parent, const char *name,
+    int (*handler)(SYSCTL_HANDLER_ARGS), const char *descr)
+{
+
+	sysctl_add_oid(&bcm2835_sysctl_ctx, parent, OID_AUTO, name,
+	    CTLTYPE_INT | CTLFLAG_NEEDGIANT |
+	    (sc->is_bcm2712 ? CTLFLAG_RD : CTLFLAG_RW), sc, 0, handler, "I",
+	    descr, NULL);
+}
+
 static int
 bcm2835_cpufreq_attach(device_t dev)
 {
@@ -1236,6 +1276,9 @@ bcm2835_cpufreq_attach(device_t dev)
 		device_printf(dev, "Unable to find firmware device\n");
 		return (ENXIO);
 	}
+
+	sc->is_bcm2712 = ofw_bus_node_is_compatible(OF_finddevice("/"),
+	    "brcm,bcm2712");
 
 	/* initial values */
 	sc->arm_max_freq = -1;
@@ -1279,36 +1322,32 @@ bcm2835_cpufreq_attach(device_t dev)
 		    sysctl_bcm2835_cpufreq_turbo, "IU",
 		    "Disables dynamic clocking");
 
-		/* Voltage (offset from 1.2V in units of 0.025V) */
-		SYSCTL_ADD_PROC(&bcm2835_sysctl_ctx, SYSCTL_CHILDREN(oid),
-		    OID_AUTO, "voltage_core",
-		    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_NEEDGIANT, sc, 0,
-		    sysctl_bcm2835_cpufreq_voltage_core, "I",
-		    "ARM/GPU core voltage"
-		    "(offset from 1.2V in units of 0.025V)");
-		SYSCTL_ADD_PROC(&bcm2835_sysctl_ctx, SYSCTL_CHILDREN(oid),
-		    OID_AUTO, "voltage_sdram",
-		    CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_NEEDGIANT, sc,
-		    0, sysctl_bcm2835_cpufreq_voltage_sdram, "I",
-		    "SDRAM voltage (offset from 1.2V in units of 0.025V)");
+		/* Voltage */
+		bcm2835_cpufreq_add_voltage(sc, SYSCTL_CHILDREN(oid),
+		    "voltage_core", sysctl_bcm2835_cpufreq_voltage_core,
+		    "ARM/GPU core voltage (uV, "
+		    "writable only as offset from 1.2V in units of 0.025V)");
+		if (!sc->is_bcm2712)
+			SYSCTL_ADD_PROC(&bcm2835_sysctl_ctx,
+			    SYSCTL_CHILDREN(oid), OID_AUTO, "voltage_sdram",
+			    CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_NEEDGIANT, sc,
+			    0, sysctl_bcm2835_cpufreq_voltage_sdram, "I",
+			    "SDRAM voltage "
+			    "(offset from 1.2V in units of 0.025V)");
 
 		/* Voltage individual SDRAM */
-		SYSCTL_ADD_PROC(&bcm2835_sysctl_ctx, SYSCTL_CHILDREN(oid),
-		    OID_AUTO, "voltage_sdram_c",
-		    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_NEEDGIANT, sc,
-		    0, sysctl_bcm2835_cpufreq_voltage_sdram_c, "I",
-		    "SDRAM controller voltage"
-		    "(offset from 1.2V in units of 0.025V)");
-		SYSCTL_ADD_PROC(&bcm2835_sysctl_ctx, SYSCTL_CHILDREN(oid),
-		    OID_AUTO, "voltage_sdram_i",
-		    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_NEEDGIANT, sc,
-		    0, sysctl_bcm2835_cpufreq_voltage_sdram_i, "I",
-		    "SDRAM I/O voltage (offset from 1.2V in units of 0.025V)");
-		SYSCTL_ADD_PROC(&bcm2835_sysctl_ctx, SYSCTL_CHILDREN(oid),
-		    OID_AUTO, "voltage_sdram_p",
-		    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_NEEDGIANT, sc,
-		    0, sysctl_bcm2835_cpufreq_voltage_sdram_p, "I",
-		    "SDRAM phy voltage (offset from 1.2V in units of 0.025V)");
+		bcm2835_cpufreq_add_voltage(sc, SYSCTL_CHILDREN(oid),
+		    "voltage_sdram_c", sysctl_bcm2835_cpufreq_voltage_sdram_c,
+		    "SDRAM controller voltage (uV, "
+		    "writable only as offset from 1.2V in units of 0.025V)");
+		bcm2835_cpufreq_add_voltage(sc, SYSCTL_CHILDREN(oid),
+		    "voltage_sdram_i", sysctl_bcm2835_cpufreq_voltage_sdram_i,
+		    "SDRAM I/O voltage (uV, "
+		    "writable only as offset from 1.2V in units of 0.025V)");
+		bcm2835_cpufreq_add_voltage(sc, SYSCTL_CHILDREN(oid),
+		    "voltage_sdram_p", sysctl_bcm2835_cpufreq_voltage_sdram_p,
+		    "SDRAM phy voltage (uV, "
+		    "writable only as offset from 1.2V in units of 0.025V)");
 
 		/* Temperature */
 		SYSCTL_ADD_PROC(&bcm2835_sysctl_ctx, SYSCTL_CHILDREN(oid),
@@ -1350,9 +1389,10 @@ bcm2835_cpufreq_set(device_t dev, const struct cf_setting *cf)
 {
 	struct bcm2835_cpufreq_softc *sc;
 	uint32_t rate_hz, rem;
-	int resp_freq, arm_freq, min_freq, core_freq;
+	int64_t resp_freq, arm_freq, core_freq;
+	int min_freq;
 #ifdef DEBUG
-	int cur_freq;
+	int64_t cur_freq;
 #endif
 
 	if (cf == NULL || cf->freq < 0)
@@ -1369,7 +1409,7 @@ bcm2835_cpufreq_set(device_t dev, const struct cf_setting *cf)
 
 	/* adjust min freq */
 	min_freq = sc->arm_min_freq;
-	if (sc->turbo_mode != BCM2835_FIRMWARE_TURBO_ON)
+	if (sc->turbo_mode != BCM2835_FIRMWARE_TURBO_ON && !sc->is_bcm2712)
 		if (min_freq > cpufreq_lowest_freq)
 			min_freq = cpufreq_lowest_freq;
 
@@ -1392,7 +1432,7 @@ bcm2835_cpufreq_set(device_t dev, const struct cf_setting *cf)
 	 * if non-turbo and lower than or equal min_freq,
 	 * clock down core and sdram to default first.
 	 */
-	if (sc->turbo_mode != BCM2835_FIRMWARE_TURBO_ON) {
+	if (sc->turbo_mode != BCM2835_FIRMWARE_TURBO_ON && !sc->is_bcm2712) {
 		core_freq = bcm2835_cpufreq_get_clock_rate(sc,
 		    BCM2835_FIRMWARE_CLOCK_ID_CORE);
 		if (rate_hz > MHZ2HZ(sc->arm_min_freq)) {
@@ -1435,7 +1475,8 @@ bcm2835_cpufreq_set(device_t dev, const struct cf_setting *cf)
 		device_printf(dev, "wrong freq\n");
 		return (EIO);
 	}
-	DPRINTF("cpufreq: %d -> %d\n", cur_freq, arm_freq);
+	DPRINTF("cpufreq: %jd -> %jd\n", (intmax_t)cur_freq,
+	    (intmax_t)arm_freq);
 
 	return (0);
 }
@@ -1444,7 +1485,7 @@ static int
 bcm2835_cpufreq_get(device_t dev, struct cf_setting *cf)
 {
 	struct bcm2835_cpufreq_softc *sc;
-	int arm_freq;
+	int64_t arm_freq;
 
 	if (cf == NULL)
 		return (EINVAL);
@@ -1495,8 +1536,8 @@ bcm2835_cpufreq_make_freq_list(device_t dev, struct cf_setting *sets,
 	if (freq < min_freq)
 		freq = min_freq;
 
-	/* if non-turbo, add extra low freq */
-	if (sc->turbo_mode != BCM2835_FIRMWARE_TURBO_ON)
+	/* if non-turbo, add extra low freq (the BCM2712 would not use it) */
+	if (sc->turbo_mode != BCM2835_FIRMWARE_TURBO_ON && !sc->is_bcm2712)
 		if (min_freq > cpufreq_lowest_freq)
 			min_freq = cpufreq_lowest_freq;
 

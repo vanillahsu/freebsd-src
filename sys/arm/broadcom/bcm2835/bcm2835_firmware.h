@@ -31,10 +31,26 @@
 #ifndef _BCM2835_FIRMWARE_H_
 #define _BCM2835_FIRMWARE_H_
 
+#define	BCM2835_FIRMWARE_TAG_GET_BOARD_REVISION		0x00010002
+#define	BCM2835_FIRMWARE_TAG_GET_BOARD_SERIAL		0x00010004
+
+/* The value is one word, both in the request and in the response. */
+#define	BCM2835_FIRMWARE_TAG_GET_THROTTLED		0x00030046
+
+#define	BCM2835_FIRMWARE_THROTTLED_UNDERVOLTAGE		(1 << 0)
+#define	BCM2835_FIRMWARE_THROTTLED_FREQ_CAPPED		(1 << 1)
+#define	BCM2835_FIRMWARE_THROTTLED_THROTTLED		(1 << 2)
+#define	BCM2835_FIRMWARE_THROTTLED_SOFT_TEMP		(1 << 3)
+/* The same conditions, but since boot. */
+#define	BCM2835_FIRMWARE_THROTTLED_OCCURRED_SHIFT	16
+
+#define	BCM2835_FIRMWARE_TAG_GET_CLOCK_STATE		0x00030001
+#define	BCM2835_FIRMWARE_TAG_SET_CLOCK_STATE		0x00038001
 #define BCM2835_FIRMWARE_TAG_GET_CLOCK_RATE		0x00030002
 #define BCM2835_FIRMWARE_TAG_SET_CLOCK_RATE		0x00038002
 #define BCM2835_FIRMWARE_TAG_GET_MAX_CLOCK_RATE		0x00030004
 #define BCM2835_FIRMWARE_TAG_GET_MIN_CLOCK_RATE		0x00030007
+#define	BCM2835_FIRMWARE_TAG_GET_CLOCK_MEASURED		0x00030047
 
 #define BCM2835_FIRMWARE_CLOCK_ID_EMMC			0x00000001
 #define BCM2835_FIRMWARE_CLOCK_ID_UART			0x00000002
@@ -46,7 +62,24 @@
 #define BCM2835_FIRMWARE_CLOCK_ID_SDRAM			0x00000008
 #define BCM2835_FIRMWARE_CLOCK_ID_PIXEL			0x00000009
 #define BCM2835_FIRMWARE_CLOCK_ID_PWM			0x0000000a
+#define	BCM2835_FIRMWARE_CLOCK_ID_HEVC			0x0000000b
 #define BCM2838_FIRMWARE_CLOCK_ID_EMMC2			0x0000000c
+#define	BCM2835_FIRMWARE_CLOCK_ID_M2MC			0x0000000d
+#define	BCM2835_FIRMWARE_CLOCK_ID_PIXEL_BVB		0x0000000e
+#define	BCM2835_FIRMWARE_CLOCK_ID_VEC			0x0000000f
+#define	BCM2835_FIRMWARE_CLOCK_ID_DISP			0x00000010
+
+#define	BCM2835_FIRMWARE_CLOCK_STATE_ON			(1 << 0)
+/* In a response: there is no such clock. */
+#define	BCM2835_FIRMWARE_CLOCK_STATE_NO_CLOCK		(1 << 1)
+
+/* The state of a request to get it is ignored. */
+union msg_clock_state_body {
+	struct {
+		uint32_t clock_id;
+		uint32_t state;
+	} req, resp;
+};
 
 union msg_get_clock_rate_body {
 	struct {
@@ -208,5 +241,6 @@ union msg_gpiovirtbuf {
 };
 
 int bcm2835_firmware_property(device_t, uint32_t, void *, size_t);
+int bcm2835_firmware_property_quiet(device_t, uint32_t, void *, size_t);
 
 #endif
