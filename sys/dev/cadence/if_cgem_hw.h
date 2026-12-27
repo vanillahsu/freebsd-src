@@ -204,6 +204,23 @@
 #define CGEM_RX_PAUSEQ			0x038	/* Received Pause Quantum */
 #define CGEM_TX_PAUSEQ			0x03C	/* Transmit Puase Quantum */
 
+#define CGEM_AXI_PIPE			0x054	/* AXI Max Pipeline */
+#define   CGEM_AXI_PIPE_AW2B_FILL		(1 << 16)
+#define   CGEM_AXI_PIPE_AW2W_SHIFT		8
+#define   CGEM_AXI_PIPE_AW2W_MASK		(0xff << 8)
+#define   CGEM_AXI_PIPE_AR2R_SHIFT		0
+#define   CGEM_AXI_PIPE_AR2R_MASK		0xff
+
+/*
+ * Interrupt Moderation, in units of 800 ns.  This delays the frame complete
+ * interrupts only, not the used bit read ones.
+ */
+#define CGEM_INTR_MOD			0x05C
+#define   CGEM_INTR_MOD_TX_SHIFT		16
+#define   CGEM_INTR_MOD_TX_MASK			(0xff << 16)
+#define   CGEM_INTR_MOD_RX_SHIFT		0
+#define   CGEM_INTR_MOD_RX_MASK			0xff
+
 #define CGEM_HASH_BOT			0x080	/* Hash Reg Bottom [31:0] */
 #define CGEM_HASH_TOP			0x084	/* Hash Reg Top [63:32] */
 #define CGEM_SPEC_ADDR_LOW(n)		(0x088 + (n) * 8)

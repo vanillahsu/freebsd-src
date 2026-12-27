@@ -38,6 +38,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
+#include <sys/gpio.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/mbuf.h>
@@ -46,6 +47,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 
 #include <machine/bus.h>
 
@@ -66,8 +68,10 @@
 
 #include <net/bpf.h>
 #include <net/bpfdesc.h>
+#include <net/debugnet.h>
 
 #include <dev/fdt/fdt_common.h>
+#include <dev/gpio/gpiobusvar.h>
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
 
@@ -95,12 +99,22 @@
 
 #define TX_MAX_DMA_SEGS		8	/* maximum segs in a tx mbuf dma */
 
+#define CGEM_TX_TIMEOUT		5	/* secs without tx progress */
+#define CGEM_RESET_INTERVAL	30	/* min secs between recoveries */
+
+/* Receive interrupt moderation for RP1, in microseconds. */
+#define CGEM_RX_MOD_DEFAULT	50
+#define CGEM_RX_MOD_MAX		204
+
 #define CGEM_CKSUM_ASSIST	(CSUM_IP | CSUM_TCP | CSUM_UDP | \
 				 CSUM_TCP_IPV6 | CSUM_UDP_IPV6)
 
 #define HWQUIRK_NONE		0
 #define HWQUIRK_NEEDNULLQS	1
 #define HWQUIRK_RXHANGWAR	2
+#define HWQUIRK_FIXEDPCLK	4	/* pclk is not the reference clock */
+#define HWQUIRK_PHYDELAY	8	/* pass RGMII delays to the PHY driver */
+#define HWQUIRK_RP1		16	/* behind PCIe, has AXI registers */
 
 static struct ofw_compat_data compat_data[] = {
 	{ "cdns,zynq-gem",		HWQUIRK_RXHANGWAR }, /* Deprecated */
@@ -108,6 +122,9 @@ static struct ofw_compat_data compat_data[] = {
 	{ "xlnx,zynq-gem",		HWQUIRK_RXHANGWAR },
 	{ "xlnx,zynqmp-gem",		HWQUIRK_NEEDNULLQS },
 	{ "microchip,mpfs-mss-gem",	HWQUIRK_NEEDNULLQS },
+	{ "raspberrypi,rp1-gem",	HWQUIRK_NEEDNULLQS |
+					HWQUIRK_FIXEDPCLK | HWQUIRK_PHYDELAY |
+					HWQUIRK_RP1 },
 	{ "sifive,fu540-c000-gem",	HWQUIRK_NONE },
 	{ "sifive,fu740-c000-gem",	HWQUIRK_NONE },
 	{ NULL,				0 }
@@ -132,10 +149,17 @@ struct cgem_softc {
 	clk_t			clk_rxclk;
 	clk_t			clk_tsuclk;
 	int			neednullqs;
+	bool			fixedpclk;
+	bool			rp1;
+	uint32_t		axi_pipe_mask;	/* AXI_PIPE bits to set */
+	uint32_t		axi_pipe;
+	int			rx_mod_us;	/* rx interrupt moderation */
+	uint32_t		mdc_clk_div;
 	int			phy_contype;
 
 	bus_dma_tag_t		desc_dma_tag;
 	bus_dma_tag_t		mbuf_dma_tag;
+	int			num_dmamaps;	/* maps created per ring */
 
 	/* receive descriptor ring */
 	struct cgem_rx_desc	*rxring;
@@ -165,6 +189,20 @@ struct cgem_softc {
 	u_int			txdefrags;	/* tx calls to m_defrag() */
 	u_int			txdefragfails;	/* tx m_defrag() failures */
 	u_int			txdmamapfails;	/* tx dmamap failures */
+	u_int			txdone;		/* completed tx frames */
+	u_int			txdone_prev;	/* txdone at the last tick */
+	u_int			txdone_kick;	/* txdone at the last restart */
+	int			txstall;	/* secs without progress */
+	u_int			txrekicks;	/* restarts of an idle tx */
+
+	/* error recovery */
+	int			recover;	/* reset after errors */
+	bool			needs_reset;	/* DMA error seen */
+	time_t			reset_time;	/* time of last recovery */
+	u_int			resets;
+	u_int			dmaerrs;
+	struct timeval		dmaerr_time;	/* message rate limit */
+	int			dmaerr_pps;
 
 	/* null descriptor rings */
 	void			*null_qs;
@@ -237,8 +275,12 @@ static int cgem_attach(device_t dev);
 static int cgem_detach(device_t dev);
 static void cgem_tick(void *);
 static void cgem_intr(void *);
+static void cgem_init_locked(struct cgem_softc *);
+static void cgem_stop(struct cgem_softc *);
 
 static void cgem_mediachange(struct cgem_softc *, struct mii_data *);
+
+DEBUGNET_DEFINE(cgem);
 
 static void
 cgem_get_mac(struct cgem_softc *sc, u_char eaddr[])
@@ -260,6 +302,12 @@ cgem_get_mac(struct cgem_softc *sc, u_char eaddr[])
 			break;
 		}
 	}
+
+	/* Otherwise it may have left one in the device tree. */
+	if (i == 4 && OF_getprop(ofw_bus_get_node(sc->dev),
+	    "local-mac-address", eaddr, ETHER_ADDR_LEN) == ETHER_ADDR_LEN &&
+	    !ETHER_IS_MULTICAST(eaddr) && !ETHER_IS_ZERO(eaddr))
+		i = 0;
 
 	/* No MAC from boot loader?  Assign a random one. */
 	if (i == 4) {
@@ -462,7 +510,6 @@ cgem_setup_descs(struct cgem_softc *sc)
 		sc->rxring[i].addr = CGEM_RXDESC_OWN;
 		sc->rxring[i].ctl = 0;
 		sc->rxring_m[i] = NULL;
-		sc->rxring_m_dmamap[i] = NULL;
 	}
 	sc->rxring[CGEM_NUM_RX_DESCS - 1].addr |= CGEM_RXDESC_WRAP;
 
@@ -479,7 +526,6 @@ cgem_setup_descs(struct cgem_softc *sc)
 		sc->txring[i].addr = 0;
 		sc->txring[i].ctl = CGEM_TXDESC_USED;
 		sc->txring_m[i] = NULL;
-		sc->txring_m_dmamap[i] = NULL;
 	}
 	sc->txring[CGEM_NUM_TX_DESCS - 1].ctl |= CGEM_TXDESC_WRAP;
 
@@ -493,6 +539,25 @@ cgem_setup_descs(struct cgem_softc *sc)
 		    CGEM_NUM_TX_DESCS * sizeof(struct cgem_tx_desc);
 
 		cgem_null_qs(sc);
+	}
+
+	/*
+	 * Create the maps for the buffers now, so that debugnet(4) does not
+	 * have to allocate memory after a panic.
+	 */
+	for (i = 0; i < MIN(CGEM_NUM_RX_DESCS, CGEM_NUM_TX_DESCS); i++) {
+		err = bus_dmamap_create(sc->mbuf_dma_tag, 0,
+		    &sc->rxring_m_dmamap[i]);
+		if (err)
+			return (err);
+		err = bus_dmamap_create(sc->mbuf_dma_tag, 0,
+		    &sc->txring_m_dmamap[i]);
+		if (err) {
+			bus_dmamap_destroy(sc->mbuf_dma_tag,
+			    sc->rxring_m_dmamap[i]);
+			return (err);
+		}
+		sc->num_dmamaps++;
 	}
 
 	return (0);
@@ -519,19 +584,10 @@ cgem_fill_rqueue(struct cgem_softc *sc)
 		m->m_pkthdr.rcvif = sc->ifp;
 
 		/* Load map and plug in physical address. */
-		if (bus_dmamap_create(sc->mbuf_dma_tag, 0,
-		    &sc->rxring_m_dmamap[sc->rxring_hd_ptr])) {
-			sc->rxdmamapfails++;
-			m_free(m);
-			break;
-		}
 		if (bus_dmamap_load_mbuf_sg(sc->mbuf_dma_tag,
 		    sc->rxring_m_dmamap[sc->rxring_hd_ptr], m,
 		    segs, &nsegs, BUS_DMA_NOWAIT)) {
 			sc->rxdmamapfails++;
-			bus_dmamap_destroy(sc->mbuf_dma_tag,
-				   sc->rxring_m_dmamap[sc->rxring_hd_ptr]);
-			sc->rxring_m_dmamap[sc->rxring_hd_ptr] = NULL;
 			m_free(m);
 			break;
 		}
@@ -547,6 +603,9 @@ cgem_fill_rqueue(struct cgem_softc *sc)
 #ifdef CGEM64
 		sc->rxring[sc->rxring_hd_ptr].addrhi = segs[0].ds_addr >> 32;
 #endif
+		/* The address contains the OWN bit and has to be last. */
+		bus_dmamap_sync(sc->desc_dma_tag, sc->rxring_dma_map,
+		    BUS_DMASYNC_PREWRITE);
 		if (sc->rxring_hd_ptr == CGEM_NUM_RX_DESCS - 1) {
 			sc->rxring[sc->rxring_hd_ptr].addr = segs[0].ds_addr |
 			    CGEM_RXDESC_WRAP;
@@ -573,6 +632,9 @@ cgem_recv(struct cgem_softc *sc)
 	m_tl = &m_hd;
 	while (sc->rxring_queued > 0 &&
 	    (sc->rxring[sc->rxring_tl_ptr].addr & CGEM_RXDESC_OWN) != 0) {
+		/* Don't read the rest before the OWN bit. */
+		bus_dmamap_sync(sc->desc_dma_tag, sc->rxring_dma_map,
+		    BUS_DMASYNC_POSTREAD);
 		ctl = sc->rxring[sc->rxring_tl_ptr].ctl;
 
 		/* Grab filled mbuf. */
@@ -584,12 +646,9 @@ cgem_recv(struct cgem_softc *sc)
 		    sc->rxring_m_dmamap[sc->rxring_tl_ptr],
 		    BUS_DMASYNC_POSTREAD);
 
-		/* Unload and destroy dmamap. */
+		/* Unload dmamap. */
 		bus_dmamap_unload(sc->mbuf_dma_tag,
 		    sc->rxring_m_dmamap[sc->rxring_tl_ptr]);
-		bus_dmamap_destroy(sc->mbuf_dma_tag,
-		    sc->rxring_m_dmamap[sc->rxring_tl_ptr]);
-		sc->rxring_m_dmamap[sc->rxring_tl_ptr] = NULL;
 
 		/* Increment tail pointer. */
 		if (++sc->rxring_tl_ptr == CGEM_NUM_RX_DESCS)
@@ -647,8 +706,12 @@ cgem_recv(struct cgem_softc *sc)
 	/* Replenish receive buffers. */
 	cgem_fill_rqueue(sc);
 
-	/* Unlock and send up packets. */
-	CGEM_UNLOCK(sc);
+	/*
+	 * Unlock and send up packets.  debugnet(4) polls without the lock, which
+	 * WITNESS notices if the debugger was entered without a panic.
+	 */
+	if (!SCHEDULER_STOPPED())
+		CGEM_UNLOCK(sc);
 	while (m_hd != NULL) {
 		m = m_hd;
 		m_hd = m_hd->m_next;
@@ -656,7 +719,25 @@ cgem_recv(struct cgem_softc *sc)
 		if_inc_counter(ifp, IFCOUNTER_IPACKETS, 1);
 		if_input(ifp, m);
 	}
-	CGEM_LOCK(sc);
+	if (!SCHEDULER_STOPPED())
+		CGEM_LOCK(sc);
+}
+
+/*
+ * Account for a DMA error and have cgem_tick() reset the interface.  Returns
+ * true if the error should be logged.
+ */
+static bool
+cgem_dma_error(struct cgem_softc *sc)
+{
+
+	CGEM_ASSERT_LOCKED(sc);
+
+	sc->dmaerrs++;
+	if (sc->recover != 0)
+		sc->needs_reset = true;
+
+	return (ppsratecheck(&sc->dmaerr_time, &sc->dmaerr_pps, 1) != 0);
 }
 
 /* Find completed transmits and free their mbufs. */
@@ -677,12 +758,9 @@ cgem_clean_tx(struct cgem_softc *sc)
 		    sc->txring_m_dmamap[sc->txring_tl_ptr],
 		    BUS_DMASYNC_POSTWRITE);
 
-		/* Unload and destroy DMA map. */
+		/* Unload DMA map. */
 		bus_dmamap_unload(sc->mbuf_dma_tag,
 		    sc->txring_m_dmamap[sc->txring_tl_ptr]);
-		bus_dmamap_destroy(sc->mbuf_dma_tag,
-		    sc->txring_m_dmamap[sc->txring_tl_ptr]);
-		sc->txring_m_dmamap[sc->txring_tl_ptr] = NULL;
 
 		/* Free up the mbuf. */
 		m = sc->txring_m[sc->txring_tl_ptr];
@@ -692,16 +770,18 @@ cgem_clean_tx(struct cgem_softc *sc)
 		/* Check the status. */
 		if ((ctl & CGEM_TXDESC_AHB_ERR) != 0) {
 			/* Serious bus error. log to console. */
+			if (cgem_dma_error(sc)) {
 #ifdef CGEM64
-			device_printf(sc->dev,
-			    "cgem_clean_tx: AHB error, addr=0x%x%08x\n",
-			    sc->txring[sc->txring_tl_ptr].addrhi,
-			    sc->txring[sc->txring_tl_ptr].addr);
+				device_printf(sc->dev,
+				    "cgem_clean_tx: AHB error, addr=0x%x%08x\n",
+				    sc->txring[sc->txring_tl_ptr].addrhi,
+				    sc->txring[sc->txring_tl_ptr].addr);
 #else
-			device_printf(sc->dev,
-			    "cgem_clean_tx: AHB error, addr=0x%x\n",
-			    sc->txring[sc->txring_tl_ptr].addr);
+				device_printf(sc->dev,
+				    "cgem_clean_tx: AHB error, addr=0x%x\n",
+				    sc->txring[sc->txring_tl_ptr].addr);
 #endif
+			}
 		} else if ((ctl & (CGEM_TXDESC_RETRY_ERR |
 		    CGEM_TXDESC_LATE_COLL)) != 0) {
 			if_inc_counter(sc->ifp, IFCOUNTER_OERRORS, 1);
@@ -732,9 +812,143 @@ cgem_clean_tx(struct cgem_softc *sc)
 		else
 			sc->txring_tl_ptr++;
 		sc->txring_queued--;
+		sc->txdone++;
 
 		if_setdrvflagbits(sc->ifp, 0, IFF_DRV_OACTIVE);
 	}
+}
+
+/*
+ * The hardware ignores a start request that arrives while it is still
+ * finishing the previous run.  Start it again if it stopped in front of a
+ * descriptor that is ready.
+ */
+static void
+cgem_tx_restart(struct cgem_softc *sc)
+{
+	uint32_t idx;
+
+	CGEM_ASSERT_LOCKED(sc);
+
+	if (sc->txring_queued == 0)
+		return;
+
+	idx = (RD4(sc, CGEM_TX_QBAR) - (uint32_t)sc->txring_physaddr) /
+	    sizeof(struct cgem_tx_desc);
+	if (idx >= CGEM_NUM_TX_DESCS)
+		return;
+
+	/* Restarting at a used descriptor just gives another interrupt. */
+	bus_dmamap_sync(sc->desc_dma_tag, sc->rxring_dma_map,
+	    BUS_DMASYNC_POSTREAD);
+	if ((sc->txring[idx].ctl & CGEM_TXDESC_USED) != 0)
+		return;
+
+	if ((RD4(sc, CGEM_TX_STAT) & CGEM_TX_STAT_GO) == 0)
+		sc->txrekicks++;
+	sc->txdone_kick = sc->txdone;
+	WR4(sc, CGEM_NET_CTRL, sc->net_ctl_shadow | CGEM_NET_CTRL_START_TX);
+	if (sc->rp1)
+		RD4(sc, CGEM_NET_CTRL);
+}
+
+/*
+ * Put a packet on the transmit ring, which must have room for it, without
+ * starting the transmitter.  Frees the packet if that fails.
+ */
+static int
+cgem_encap(struct cgem_softc *sc, struct mbuf **m_head)
+{
+	struct mbuf *m;
+	bus_dma_segment_t segs[TX_MAX_DMA_SEGS];
+	bus_dmamap_t map;
+	uint32_t ctl;
+	int i, nsegs, wrap, err;
+
+	CGEM_ASSERT_LOCKED(sc);
+
+	m = *m_head;
+	map = sc->txring_m_dmamap[sc->txring_hd_ptr];
+
+	/* Load DMA map. */
+	err = bus_dmamap_load_mbuf_sg(sc->mbuf_dma_tag, map, m, segs, &nsegs,
+	    BUS_DMA_NOWAIT);
+	if (err == EFBIG) {
+		/* Too many segments!  defrag and try again. */
+		struct mbuf *m2 = m_defrag(m, M_NOWAIT);
+
+		if (m2 == NULL) {
+			sc->txdefragfails++;
+			m_freem(m);
+			*m_head = NULL;
+			return (ENOBUFS);
+		}
+		*m_head = m = m2;
+		err = bus_dmamap_load_mbuf_sg(sc->mbuf_dma_tag, map, m, segs,
+		    &nsegs, BUS_DMA_NOWAIT);
+		sc->txdefrags++;
+	}
+	if (err) {
+		/* Give up.  A part of the chain may have been loaded. */
+		bus_dmamap_unload(sc->mbuf_dma_tag, map);
+		m_freem(m);
+		*m_head = NULL;
+		sc->txdmamapfails++;
+		return (err);
+	}
+	sc->txring_m[sc->txring_hd_ptr] = m;
+
+	/* Sync tx buffer with cache. */
+	bus_dmamap_sync(sc->mbuf_dma_tag, map, BUS_DMASYNC_PREWRITE);
+
+	/* Set wrap flag if next packet might run off end of ring. */
+	wrap = sc->txring_hd_ptr + nsegs + TX_MAX_DMA_SEGS >=
+	    CGEM_NUM_TX_DESCS;
+
+	/*
+	 * Fill in the TX descriptors back to front so that USED bit in first
+	 * descriptor is cleared last.
+	 */
+	for (i = nsegs - 1; i >= 0; i--) {
+		/* Descriptor address. */
+		sc->txring[sc->txring_hd_ptr + i].addr = segs[i].ds_addr;
+#ifdef CGEM64
+		sc->txring[sc->txring_hd_ptr + i].addrhi =
+		    segs[i].ds_addr >> 32;
+#endif
+		/* Descriptor control word. */
+		ctl = segs[i].ds_len;
+		if (i == nsegs - 1) {
+			ctl |= CGEM_TXDESC_LAST_BUF;
+			if (wrap)
+				ctl |= CGEM_TXDESC_WRAP;
+		}
+		if (i == 0)
+			bus_dmamap_sync(sc->desc_dma_tag, sc->rxring_dma_map,
+			    BUS_DMASYNC_PREWRITE);
+		sc->txring[sc->txring_hd_ptr + i].ctl = ctl;
+
+		if (i != 0)
+			sc->txring_m[sc->txring_hd_ptr + i] = NULL;
+	}
+
+	if (wrap)
+		sc->txring_hd_ptr = 0;
+	else
+		sc->txring_hd_ptr += nsegs;
+	sc->txring_queued += nsegs;
+
+	return (0);
+}
+
+/* Kick the transmitter. */
+static void
+cgem_kick_tx(struct cgem_softc *sc)
+{
+
+	bus_dmamap_sync(sc->desc_dma_tag, sc->rxring_dma_map,
+	    BUS_DMASYNC_PREWRITE);
+	WR4(sc, CGEM_NET_CTRL, sc->net_ctl_shadow | CGEM_NET_CTRL_START_TX);
 }
 
 /* Start transmits. */
@@ -743,14 +957,15 @@ cgem_start_locked(if_t ifp)
 {
 	struct cgem_softc *sc = (struct cgem_softc *) if_getsoftc(ifp);
 	struct mbuf *m;
-	bus_dma_segment_t segs[TX_MAX_DMA_SEGS];
-	uint32_t ctl;
-	int i, nsegs, wrap, err;
+	bool kicked;
 
 	CGEM_ASSERT_LOCKED(sc);
 
-	if ((if_getdrvflags(ifp) & IFF_DRV_OACTIVE) != 0)
+	if ((if_getdrvflags(ifp) & (IFF_DRV_RUNNING | IFF_DRV_OACTIVE)) !=
+	    IFF_DRV_RUNNING)
 		return;
+
+	kicked = false;
 
 	for (;;) {
 		/* Check that there is room in the descriptor ring. */
@@ -773,92 +988,19 @@ cgem_start_locked(if_t ifp)
 		if (m == NULL)
 			break;
 
-		/* Create and load DMA map. */
-		if (bus_dmamap_create(sc->mbuf_dma_tag, 0,
-			&sc->txring_m_dmamap[sc->txring_hd_ptr])) {
-			m_freem(m);
-			sc->txdmamapfails++;
+		if (cgem_encap(sc, &m) != 0)
 			continue;
-		}
-		err = bus_dmamap_load_mbuf_sg(sc->mbuf_dma_tag,
-		    sc->txring_m_dmamap[sc->txring_hd_ptr], m, segs, &nsegs,
-		    BUS_DMA_NOWAIT);
-		if (err == EFBIG) {
-			/* Too many segments!  defrag and try again. */
-			struct mbuf *m2 = m_defrag(m, M_NOWAIT);
 
-			if (m2 == NULL) {
-				sc->txdefragfails++;
-				m_freem(m);
-				bus_dmamap_destroy(sc->mbuf_dma_tag,
-				    sc->txring_m_dmamap[sc->txring_hd_ptr]);
-				sc->txring_m_dmamap[sc->txring_hd_ptr] = NULL;
-				continue;
-			}
-			m = m2;
-			err = bus_dmamap_load_mbuf_sg(sc->mbuf_dma_tag,
-			    sc->txring_m_dmamap[sc->txring_hd_ptr], m, segs,
-			    &nsegs, BUS_DMA_NOWAIT);
-			sc->txdefrags++;
-		}
-		if (err) {
-			/* Give up. */
-			m_freem(m);
-			bus_dmamap_destroy(sc->mbuf_dma_tag,
-			    sc->txring_m_dmamap[sc->txring_hd_ptr]);
-			sc->txring_m_dmamap[sc->txring_hd_ptr] = NULL;
-			sc->txdmamapfails++;
-			continue;
-		}
-		sc->txring_m[sc->txring_hd_ptr] = m;
-
-		/* Sync tx buffer with cache. */
-		bus_dmamap_sync(sc->mbuf_dma_tag,
-		    sc->txring_m_dmamap[sc->txring_hd_ptr],
-		    BUS_DMASYNC_PREWRITE);
-
-		/* Set wrap flag if next packet might run off end of ring. */
-		wrap = sc->txring_hd_ptr + nsegs + TX_MAX_DMA_SEGS >=
-		    CGEM_NUM_TX_DESCS;
-
-		/*
-		 * Fill in the TX descriptors back to front so that USED bit in
-		 * first descriptor is cleared last.
-		 */
-		for (i = nsegs - 1; i >= 0; i--) {
-			/* Descriptor address. */
-			sc->txring[sc->txring_hd_ptr + i].addr =
-			    segs[i].ds_addr;
-#ifdef CGEM64
-			sc->txring[sc->txring_hd_ptr + i].addrhi =
-			    segs[i].ds_addr >> 32;
-#endif
-			/* Descriptor control word. */
-			ctl = segs[i].ds_len;
-			if (i == nsegs - 1) {
-				ctl |= CGEM_TXDESC_LAST_BUF;
-				if (wrap)
-					ctl |= CGEM_TXDESC_WRAP;
-			}
-			sc->txring[sc->txring_hd_ptr + i].ctl = ctl;
-
-			if (i != 0)
-				sc->txring_m[sc->txring_hd_ptr + i] = NULL;
-		}
-
-		if (wrap)
-			sc->txring_hd_ptr = 0;
-		else
-			sc->txring_hd_ptr += nsegs;
-		sc->txring_queued += nsegs;
-
-		/* Kick the transmitter. */
-		WR4(sc, CGEM_NET_CTRL, sc->net_ctl_shadow |
-		    CGEM_NET_CTRL_START_TX);
+		cgem_kick_tx(sc);
+		kicked = true;
 
 		/* If there is a BPF listener, bounce a copy to him. */
 		ETHER_BPF_MTAP(ifp, m);
 	}
+
+	/* Flush the posted writes, once for the whole batch. */
+	if (kicked && sc->rp1)
+		RD4(sc, CGEM_NET_CTRL);
 }
 
 static void
@@ -936,6 +1078,78 @@ cgem_poll_hw_stats(struct cgem_softc *sc)
 	sc->stats.rx_udp_csum_errs += RD4(sc, CGEM_UDP_CKSUM_ERRS);
 }
 
+/*
+ * Restart the interface after an error.  Must not be called more often than
+ * the link needs to come up again.
+ */
+static void
+cgem_recover(struct cgem_softc *sc, const char *reason)
+{
+	if_t ifp = sc->ifp;
+
+	CGEM_ASSERT_LOCKED(sc);
+
+	device_printf(sc->dev, "%s, resetting\n", reason);
+	sc->reset_time = time_uptime;
+	sc->resets++;
+	if_inc_counter(ifp, IFCOUNTER_OERRORS, 1);
+
+	/* cgem_init_locked() does nothing if the interface is running. */
+	if_setdrvflagbits(ifp, 0, IFF_DRV_RUNNING | IFF_DRV_OACTIVE);
+	cgem_stop(sc);
+	cgem_init_locked(sc);
+
+	if (!if_sendq_empty(ifp))
+		cgem_start_locked(ifp);
+}
+
+/*
+ * Look for a stalled transmitter and for DMA errors.  Returns true if the
+ * interface was reset, in which case the callout has been set up already.
+ */
+static bool
+cgem_watchdog(struct cgem_softc *sc)
+{
+	struct mii_data *mii;
+	const char *reason;
+
+	CGEM_ASSERT_LOCKED(sc);
+
+	if (sc->recover == 0)
+		return (false);
+
+	cgem_clean_tx(sc);
+
+	/* Frames may legitimately wait while there is no link. */
+	mii = sc->miibus != NULL ? device_get_softc(sc->miibus) : NULL;
+	if (mii == NULL || (mii->mii_media_status & (IFM_ACTIVE |
+	    IFM_AVALID)) != (IFM_ACTIVE | IFM_AVALID) ||
+	    sc->txring_queued == 0 || sc->txdone != sc->txdone_prev)
+		sc->txstall = 0;
+	else {
+		sc->txstall++;
+		cgem_tx_restart(sc);
+	}
+	sc->txdone_prev = sc->txdone;
+
+	reason = NULL;
+	if (sc->needs_reset)
+		reason = "DMA error";
+	else if (sc->txstall >= CGEM_TX_TIMEOUT)
+		reason = "transmit timeout";
+	if (reason != NULL && (sc->resets == 0 ||
+	    time_uptime - sc->reset_time >= CGEM_RESET_INTERVAL)) {
+		cgem_recover(sc, reason);
+		return (true);
+	}
+
+	/* The clean up above may have made room. */
+	if (!if_sendq_empty(sc->ifp))
+		cgem_start_locked(sc->ifp);
+
+	return (false);
+}
+
 static void
 cgem_tick(void *arg)
 {
@@ -948,6 +1162,10 @@ cgem_tick(void *arg)
 	if (sc->miibus != NULL) {
 		mii = device_get_softc(sc->miibus);
 		mii_tick(mii);
+
+		/* A media change may have dropped the lock. */
+		if ((if_getdrvflags(sc->ifp) & IFF_DRV_RUNNING) == 0)
+			return;
 	}
 
 	/* Poll statistics registers. */
@@ -967,8 +1185,55 @@ cgem_tick(void *arg)
 	}
 	sc->rx_frames_prev = sc->stats.rx_frames;
 
+	if (cgem_watchdog(sc))
+		return;
+
 	/* Next callout in one second. */
 	callout_reset(&sc->tick_ch, hz, cgem_tick, sc);
+}
+
+/* Handle the interrupt causes other than completed frames. */
+static void
+cgem_intr_errors(struct cgem_softc *sc, uint32_t istatus)
+{
+
+	CGEM_ASSERT_LOCKED(sc);
+
+	/* Hresp not ok.  Something is very bad with DMA.  Try to clear. */
+	if ((istatus & CGEM_INTR_HRESP_NOT_OK) != 0) {
+		if (cgem_dma_error(sc))
+			device_printf(sc->dev,
+			    "cgem_intr: hresp not okay! rx_status=0x%x\n",
+			    RD4(sc, CGEM_RX_STAT));
+		WR4(sc, CGEM_RX_STAT, CGEM_RX_STAT_HRESP_NOT_OK);
+	}
+
+	/* Only enabled together with the recovery. */
+	if ((istatus & CGEM_INTR_TX_CORRUPT_AHB_ERR) != 0 &&
+	    cgem_dma_error(sc))
+		device_printf(sc->dev,
+		    "cgem_intr: transmit DMA error! tx_status=0x%x\n",
+		    RD4(sc, CGEM_TX_STAT));
+
+	/* One error is enough, the reset enables the interrupts again. */
+	if (sc->needs_reset)
+		WR4(sc, CGEM_INTR_DIS, CGEM_INTR_HRESP_NOT_OK |
+		    CGEM_INTR_TX_CORRUPT_AHB_ERR);
+
+	/* Receiver overrun. */
+	if ((istatus & CGEM_INTR_RX_OVERRUN) != 0) {
+		/* Clear status bit. */
+		WR4(sc, CGEM_RX_STAT, CGEM_RX_STAT_OVERRUN);
+		sc->rxoverruns++;
+	}
+
+	/* Receiver ran out of bufs. */
+	if ((istatus & CGEM_INTR_RX_USED_READ) != 0) {
+		WR4(sc, CGEM_NET_CTRL, sc->net_ctl_shadow |
+		    CGEM_NET_CTRL_FLUSH_DPRAM_PKT);
+		cgem_fill_rqueue(sc);
+		sc->rxnobufs++;
+	}
 }
 
 /* Interrupt handler. */
@@ -991,34 +1256,28 @@ cgem_intr(void *arg)
 	WR4(sc, CGEM_INTR_STAT, istatus);
 
 	/* Packets received. */
-	if ((istatus & CGEM_INTR_RX_COMPLETE) != 0)
+	if ((istatus & CGEM_INTR_RX_COMPLETE) != 0) {
 		cgem_recv(sc);
+
+		/* The lock was dropped, the interface may be down now. */
+		if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) == 0) {
+			CGEM_UNLOCK(sc);
+			return;
+		}
+	}
 
 	/* Free up any completed transmit buffers. */
 	cgem_clean_tx(sc);
 
-	/* Hresp not ok.  Something is very bad with DMA.  Try to clear. */
-	if ((istatus & CGEM_INTR_HRESP_NOT_OK) != 0) {
-		device_printf(sc->dev,
-		    "cgem_intr: hresp not okay! rx_status=0x%x\n",
-		    RD4(sc, CGEM_RX_STAT));
-		WR4(sc, CGEM_RX_STAT, CGEM_RX_STAT_HRESP_NOT_OK);
-	}
+	/*
+	 * The transmitter stopped, but there may be more to send.  Leave it to
+	 * cgem_tick() if the last restart did not help.
+	 */
+	if ((istatus & CGEM_INTR_TX_USED_READ) != 0 &&
+	    sc->txdone != sc->txdone_kick)
+		cgem_tx_restart(sc);
 
-	/* Receiver overrun. */
-	if ((istatus & CGEM_INTR_RX_OVERRUN) != 0) {
-		/* Clear status bit. */
-		WR4(sc, CGEM_RX_STAT, CGEM_RX_STAT_OVERRUN);
-		sc->rxoverruns++;
-	}
-
-	/* Receiver ran out of bufs. */
-	if ((istatus & CGEM_INTR_RX_USED_READ) != 0) {
-		WR4(sc, CGEM_NET_CTRL, sc->net_ctl_shadow |
-		    CGEM_NET_CTRL_FLUSH_DPRAM_PKT);
-		cgem_fill_rqueue(sc);
-		sc->rxnobufs++;
-	}
+	cgem_intr_errors(sc, istatus);
 
 	/* Restart transmitter if needed. */
 	if (!if_sendq_empty(ifp))
@@ -1059,11 +1318,29 @@ cgem_reset(struct cgem_softc *sc)
 	WR4(sc, CGEM_RX_QBAR, 0);
 
 	/* Get management port running even if interface is down. */
-	sc->net_cfg_shadow |= CGEM_NET_CFG_MDC_CLK_DIV_48;
+	sc->net_cfg_shadow |= sc->mdc_clk_div;
 	WR4(sc, CGEM_NET_CFG, sc->net_cfg_shadow);
 
 	sc->net_ctl_shadow = CGEM_NET_CTRL_MGMT_PORT_EN;
 	WR4(sc, CGEM_NET_CTRL, sc->net_ctl_shadow);
+
+	/* DMA has to be off before the caller frees the buffers. */
+	if (sc->rp1)
+		RD4(sc, CGEM_NET_CTRL);
+}
+
+static void
+cgem_set_moderation(struct cgem_softc *sc)
+{
+
+	CGEM_ASSERT_LOCKED(sc);
+
+	/*
+	 * Transmit buffers are reclaimed on used bit read interrupts, which
+	 * are not subject to moderation.
+	 */
+	WR4(sc, CGEM_INTR_MOD,
+	    (sc->rx_mod_us * 10 / 8) << CGEM_INTR_MOD_RX_SHIFT);
 }
 
 /* Bring up the hardware. */
@@ -1071,7 +1348,7 @@ static void
 cgem_config(struct cgem_softc *sc)
 {
 	if_t ifp = sc->ifp;
-	uint32_t dma_cfg;
+	uint32_t dma_cfg, intr_en;
 	u_char *eaddr = if_getlladdr(ifp);
 
 	CGEM_ASSERT_LOCKED(sc);
@@ -1112,6 +1389,12 @@ cgem_config(struct cgem_softc *sc)
 
 	WR4(sc, CGEM_DMA_CFG, dma_cfg);
 
+	if (sc->axi_pipe_mask != 0)
+		WR4(sc, CGEM_AXI_PIPE, (RD4(sc, CGEM_AXI_PIPE) &
+		    ~sc->axi_pipe_mask) | sc->axi_pipe);
+	if (sc->rp1)
+		cgem_set_moderation(sc);
+
 	/* Write the rx and tx descriptor ring addresses to the QBAR regs. */
 	WR4(sc, CGEM_RX_QBAR, (uint32_t)sc->rxring_physaddr);
 	WR4(sc, CGEM_TX_QBAR, (uint32_t)sc->txring_physaddr);
@@ -1121,6 +1404,8 @@ cgem_config(struct cgem_softc *sc)
 #endif
 
 	/* Enable rx and tx. */
+	bus_dmamap_sync(sc->desc_dma_tag, sc->rxring_dma_map,
+	    BUS_DMASYNC_PREWRITE);
 	sc->net_ctl_shadow |= (CGEM_NET_CTRL_TX_EN | CGEM_NET_CTRL_RX_EN);
 	WR4(sc, CGEM_NET_CTRL, sc->net_ctl_shadow);
 
@@ -1130,9 +1415,12 @@ cgem_config(struct cgem_softc *sc)
 	WR4(sc, CGEM_SPEC_ADDR_HI(0), (eaddr[5] << 8) | eaddr[4]);
 
 	/* Set up interrupts. */
-	WR4(sc, CGEM_INTR_EN, CGEM_INTR_RX_COMPLETE | CGEM_INTR_RX_OVERRUN |
+	intr_en = CGEM_INTR_RX_COMPLETE | CGEM_INTR_RX_OVERRUN |
 	    CGEM_INTR_TX_USED_READ | CGEM_INTR_RX_USED_READ |
-	    CGEM_INTR_HRESP_NOT_OK);
+	    CGEM_INTR_HRESP_NOT_OK;
+	if (sc->recover != 0)
+		intr_en |= CGEM_INTR_TX_CORRUPT_AHB_ERR;
+	WR4(sc, CGEM_INTR_EN, intr_en);
 }
 
 /* Turn on interface and load up receive ring with buffers. */
@@ -1147,7 +1435,9 @@ cgem_init_locked(struct cgem_softc *sc)
 		return;
 
 	cgem_config(sc);
+	cgem_rx_filter(sc);
 	cgem_fill_rqueue(sc);
+	sc->txdone_kick = sc->txdone - 1;
 
 	if_setdrvflagbits(sc->ifp, IFF_DRV_RUNNING, IFF_DRV_OACTIVE);
 
@@ -1187,12 +1477,8 @@ cgem_stop(struct cgem_softc *sc)
 	for (i = 0; i < CGEM_NUM_TX_DESCS; i++) {
 		sc->txring[i].ctl = CGEM_TXDESC_USED;
 		if (sc->txring_m[i]) {
-			/* Unload and destroy dmamap. */
 			bus_dmamap_unload(sc->mbuf_dma_tag,
 			    sc->txring_m_dmamap[i]);
-			bus_dmamap_destroy(sc->mbuf_dma_tag,
-			    sc->txring_m_dmamap[i]);
-			sc->txring_m_dmamap[i] = NULL;
 			m_freem(sc->txring_m[i]);
 			sc->txring_m[i] = NULL;
 		}
@@ -1208,12 +1494,8 @@ cgem_stop(struct cgem_softc *sc)
 	for (i = 0; i < CGEM_NUM_RX_DESCS; i++) {
 		sc->rxring[i].addr = CGEM_RXDESC_OWN;
 		if (sc->rxring_m[i]) {
-			/* Unload and destroy dmamap. */
 			bus_dmamap_unload(sc->mbuf_dma_tag,
 			    sc->rxring_m_dmamap[i]);
-			bus_dmamap_destroy(sc->mbuf_dma_tag,
-			    sc->rxring_m_dmamap[i]);
-			sc->rxring_m_dmamap[i] = NULL;
 
 			m_freem(sc->rxring_m[i]);
 			sc->rxring_m[i] = NULL;
@@ -1227,6 +1509,9 @@ cgem_stop(struct cgem_softc *sc)
 
 	/* Force next statchg or linkchg to program net config register. */
 	sc->mii_media_active = 0;
+
+	sc->txstall = 0;
+	sc->needs_reset = false;
 }
 
 static int
@@ -1260,11 +1545,10 @@ cgem_ioctl(if_t ifp, u_long cmd, caddr_t data)
 	case SIOCADDMULTI:
 	case SIOCDELMULTI:
 		/* Set up multi-cast filters. */
-		if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0) {
-			CGEM_LOCK(sc);
+		CGEM_LOCK(sc);
+		if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0)
 			cgem_rx_filter(sc);
-			CGEM_UNLOCK(sc);
-		}
+		CGEM_UNLOCK(sc);
 		break;
 
 	case SIOCSIFMEDIA:
@@ -1498,7 +1782,7 @@ cgem_mediachange(struct cgem_softc *sc,	struct mii_data *mii)
 
 	WR4(sc, CGEM_NET_CFG, sc->net_cfg_shadow);
 
-	if (sc->clk_pclk != NULL) {
+	if (sc->clk_pclk != NULL && !sc->fixedpclk) {
 		CGEM_UNLOCK(sc);
 		if (clk_set_freq(sc->clk_pclk, ref_clk_freq, 0))
 			device_printf(sc->dev, "could not set ref clk to %d\n",
@@ -1507,6 +1791,28 @@ cgem_mediachange(struct cgem_softc *sc,	struct mii_data *mii)
 	}
 
 	sc->mii_media_active = mii->mii_media_active;
+}
+
+static int
+cgem_sysctl_rx_mod(SYSCTL_HANDLER_ARGS)
+{
+	struct cgem_softc *sc = arg1;
+	int error, val;
+
+	val = sc->rx_mod_us;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val < 0 || val > CGEM_RX_MOD_MAX)
+		return (EINVAL);
+
+	CGEM_LOCK(sc);
+	sc->rx_mod_us = val;
+	if ((if_getdrvflags(sc->ifp) & IFF_DRV_RUNNING) != 0)
+		cgem_set_moderation(sc);
+	CGEM_UNLOCK(sc);
+
+	return (0);
 }
 
 static void
@@ -1546,6 +1852,25 @@ cgem_add_sysctls(device_t dev)
 
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "_txdefragfails", CTLFLAG_RD,
 	    &sc->txdefragfails, 0, "Transmit m_defrag() failures");
+
+	SYSCTL_ADD_INT(ctx, child, OID_AUTO, "recover", CTLFLAG_RWTUN,
+	    &sc->recover, 0,
+	    "Reset the interface after transmit stalls and DMA errors");
+
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "_txrekicks", CTLFLAG_RD,
+	    &sc->txrekicks, 0, "Restarts of a stopped transmitter");
+
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "_dmaerrs", CTLFLAG_RD,
+	    &sc->dmaerrs, 0, "DMA errors");
+
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "_resets", CTLFLAG_RD,
+	    &sc->resets, 0, "Resets after stalls and DMA errors");
+
+	if (sc->rp1)
+		SYSCTL_ADD_PROC(ctx, child, OID_AUTO, "rx_moderation_us",
+		    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, sc, 0,
+		    cgem_sysctl_rx_mod, "I",
+		    "Receive interrupt moderation in microseconds, 0 for none");
 
 	tree = SYSCTL_ADD_NODE(ctx, child, OID_AUTO, "stats",
 	    CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, "GEM statistics");
@@ -1726,6 +2051,73 @@ cgem_probe(device_t dev)
 	return (0);
 }
 
+/*
+ * Reset the PHY if there is a GPIO for it, either as a (deprecated) property
+ * of the controller or as a property of the MDIO bus.
+ */
+static void
+cgem_phy_reset(struct cgem_softc *sc, phandle_t node)
+{
+	gpio_pin_t pin;
+	phandle_t mdio;
+	pcell_t assert_us, deassert_us;
+
+	assert_us = 1000;
+	deassert_us = 0;
+	mdio = ofw_bus_find_child(node, "mdio");
+	if (OF_hasprop(node, "phy-reset-gpios")) {
+		if (gpio_pin_get_by_ofw_property(sc->dev, node,
+		    "phy-reset-gpios", &pin) != 0)
+			goto fail;
+		if (OF_getencprop(node, "phy-reset-duration", &assert_us,
+		    sizeof(assert_us)) > 0)
+			assert_us *= 1000;
+		deassert_us = 0;
+	} else if (mdio != 0 && OF_hasprop(mdio, "reset-gpios")) {
+		if (gpio_pin_get_by_ofw_property(sc->dev, mdio, "reset-gpios",
+		    &pin) != 0)
+			goto fail;
+		OF_getencprop(mdio, "reset-delay-us", &assert_us,
+		    sizeof(assert_us));
+		OF_getencprop(mdio, "reset-post-delay-us", &deassert_us,
+		    sizeof(deassert_us));
+	} else
+		return;
+
+	gpio_pin_setflags(pin, GPIO_PIN_OUTPUT);
+	gpio_pin_set_active(pin, true);
+	pause_sbt("cgemrst", assert_us * SBT_1US, 0, C_PREL(1));
+	gpio_pin_set_active(pin, false);
+	/* Most PHYs need some time before they answer on the MDIO bus. */
+	pause_sbt("cgemrst", MAX(deassert_us, 50000) * SBT_1US, 0, C_PREL(1));
+	gpio_pin_release(pin);
+	return;
+fail:
+	device_printf(sc->dev, "cannot get the PHY reset GPIO\n");
+}
+
+/* Get the AXI settings.  Without them the hardware defaults are kept. */
+static void
+cgem_get_axi_props(struct cgem_softc *sc, phandle_t node)
+{
+	uint8_t val;
+
+	if (OF_getprop(node, "cdns,aw2w-max-pipe", &val, sizeof(val)) ==
+	    sizeof(val) && val != 0) {
+		sc->axi_pipe_mask |= CGEM_AXI_PIPE_AW2W_MASK;
+		sc->axi_pipe |= (uint32_t)val << CGEM_AXI_PIPE_AW2W_SHIFT;
+	}
+	if (OF_getprop(node, "cdns,ar2r-max-pipe", &val, sizeof(val)) ==
+	    sizeof(val) && val != 0) {
+		sc->axi_pipe_mask |= CGEM_AXI_PIPE_AR2R_MASK;
+		sc->axi_pipe |= (uint32_t)val << CGEM_AXI_PIPE_AR2R_SHIFT;
+	}
+	if (OF_hasprop(node, "cdns,use-aw2b-fill")) {
+		sc->axi_pipe_mask |= CGEM_AXI_PIPE_AW2B_FILL;
+		sc->axi_pipe |= CGEM_AXI_PIPE_AW2B_FILL;
+	}
+}
+
 static int
 cgem_attach(device_t dev)
 {
@@ -1733,7 +2125,8 @@ cgem_attach(device_t dev)
 	if_t ifp = NULL;
 	int rid, err;
 	u_char eaddr[ETHER_ADDR_LEN];
-	int hwquirks;
+	int hwquirks, miiflags;
+	uint64_t freq;
 	phandle_t node;
 
 	sc->dev = dev;
@@ -1745,6 +2138,16 @@ cgem_attach(device_t dev)
 		sc->neednullqs = 1;
 	if ((hwquirks & HWQUIRK_RXHANGWAR) != 0)
 		sc->rxhangwar = 1;
+	if ((hwquirks & HWQUIRK_FIXEDPCLK) != 0) {
+		sc->fixedpclk = true;
+		clk_set_assigned(dev, ofw_bus_get_node(dev));
+	}
+	if ((hwquirks & HWQUIRK_RP1) != 0) {
+		sc->rp1 = true;
+		sc->recover = 1;
+		sc->rx_mod_us = CGEM_RX_MOD_DEFAULT;
+		cgem_get_axi_props(sc, ofw_bus_get_node(dev));
+	}
 	/*
 	 * Both pclk and hclk are mandatory but we don't have a proper
 	 * clock driver for Zynq so don't make it fatal if we can't
@@ -1765,31 +2168,50 @@ cgem_attach(device_t dev)
 			device_printf(dev, "could not enable hclk.\n");
 	}
 
+	/* The MDIO clock must not exceed 2.5 MHz. */
+	sc->mdc_clk_div = CGEM_NET_CFG_MDC_CLK_DIV_48;
+	if (sc->fixedpclk && sc->clk_pclk != NULL &&
+	    clk_get_freq(sc->clk_pclk, &freq) == 0) {
+		if (freq > 240000000)
+			sc->mdc_clk_div = CGEM_NET_CFG_MDC_CLK_DIV_224;
+		else if (freq > 120000000)
+			sc->mdc_clk_div = CGEM_NET_CFG_MDC_CLK_DIV_96;
+	}
+
 	/* Optional clocks */
 	if (clk_get_by_ofw_name(dev, 0, "tx_clk", &sc->clk_txclk) == 0) {
 		if (clk_enable(sc->clk_txclk) != 0) {
 			device_printf(dev, "could not enable tx_clk.\n");
 			err = ENXIO;
-			goto err_pclk;
+			goto fail;
 		}
 	}
 	if (clk_get_by_ofw_name(dev, 0, "rx_clk", &sc->clk_rxclk) == 0) {
 		if (clk_enable(sc->clk_rxclk) != 0) {
 			device_printf(dev, "could not enable rx_clk.\n");
 			err = ENXIO;
-			goto err_tx_clk;
+			goto fail;
 		}
 	}
 	if (clk_get_by_ofw_name(dev, 0, "tsu_clk", &sc->clk_tsuclk) == 0) {
 		if (clk_enable(sc->clk_tsuclk) != 0) {
 			device_printf(dev, "could not enable tsu_clk.\n");
 			err = ENXIO;
-			goto err_rx_clk;
+			goto fail;
 		}
 	}
 
 	node = ofw_bus_get_node(dev);
 	sc->phy_contype = mii_fdt_get_contype(node);
+	miiflags = 0;
+	if ((hwquirks & HWQUIRK_PHYDELAY) != 0) {
+		if (sc->phy_contype == MII_CONTYPE_RGMII_ID ||
+		    sc->phy_contype == MII_CONTYPE_RGMII_RXID)
+			miiflags |= MIIF_RX_DELAY;
+		if (sc->phy_contype == MII_CONTYPE_RGMII_ID ||
+		    sc->phy_contype == MII_CONTYPE_RGMII_TXID)
+			miiflags |= MIIF_TX_DELAY;
+	}
 
 	/* Get memory resource. */
 	rid = 0;
@@ -1798,7 +2220,7 @@ cgem_attach(device_t dev)
 	if (sc->mem_res == NULL) {
 		device_printf(dev, "could not allocate memory resources.\n");
 		err = ENOMEM;
-		goto err_tsu_clk;
+		goto fail;
 	}
 
 	/* Get IRQ resource. */
@@ -1807,8 +2229,8 @@ cgem_attach(device_t dev)
 	    RF_ACTIVE);
 	if (sc->irq_res == NULL) {
 		device_printf(dev, "could not allocate interrupt resource.\n");
-		cgem_detach(dev);
-		return (ENOMEM);
+		err = ENOMEM;
+		goto fail;
 	}
 
 	/* Set up ifnet structure. */
@@ -1837,10 +2259,12 @@ cgem_attach(device_t dev)
 	cgem_reset(sc);
 	CGEM_UNLOCK(sc);
 
+	cgem_phy_reset(sc, node);
+
 	/* Attach phy to mii bus. */
 	err = mii_attach(dev, &sc->miibus, ifp,
 	    cgem_ifmedia_upd, cgem_ifmedia_sts, BMSR_DEFCAPMASK,
-	    MII_PHY_ANY, MII_OFFSET_ANY, 0);
+	    MII_PHY_ANY, MII_OFFSET_ANY, miiflags);
 	if (err)
 		device_printf(dev, "warning: attaching PHYs failed\n");
 
@@ -1848,8 +2272,7 @@ cgem_attach(device_t dev)
 	err = cgem_setup_descs(sc);
 	if (err) {
 		device_printf(dev, "could not set up dma mem for descs.\n");
-		cgem_detach(dev);
-		goto err;
+		goto fail;
 	}
 
 	/* Get a MAC address. */
@@ -1858,36 +2281,26 @@ cgem_attach(device_t dev)
 	/* Start ticks. */
 	callout_init_mtx(&sc->tick_ch, &sc->sc_mtx, 0);
 
-	ether_ifattach(ifp, eaddr);
-
+	/* The handler does nothing until the interface is brought up. */
 	err = bus_setup_intr(dev, sc->irq_res, INTR_TYPE_NET | INTR_MPSAFE |
 	    INTR_EXCL, NULL, cgem_intr, sc, &sc->intrhand);
 	if (err) {
 		device_printf(dev, "could not set interrupt handler.\n");
-		ether_ifdetach(ifp);
-		cgem_detach(dev);
-		goto err;
+		goto fail;
 	}
+
+	/* This makes the interface usable, so nothing may fail after it. */
+	ether_ifattach(ifp, eaddr);
+
+	/* Attach driver debugnet methods. */
+	DEBUGNET_SET(ifp, cgem);
 
 	cgem_add_sysctls(dev);
 
 	return (0);
 
-err_tsu_clk:
-	if (sc->clk_tsuclk)
-		clk_release(sc->clk_tsuclk);
-err_rx_clk:
-	if (sc->clk_rxclk)
-		clk_release(sc->clk_rxclk);
-err_tx_clk:
-	if (sc->clk_txclk)
-		clk_release(sc->clk_txclk);
-err_pclk:
-	if (sc->clk_pclk)
-		clk_release(sc->clk_pclk);
-	if (sc->clk_hclk)
-		clk_release(sc->clk_hclk);
-err:
+fail:
+	cgem_detach(dev);
 	return (err);
 }
 
@@ -1901,7 +2314,13 @@ cgem_detach(device_t dev)
 		return (ENODEV);
 
 	if (device_is_attached(dev)) {
+		/*
+		 * Without IFF_DRV_RUNNING neither the stack nor the interrupt
+		 * handler can queue buffers again.
+		 */
 		CGEM_LOCK(sc);
+		if_setdrvflagbits(sc->ifp, 0, IFF_DRV_RUNNING |
+		    IFF_DRV_OACTIVE);
 		cgem_stop(sc);
 		CGEM_UNLOCK(sc);
 		callout_drain(&sc->tick_ch);
@@ -1912,17 +2331,21 @@ cgem_detach(device_t dev)
 	bus_generic_detach(dev);
 
 	/* Release resources. */
-	if (sc->mem_res != NULL) {
-		bus_release_resource(dev, SYS_RES_MEMORY,
-		    rman_get_rid(sc->mem_res), sc->mem_res);
-		sc->mem_res = NULL;
-	}
 	if (sc->irq_res != NULL) {
 		if (sc->intrhand)
 			bus_teardown_intr(dev, sc->irq_res, sc->intrhand);
 		bus_release_resource(dev, SYS_RES_IRQ,
 		    rman_get_rid(sc->irq_res), sc->irq_res);
 		sc->irq_res = NULL;
+	}
+	if (sc->mem_res != NULL) {
+		bus_release_resource(dev, SYS_RES_MEMORY,
+		    rman_get_rid(sc->mem_res), sc->mem_res);
+		sc->mem_res = NULL;
+	}
+	if (sc->ifp != NULL) {
+		if_free(sc->ifp);
+		sc->ifp = NULL;
 	}
 
 	/* Release DMA resources. */
@@ -1939,20 +2362,12 @@ cgem_detach(device_t dev)
 		sc->rxring = NULL;
 		sc->txring = NULL;
 		sc->null_qs = NULL;
-
-		for (i = 0; i < CGEM_NUM_RX_DESCS; i++)
-			if (sc->rxring_m_dmamap[i] != NULL) {
-				bus_dmamap_destroy(sc->mbuf_dma_tag,
-				    sc->rxring_m_dmamap[i]);
-				sc->rxring_m_dmamap[i] = NULL;
-			}
-		for (i = 0; i < CGEM_NUM_TX_DESCS; i++)
-			if (sc->txring_m_dmamap[i] != NULL) {
-				bus_dmamap_destroy(sc->mbuf_dma_tag,
-				    sc->txring_m_dmamap[i]);
-				sc->txring_m_dmamap[i] = NULL;
-			}
 	}
+	for (i = 0; i < sc->num_dmamaps; i++) {
+		bus_dmamap_destroy(sc->mbuf_dma_tag, sc->rxring_m_dmamap[i]);
+		bus_dmamap_destroy(sc->mbuf_dma_tag, sc->txring_m_dmamap[i]);
+	}
+	sc->num_dmamaps = 0;
 	if (sc->desc_dma_tag != NULL) {
 		bus_dma_tag_destroy(sc->desc_dma_tag);
 		sc->desc_dma_tag = NULL;
@@ -1978,11 +2393,102 @@ cgem_detach(device_t dev)
 	return (0);
 }
 
+static int
+cgem_shutdown(device_t dev)
+{
+	struct cgem_softc *sc = device_get_softc(dev);
+
+	CGEM_LOCK(sc);
+	if_setdrvflagbits(sc->ifp, 0, IFF_DRV_RUNNING | IFF_DRV_OACTIVE);
+	cgem_stop(sc);
+	CGEM_UNLOCK(sc);
+
+	return (0);
+}
+
+#ifdef DEBUGNET
+static void
+cgem_debugnet_init(if_t ifp __unused, int *nrxr, int *ncl, int *clsize)
+{
+
+	/* One ring, all of whose buffers may have to be replaced at once. */
+	*nrxr = 1;
+	*ncl = CGEM_NUM_RX_DESCS;
+	*clsize = MCLBYTES;
+}
+
+static void
+cgem_debugnet_event(if_t ifp __unused, enum debugnet_ev event __unused)
+{
+}
+
+static int
+cgem_debugnet_transmit(if_t ifp, struct mbuf *m)
+{
+	struct cgem_softc *sc;
+	int error;
+
+	sc = if_getsoftc(ifp);
+	if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) == 0 ||
+	    if_getlinkstate(ifp) == LINK_STATE_DOWN) {
+		m_freem(m);
+		return (EBUSY);
+	}
+
+	/* The ring may have been full when the interrupts stopped. */
+	cgem_clean_tx(sc);
+	if ((if_getdrvflags(ifp) & IFF_DRV_OACTIVE) != 0 ||
+	    sc->txring_queued >= CGEM_NUM_TX_DESCS - TX_MAX_DMA_SEGS * 2) {
+		m_freem(m);
+		return (EBUSY);
+	}
+
+	error = cgem_encap(sc, &m);
+	if (error != 0)
+		return (error);
+
+	cgem_kick_tx(sc);
+	if (sc->rp1)
+		RD4(sc, CGEM_NET_CTRL);
+
+	return (0);
+}
+
+/* Does the work of cgem_intr() and of the transmit part of cgem_tick(). */
+static int
+cgem_debugnet_poll(if_t ifp, int count __unused)
+{
+	struct cgem_softc *sc;
+	uint32_t istatus;
+
+	sc = if_getsoftc(ifp);
+	if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) == 0 ||
+	    if_getlinkstate(ifp) == LINK_STATE_DOWN)
+		return (EBUSY);
+
+	istatus = RD4(sc, CGEM_INTR_STAT);
+	WR4(sc, CGEM_INTR_STAT, istatus);
+
+	/* The status may lag behind the ring, so always look at the ring. */
+	cgem_recv(sc);
+	cgem_clean_tx(sc);
+	cgem_intr_errors(sc, istatus);
+
+	/* Nothing else notices when a start request was lost. */
+	if (sc->txring_queued > 0 &&
+	    (RD4(sc, CGEM_TX_STAT) & CGEM_TX_STAT_GO) == 0)
+		cgem_tx_restart(sc);
+
+	return (0);
+}
+#endif /* DEBUGNET */
+
 static device_method_t cgem_methods[] = {
 	/* Device interface */
 	DEVMETHOD(device_probe,		cgem_probe),
 	DEVMETHOD(device_attach,	cgem_attach),
 	DEVMETHOD(device_detach,	cgem_detach),
+	DEVMETHOD(device_shutdown,	cgem_shutdown),
 
 	/* MII interface */
 	DEVMETHOD(miibus_readreg,	cgem_miibus_readreg),
@@ -2003,4 +2509,5 @@ DRIVER_MODULE(cgem, simplebus, cgem_driver, NULL, NULL);
 DRIVER_MODULE(miibus, cgem, miibus_driver, NULL, NULL);
 MODULE_DEPEND(cgem, miibus, 1, 1, 1);
 MODULE_DEPEND(cgem, ether, 1, 1, 1);
+MODULE_DEPEND(cgem, gpiobus, 1, 1, 1);
 SIMPLEBUS_PNP_INFO(compat_data);
