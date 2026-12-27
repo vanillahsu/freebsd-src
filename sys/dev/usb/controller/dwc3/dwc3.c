@@ -37,6 +37,7 @@
 #include <sys/kernel.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
+#include <sys/sysctl.h>
 #ifdef FDT
 #include <sys/gpio.h>
 #endif
@@ -71,6 +72,14 @@
 #ifdef DEV_ACPI
 #include <dev/acpica/acpivar.h>
 #endif
+
+static SYSCTL_NODE(_hw_usb, OID_AUTO, dwc3, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
+    "Synopsys DWC3");
+
+static int snps_dwc3_auto_retry = -1;
+SYSCTL_INT(_hw_usb_dwc3, OID_AUTO, auto_retry, CTLFLAG_RDTUN,
+    &snps_dwc3_auto_retry, 0,
+    "Host IN auto retry (0: off, 1: on, -1: on except for RP1)");
 
 struct snps_dwc3_softc {
 	struct xhci_softc	sc;
@@ -148,7 +157,8 @@ snps_dwc3_attach_xhci(device_t dev)
 	}
 
 	ghwp0 = DWC3_READ(snps_sc, DWC3_GHWPARAMS0);
-	dma32 = (DWC3_GHWPARAMS0_AWIDTH(ghwp0) == 64 &&
+	/* The bus may be narrower than 64 bits, but still reach all memory. */
+	dma32 = (DWC3_GHWPARAMS0_AWIDTH(ghwp0) > 32 &&
 	    sizeof(long) == 8) ? 0 : 1;
 
 	err = xhci_init(sc, dev, dma32);
@@ -268,10 +278,21 @@ snps_dwc3_reset(struct snps_dwc3_softc *sc)
 
 }
 
+/* The controllers in the Raspberry Pi RP1 have no compatible of their own. */
+static bool
+snps_dwc3_is_rp1(struct snps_dwc3_softc *sc)
+{
+	const char *name;
+
+	name = device_get_name(device_get_parent(sc->dev));
+	return (name != NULL && strcmp(name, "rp1") == 0);
+}
+
 static void
 snps_dwc3_configure_host(struct snps_dwc3_softc *sc)
 {
 	uint32_t reg;
+	bool auto_retry;
 
 	reg = DWC3_READ(sc, DWC3_GCTL);
 	reg &= ~DWC3_GCTL_PRTCAPDIR_MASK;
@@ -281,10 +302,19 @@ snps_dwc3_configure_host(struct snps_dwc3_softc *sc)
 	/*
 	 * Enable the Host IN Auto Retry feature, making the
 	 * host respond with a non-terminating retry ACK.
+	 * Some revisions of the controller are known to die with it when a
+	 * device misbehaves, so do not use it for RP1.
 	 * XXX If we ever support more than host mode this needs a dr_mode check.
 	 */
+	if (snps_dwc3_auto_retry < 0)
+		auto_retry = !snps_dwc3_is_rp1(sc);
+	else
+		auto_retry = snps_dwc3_auto_retry != 0;
 	reg = DWC3_READ(sc, DWC3_GUCTL);
-	reg |= DWC3_GUCTL_HOST_AUTO_RETRY;
+	if (auto_retry)
+		reg |= DWC3_GUCTL_HOST_AUTO_RETRY;
+	else
+		reg &= ~DWC3_GUCTL_HOST_AUTO_RETRY;
 	DWC3_WRITE(sc, DWC3_GUCTL, reg);
 }
 
@@ -314,6 +344,55 @@ snps_dwc3_configure_phy(struct snps_dwc3_softc *sc, phandle_t node)
 	DWC3_WRITE(sc, DWC3_GUSB2PHYCFG0, reg);
 	OF_prop_free(phy_type);
 }
+
+/* These properties are single bytes, device_get_property() wants cells. */
+static uint8_t
+snps_dwc3_get_prop8(phandle_t node, const char *name)
+{
+	uint8_t val;
+
+	if (OF_getprop(node, name, &val, sizeof(val)) != sizeof(val))
+		return (0);
+	return (val);
+}
+
+/* Bus and FIFO settings that RP1 needs because its memory is behind PCIe. */
+static void
+snps_dwc3_configure_rp1(struct snps_dwc3_softc *sc, phandle_t node)
+{
+	uint32_t reg;
+	uint8_t burst, limit, pkts;
+
+	if (sc->snpsversion != DWC3_IP_ID)
+		return;
+
+	limit = snps_dwc3_get_prop8(node, "snps,axi-pipe-limit");
+	if (limit >= 1 && limit <= 16) {
+		reg = DWC3_READ(sc, DWC3_GSBUSCFG1);
+		reg &= ~DWC3_GSBUSCFG1_PIPETRANSLIMIT_MASK;
+		reg |= DWC3_GSBUSCFG1_PIPETRANSLIMIT(limit - 1);
+		DWC3_WRITE(sc, DWC3_GSBUSCFG1, reg);
+	}
+
+	pkts = snps_dwc3_get_prop8(node, "snps,tx-thr-num-pkt");
+	burst = snps_dwc3_get_prop8(node, "snps,tx-max-burst");
+	if (pkts >= 1 && pkts <= 15 && burst >= 1 && burst <= 16) {
+		reg = DWC3_READ(sc, DWC3_GTXTHRCFG);
+		reg &= ~(DWC3_GTXTHRCFG_TXPKTCNT_MASK |
+		    DWC3_GTXTHRCFG_MAXTXBURSTSIZE_MASK);
+		reg |= DWC3_GTXTHRCFG_PKTCNTSEL |
+		    DWC3_GTXTHRCFG_TXPKTCNT(pkts) |
+		    DWC3_GTXTHRCFG_MAXTXBURSTSIZE(burst);
+		DWC3_WRITE(sc, DWC3_GTXTHRCFG, reg);
+	}
+
+	if (sc->snpsrevision >= 0x250A &&
+	    OF_hasprop(node, "snps,enhanced-nak-fs-quirk")) {
+		reg = DWC3_READ(sc, DWC3_GUCTL1);
+		reg |= DWC3_GUCTL1_NAK_PER_ENH_FS;
+		DWC3_WRITE(sc, DWC3_GUCTL1, reg);
+	}
+}
 #endif
 
 static void
@@ -342,6 +421,12 @@ snps_dwc3_do_quirks(struct snps_dwc3_softc *sc)
 	reg = DWC3_READ(sc, DWC3_GUCTL1);
 	if (device_has_property(sc->dev, "snps,dis-tx-ipgap-linecheck-quirk"))
 		reg |= DWC3_GUCTL1_TX_IPGAP_LINECHECK_DIS;
+	if (device_has_property(sc->dev, "snps,parkmode-disable-ss-quirk"))
+		reg |= DWC3_GUCTL1_PARKMODE_DISABLE_SS;
+	if (device_has_property(sc->dev, "snps,parkmode-disable-hs-quirk"))
+		reg |= DWC3_GUCTL1_PARKMODE_DISABLE_HS;
+	if (device_has_property(sc->dev, "snps,parkmode-disable-fsls-quirk"))
+		reg |= DWC3_GUCTL1_PARKMODE_DISABLE_FSLS;
 	DWC3_WRITE(sc, DWC3_GUCTL1, reg);
 
 	reg = DWC3_READ(sc, DWC3_GUSB3PIPECTL0);
@@ -509,6 +594,10 @@ skip_phys:
 	snps_dwc3_reset(sc);
 	snps_dwc3_configure_host(sc);
 	snps_dwc3_do_quirks(sc);
+#ifdef FDT
+	if (is_fdt && snps_dwc3_is_rp1(sc))
+		snps_dwc3_configure_rp1(sc, node);
+#endif
 
 #ifdef DWC3_DEBUG
 	snsp_dwc3_dump_regs(sc, "Pre XHCI init");

@@ -40,7 +40,15 @@
 
 #define	DWC3_GSBUSCFG0		0xc100
 #define	DWC3_GSBUSCFG1		0xc104
+#define	 DWC3_GSBUSCFG1_PIPETRANSLIMIT_MASK	(0xf << 8)
+#define	 DWC3_GSBUSCFG1_PIPETRANSLIMIT(n)	(((n) & 0xf) << 8)
 #define	DWC3_GTXTHRCFG		0xc108
+/* These are for DWC3_IP_ID, later cores use another layout. */
+#define	 DWC3_GTXTHRCFG_PKTCNTSEL		(1 << 29)
+#define	 DWC3_GTXTHRCFG_TXPKTCNT_MASK		(0xf << 24)
+#define	 DWC3_GTXTHRCFG_TXPKTCNT(n)		(((n) & 0xf) << 24)
+#define	 DWC3_GTXTHRCFG_MAXTXBURSTSIZE_MASK	(0xff << 16)
+#define	 DWC3_GTXTHRCFG_MAXTXBURSTSIZE(n)	(((n) & 0xff) << 16)
 #define	DWC3_GRXTHRCFG		0xc10C
 
 /* Global Core Control Register */
@@ -57,6 +65,10 @@
 #define	DWC3_GUCTL1		0xc11c
 #define	 DWC3_GUCTL1_TX_IPGAP_LINECHECK_DIS	(1 << 28)
 #define	 DWC3_GUCTL1_DEV_FORCE_20_CLK_FOR_30_CLK (1 << 26)
+#define	 DWC3_GUCTL1_NAK_PER_ENH_FS		(1 << 19)
+#define	 DWC3_GUCTL1_PARKMODE_DISABLE_SS	(1 << 17)
+#define	 DWC3_GUCTL1_PARKMODE_DISABLE_HS	(1 << 16)
+#define	 DWC3_GUCTL1_PARKMODE_DISABLE_FSLS	(1 << 15)
 
 #define	DWC3_GSNPSID		0xc120
 #define	DWC3_GGPIO		0xc124
