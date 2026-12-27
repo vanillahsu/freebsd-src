@@ -7,6 +7,7 @@
 #   show: only a cube, for ${TIME:-20} seconds
 #   cycle: loads, draws for 2 seconds and unloads ${CYCLES:-10} times
 #   idle: the same without drawing
+#   dma: work of the CPUs without and with hw.rpi_kms.dma, twice each, 1 minute
 #   boost: speed without and with hw.v3d.boost, twice each, about 3 minutes
 # DELAY is the pause in ms before each step of v3d (default 1000: the kernel
 # log only wakes its readers every 200 ms).
@@ -95,6 +96,33 @@ clocks() {
 	echo "$1: ARM $(sysctl -n dev.rpi_throttle.0.clock.arm)," \
 	    "V3D $(sysctl -n dev.v3d.0.clock.measured)," \
 	    "$(sysctl -n dev.rpi_fan.0.temperature) mC"
+}
+# The busy time and all time of all CPUs
+cpu_times() { sysctl -n kern.cp_time | awk '{ print $1 + $2 + $3 + $4, $1 + $2 + $3 + $4 + $5 }'; }
+do_dma() {
+	[ -c /dev/dri/card1 ] || do_load
+	old=$(sysctl -n hw.rpi_kms.dma) || { bad "this rpi_kms has no DMA"; return; }
+	trap 'sysctl hw.rpi_kms.dma=$old > /dev/null' EXIT; trap 'exit 1' INT TERM HUP
+	for d in 0 1 0 1; do
+		say "   dma $d"
+		sysctl hw.rpi_kms.dma=$d > /dev/null || bad "dma $d"
+		run kmstest ./kmstest
+		grep -v '^PASS' "$D/kmstest"
+		copies=$(sysctl -n hw.rpi_kms.dma_copies)
+		before=$(cpu_times)
+		run gpu ./kmsgles -r "${WORD:-V3D}" -s ${TIME:-10}
+		after=$(cpu_times)
+		grep 'FAIL\|wrong pixels\|per second' "$D/gpu"
+		echo "$before $after $(sysctl -n hw.ncpu)" | awk \
+		    '{ printf "CPUs: %.0f%% of one busy, ", ($3 - $1) * 100 * $5 / ($4 - $2) }'
+		echo "copy $(sysctl -n hw.rpi_kms.copy_us) us," \
+		    "ARM $(sysctl -n dev.rpi_throttle.0.clock.arm)"
+		copies=$(($(sysctl -n hw.rpi_kms.dma_copies) - copies))
+		[ $((copies > 0)) = $d ] || bad "$copies copies by DMA"
+	done
+	[ "$(sysctl -n hw.rpi_kms.dma_errors)" = 0 ] || bad "DMA errors"
+	sysctl hw.rpi_kms
+	sysctl hw.rpi_kms.dma=$old > /dev/null; trap - EXIT INT TERM HUP
 }
 do_boost() {
 	[ -c /dev/dri/card1 ] || do_load

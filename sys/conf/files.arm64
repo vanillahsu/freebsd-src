@@ -636,7 +636,7 @@ arm64/apple/apple_wdog.c			optional soc_apple_t8103 fdt
 arm64/apple/exynos_uart.c			optional soc_apple_t8103 fdt
 
 # Broadcom
-arm64/broadcom/bcm2712/bcm2712_dma40.c		optional bcm2712_hdmi_audio soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/bcm2712_dma40.c		optional soc_brcm_bcm2712 fdt
 arm64/broadcom/bcm2712/bcm2712_gpio.c		optional soc_brcm_bcm2712 fdt gpio
 arm64/broadcom/bcm2712/bcm2712_hdmi_audio.c	optional bcm2712_hdmi_audio sound soc_brcm_bcm2712 fdt
 arm64/broadcom/bcm2712/bcm2712_l2.c		optional soc_brcm_bcm2712 fdt

@@ -35,12 +35,15 @@
  * drivers that copy, programs that draw into the current buffer have to tell
  * about it (DIRTYFB).
  *
- * No hardware is accessed except for the memory of the framebuffer.  The
- * console does not draw while a program uses the display.
+ * No hardware is accessed except for the memory of the framebuffer, and a DMA
+ * channel that copies the images.  Without a channel, or after it has failed,
+ * the CPU copies them.  The console does not draw while a program uses the
+ * display.
  */
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/bus.h>
 #include <sys/conf.h>
 #include <sys/event.h>
 #include <sys/fbio.h>
@@ -72,6 +75,7 @@
 
 #include <dev/vt/vt.h>
 
+#include <arm64/broadcom/bcm2712/bcm2712_dma40.h>
 #include <arm64/broadcom/bcm2712/rpi_kms_drm.h>
 #include <arm64/broadcom/bcm2712/v3d_dmabuf.h>
 #include <arm64/broadcom/bcm2712/v3d_drm.h>
@@ -87,6 +91,9 @@
 #define	KMS_MAX_HANDLES		4096	/* For each open file */
 #define	KMS_PITCH_ALIGN		64
 #define	KMS_BYTES		4	/* Of a pixel */
+#define	KMS_DMA_MIN		(64 * 1024) /* The CPU copies less than this. */
+#define	KMS_DMA_MAX_BLOCKS	16384
+#define	KMS_DMA_TIMEOUT		(SBT_1S / 5)
 
 /* The names of all objects */
 enum kms_id {
@@ -184,6 +191,10 @@ struct kms_softc {
 	struct kms_fb		*next;	/* Will replace it */
 	struct kms_queued	*next_event;
 	bool			copying;
+	struct bcm_dma40_chan	*dma;	/* Used by the one that is copying */
+	struct mtx		dma_mtx;
+	enum { KMS_DMA_IDLE, KMS_DMA_BUSY, KMS_DMA_DONE, KMS_DMA_ERROR }
+				dma_state;
 	struct kms_queue	waits;	/* Events at a later refresh */
 	sbintime_t		start;	/* Of refresh 0 */
 	struct proc		*worker;
@@ -223,6 +234,18 @@ SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, waits, CTLFLAG_RD, &kms_waits, 0,
 static u_int kms_copy_us;
 SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, copy_us, CTLFLAG_RD, &kms_copy_us, 0,
     "Time of the last copy of a whole image (us)");
+
+static int kms_dma = 1;
+SYSCTL_INT(_hw_rpi_kms, OID_AUTO, dma, CTLFLAG_RWTUN, &kms_dma, 0,
+    "Copy with DMA instead of the CPU");
+
+static u_int kms_dma_copies;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, dma_copies, CTLFLAG_RD, &kms_dma_copies, 0,
+    "Copies by DMA");
+
+static u_int kms_dma_errors;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, dma_errors, CTLFLAG_RD, &kms_dma_errors, 0,
+    "Copies by DMA that failed");
 
 /*
  * Console
@@ -411,6 +434,113 @@ kms_seq(struct kms_softc *sc)
 	return ((sbinuptime() - sc->start) / KMS_PERIOD);
 }
 
+static void
+kms_dma_done(void *arg, bool error)
+{
+	struct kms_softc *sc;
+
+	sc = arg;
+	mtx_lock(&sc->dma_mtx);
+	if (sc->dma_state == KMS_DMA_BUSY) {
+		sc->dma_state = error ? KMS_DMA_ERROR : KMS_DMA_DONE;
+		wakeup(&sc->dma_state);
+	}
+	mtx_unlock(&sc->dma_mtx);
+}
+
+/* Any DMA controller will do.  It is no error if there is none. */
+static void
+kms_dma_init(struct kms_softc *sc)
+{
+	devclass_t dc;
+	device_t dev;
+	u_int n;
+	int error, i;
+
+	/* At worst, each line of the display begins and ends within pages. */
+	n = sc->height * (howmany(sc->width * KMS_BYTES, PAGE_SIZE) + 1);
+	n = MIN(n, KMS_DMA_MAX_BLOCKS);
+	sc->dma = NULL;
+	sc->dma_state = KMS_DMA_IDLE;
+	error = ENXIO;
+	bus_topo_lock();
+	dc = devclass_find("bcm2712_dma40");
+	for (i = 0; dc != NULL && i < devclass_get_maxunit(dc); i++) {
+		dev = devclass_get_device(dc, i);
+		if (dev == NULL || !device_is_attached(dev))
+			continue;
+		error = bcm_dma40_alloc_copy(dev, n, kms_dma_done, sc,
+		    &sc->dma);
+		if (error == 0)
+			break;
+		sc->dma = NULL;
+	}
+	bus_topo_unlock();
+	if (sc->dma == NULL)
+		printf("rpi_kms: no DMA channel (%d), the CPU copies\n", error);
+}
+
+static void
+kms_dma_free(struct kms_softc *sc)
+{
+	if (sc->dma != NULL)
+		bcm_dma40_free(sc->dma);
+	sc->dma = NULL;
+}
+
+/*
+ * Copies lines with DMA.  Neither the image nor the framebuffer is cached.
+ * Returns false if it did not work, so that the CPU has to do it.
+ */
+static bool
+kms_dma_copy(struct kms_softc *sc, vm_paddr_t dst, const char *src,
+    uint32_t pitch, uint32_t len, uint32_t lines)
+{
+	uint32_t i, n, y;
+	int state;
+
+	if (kms_dma == 0 || sc->dma == NULL ||
+	    (uint64_t)len * lines < KMS_DMA_MIN)
+		return (false);
+
+	bcm_dma40_copy_reset(sc->dma);
+	for (y = 0; y < lines; y++) {
+		for (i = 0; i < len; i += n) {
+			n = MIN(len - i,
+			    PAGE_SIZE - ((vm_offset_t)(src + i) & PAGE_MASK));
+			if (!bcm_dma40_copy_add(sc->dma, dst + i,
+			    pmap_kextract((vm_offset_t)(src + i)), n))
+				return (false);
+		}
+		src += pitch;
+		dst += sc->info->fb_stride;
+	}
+
+	mtx_lock(&sc->dma_mtx);
+	sc->dma_state = KMS_DMA_BUSY;
+	mtx_unlock(&sc->dma_mtx);
+	bcm_dma40_copy_start(sc->dma);
+	mtx_lock(&sc->dma_mtx);
+	while (sc->dma_state == KMS_DMA_BUSY) {
+		if (msleep_sbt(&sc->dma_state, &sc->dma_mtx, 0, "kmsdma",
+		    KMS_DMA_TIMEOUT, 0, 0) == EWOULDBLOCK)
+			break;
+	}
+	state = sc->dma_state;
+	sc->dma_state = KMS_DMA_IDLE;
+	mtx_unlock(&sc->dma_mtx);
+	if (state == KMS_DMA_DONE) {
+		kms_dma_copies++;
+		return (true);
+	}
+	/* This also stops the channel. */
+	kms_dma_errors++;
+	kms_dma_free(sc);
+	printf("rpi_kms: DMA %s, from now on the CPU copies\n",
+	    state == KMS_DMA_ERROR ? "error" : "does not end");
+	return (false);
+}
+
 /* Copies a part of the display, with the limits x2 and y2 outside. */
 static void
 kms_copy(struct kms_softc *sc, struct kms_fb *fb, uint32_t x1, uint32_t y1,
@@ -423,6 +553,9 @@ kms_copy(struct kms_softc *sc, struct kms_fb *fb, uint32_t x1, uint32_t y1,
 	src = fb->bo->kva + fb->offset +
 	    (size_t)(sc->y + y1) * fb->pitch + (sc->x + x1) * KMS_BYTES;
 	dst = sc->screen + (size_t)y1 * sc->info->fb_stride + x1 * KMS_BYTES;
+	if (kms_dma_copy(sc, sc->info->fb_pbase + (dst - sc->screen), src,
+	    fb->pitch, (x2 - x1) * KMS_BYTES, y2 - y1))
+		return;
 	for (y = y1; y < y2; y++) {
 		memcpy(dst, src, (x2 - x1) * KMS_BYTES);
 		src += fb->pitch;
@@ -1788,6 +1921,8 @@ kms_load(struct kms_softc *sc)
 	kms_mode_init(sc);
 	sx_init(&sc->lock, "rpi_kms");
 	mtx_init(&sc->event_mtx, "rpi_kms events", NULL, MTX_DEF);
+	mtx_init(&sc->dma_mtx, "rpi_kms DMA", NULL, MTX_DEF);
+	kms_dma_init(sc);
 	TAILQ_INIT(&sc->fbs);
 	TAILQ_INIT(&sc->waits);
 	sc->start = sbinuptime();
@@ -1818,6 +1953,8 @@ kms_load(struct kms_softc *sc)
 	sx_xunlock(&sc->lock);
 fail:
 	printf("rpi_kms: cannot create the device: %d\n", error);
+	kms_dma_free(sc);
+	mtx_destroy(&sc->dma_mtx);
 	mtx_destroy(&sc->event_mtx);
 	sx_destroy(&sc->lock);
 	pmap_unmapdev(sc->screen, sc->info->fb_size);
@@ -1844,6 +1981,8 @@ kms_unload(struct kms_softc *sc)
 	/* It ends without the lock, and then wakes this up. */
 	sx_sleep(sc->worker, &sc->lock, 0, "kmsend", 0);
 	sx_xunlock(&sc->lock);
+	kms_dma_free(sc);
+	mtx_destroy(&sc->dma_mtx);
 	mtx_destroy(&sc->event_mtx);
 	sx_destroy(&sc->lock);
 	pmap_unmapdev(sc->screen, sc->info->fb_size);
@@ -1867,3 +2006,4 @@ kms_modevent(module_t mod, int what, void *arg)
 DEV_MODULE_ORDERED(rpi_kms, kms_modevent, NULL, SI_ORDER_ANY);
 MODULE_VERSION(rpi_kms, 1);
 MODULE_DEPEND(rpi_kms, v3d, 1, 1, 1);
+MODULE_DEPEND(rpi_kms, bcm2712_dma40, 1, 1, 1);

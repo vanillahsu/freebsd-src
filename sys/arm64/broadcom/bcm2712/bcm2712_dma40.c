@@ -24,8 +24,8 @@
  */
 
 /*
- * 40-bit DMA channels of the BCM2712.  Only cyclic transfers from memory to a
- * device are supported.
+ * 40-bit DMA channels of the BCM2712.  Cyclic transfers from memory to a device
+ * and copies of memory are supported.
  */
 
 #include <sys/param.h>
@@ -51,10 +51,12 @@
 
 #define	DMA40_CS		0x00
 #define	 DMA40_CS_ACTIVE	(1 << 0)
+#define	 DMA40_CS_END		(1 << 1)	/* Write 1 to clear */
 #define	 DMA40_CS_INT		(1 << 2)	/* Write 1 to clear */
 #define	 DMA40_CS_PROT		(3 << 8)
 #define	 DMA40_CS_ERR		(1 << 10)
 #define	 DMA40_CS_TRANSACTIONS	(1 << 25)	/* Some are outstanding */
+#define	 DMA40_CS_WAIT_WRITES	(1 << 28)	/* At the end of a block */
 #define	DMA40_CB		0x04
 #define	DMA40_DEBUG		0x0c
 #define	 DMA40_DEBUG_RESET	(1 << 23)
@@ -96,6 +98,11 @@ CTASSERT(sizeof(struct bcm_dma40_cb) == 32);
 
 #define	DMA40_STOP_TIMEOUT_US	1000
 
+/* Adjacent blocks of a copy are combined up to this size. */
+#define	DMA40_COPY_BLOCK	(32 * 1024)
+#define	DMA40_COPY_INFO		(DMA40_INFO_INC | DMA40_INFO_SIZE_128 |	\
+				    DMA40_INFO_BURST(16))
+
 struct bcm_dma40_softc;
 
 struct bcm_dma40_chan {
@@ -114,7 +121,13 @@ struct bcm_dma40_chan {
 	bus_dmamap_t		map;
 	void			*ring;
 	bus_addr_t		busaddr;
-	uint32_t		size;	/* Of the ring */
+	uint32_t		size;	/* Of the ring, 0 for copies */
+	/* Copies: the last block is written when the next one is known. */
+	u_int			maxblocks;	/* 0 if this is cyclic */
+	u_int			nblocks;	/* With the last one */
+	vm_paddr_t		last_src;
+	vm_paddr_t		last_dst;
+	uint32_t		last_len;
 };
 
 struct bcm_dma40_softc {
@@ -194,8 +207,14 @@ bcm_dma40_intr(void *arg)
 		mtx_unlock(&ch->sc->mtx);
 		return;
 	}
-	bcm_dma40_write(ch, DMA40_CS,
-	    ch->cs | DMA40_CS_ACTIVE | DMA40_CS_INT);
+	if (ch->maxblocks != 0) {
+		/* Only the last block has an interrupt. */
+		ch->running = false;
+		bcm_dma40_write(ch, DMA40_CS,
+		    DMA40_CS_PROT | DMA40_CS_INT | DMA40_CS_END);
+	} else
+		bcm_dma40_write(ch, DMA40_CS,
+		    ch->cs | DMA40_CS_ACTIVE | DMA40_CS_INT);
 	mtx_unlock(&ch->sc->mtx);
 	ch->cb(ch->arg, false);
 }
@@ -207,14 +226,15 @@ bcm_dma40_dmamap_cb(void *arg, bus_dma_segment_t *segs, int nseg, int error)
 		*(bus_addr_t *)arg = segs[0].ds_addr;
 }
 
+/* Memory for a ring of this size, and the control blocks */
 static int
-bcm_dma40_alloc_ring(struct bcm_dma40_chan *ch, uint32_t period, u_int nperiods)
+bcm_dma40_alloc_ring(struct bcm_dma40_chan *ch, uint32_t size, u_int ncbs)
 {
 	bus_size_t total;
 	int error;
 
-	ch->size = period * nperiods;
-	total = ch->size + nperiods * sizeof(struct bcm_dma40_cb);
+	ch->size = size;
+	total = ch->size + ncbs * sizeof(struct bcm_dma40_cb);
 	/* With the boundary the low half of an address gives the position. */
 	error = bus_dma_tag_create(bus_get_dma_tag(ch->sc->dev), PAGE_SIZE,
 	    1UL << 32, DMA40_MAXADDR, BUS_SPACE_MAXADDR, NULL, NULL, total, 1,
@@ -277,19 +297,11 @@ bcm_dma40_fill_cbs(struct bcm_dma40_chan *ch, uint32_t spec, vm_paddr_t dst,
 	}
 }
 
-int
-bcm_dma40_alloc_cyclic(device_t dev, uint32_t spec, vm_paddr_t dst,
-    uint32_t period, u_int nperiods, bcm_dma40_cb_t *cb, void *arg,
-    struct bcm_dma40_chan **chp)
+static struct bcm_dma40_chan *
+bcm_dma40_get_chan(struct bcm_dma40_softc *sc, bcm_dma40_cb_t *cb, void *arg)
 {
-	struct bcm_dma40_softc *sc;
 	struct bcm_dma40_chan *ch;
-	int error;
 	u_int i;
-
-	sc = device_get_softc(dev);
-	KASSERT(period % sizeof(struct bcm_dma40_cb) == 0 && nperiods > 1,
-	    ("%s: bad ring %u * %u", __func__, nperiods, period));
 
 	ch = NULL;
 	mtx_lock(&sc->mtx);
@@ -301,35 +313,91 @@ bcm_dma40_alloc_cyclic(device_t dev, uint32_t spec, vm_paddr_t dst,
 		}
 	}
 	mtx_unlock(&sc->mtx);
-	if (ch == NULL)
-		return (EBUSY);
+	if (ch != NULL) {
+		ch->cb = cb;
+		ch->arg = arg;
+		ch->maxblocks = 0;
+	}
+	return (ch);
+}
 
-	ch->cb = cb;
-	ch->arg = arg;
-	ch->cs = DMA40_CS_PROT | (spec & DMA40_SPEC_QOS_MASK);
+static int
+bcm_dma40_init_chan(struct bcm_dma40_chan *ch)
+{
+	struct bcm_dma40_softc *sc;
+	int error;
 
-	error = bcm_dma40_alloc_ring(ch, period, nperiods);
-	if (error != 0)
-		goto fail;
-	bcm_dma40_fill_cbs(ch, spec, dst, period, nperiods);
-
+	sc = ch->sc;
 	mtx_lock(&sc->mtx);
 	bcm_dma40_reset(ch);
 	mtx_unlock(&sc->mtx);
 
 	ch->irq_rid = ch->num - sc->first;
-	ch->irq = bus_alloc_resource_any(dev, SYS_RES_IRQ, &ch->irq_rid,
+	ch->irq = bus_alloc_resource_any(sc->dev, SYS_RES_IRQ, &ch->irq_rid,
 	    RF_ACTIVE);
-	if (ch->irq == NULL) {
-		error = ENXIO;
-		goto fail;
-	}
-	error = bus_setup_intr(dev, ch->irq, INTR_TYPE_AV | INTR_MPSAFE, NULL,
-	    bcm_dma40_intr, ch, &ch->cookie);
-	if (error != 0) {
+	if (ch->irq == NULL)
+		return (ENXIO);
+	error = bus_setup_intr(sc->dev, ch->irq, INTR_TYPE_AV | INTR_MPSAFE,
+	    NULL, bcm_dma40_intr, ch, &ch->cookie);
+	if (error != 0)
 		ch->cookie = NULL;
+	return (error);
+}
+
+int
+bcm_dma40_alloc_cyclic(device_t dev, uint32_t spec, vm_paddr_t dst,
+    uint32_t period, u_int nperiods, bcm_dma40_cb_t *cb, void *arg,
+    struct bcm_dma40_chan **chp)
+{
+	struct bcm_dma40_chan *ch;
+	int error;
+
+	KASSERT(period % sizeof(struct bcm_dma40_cb) == 0 && nperiods > 1,
+	    ("%s: bad ring %u * %u", __func__, nperiods, period));
+
+	ch = bcm_dma40_get_chan(device_get_softc(dev), cb, arg);
+	if (ch == NULL)
+		return (EBUSY);
+	ch->cs = DMA40_CS_PROT | (spec & DMA40_SPEC_QOS_MASK);
+
+	error = bcm_dma40_alloc_ring(ch, period * nperiods, nperiods);
+	if (error != 0)
 		goto fail;
-	}
+	bcm_dma40_fill_cbs(ch, spec, dst, period, nperiods);
+	error = bcm_dma40_init_chan(ch);
+	if (error != 0)
+		goto fail;
+	*chp = ch;
+	return (0);
+
+fail:
+	bcm_dma40_free(ch);
+	return (error);
+}
+
+int
+bcm_dma40_alloc_copy(device_t dev, u_int maxblocks, bcm_dma40_cb_t *cb,
+    void *arg, struct bcm_dma40_chan **chp)
+{
+	struct bcm_dma40_chan *ch;
+	int error;
+
+	KASSERT(maxblocks != 0, ("%s: no blocks", __func__));
+
+	ch = bcm_dma40_get_chan(device_get_softc(dev), cb, arg);
+	if (ch == NULL)
+		return (EBUSY);
+	/* With the lowest priority on the bus */
+	ch->cs = DMA40_CS_PROT | DMA40_CS_WAIT_WRITES;
+	ch->maxblocks = maxblocks;
+	ch->nblocks = 0;
+
+	error = bcm_dma40_alloc_ring(ch, 0, maxblocks);
+	if (error != 0)
+		goto fail;
+	error = bcm_dma40_init_chan(ch);
+	if (error != 0)
+		goto fail;
 	*chp = ch;
 	return (0);
 
@@ -423,6 +491,75 @@ bcm_dma40_position(struct bcm_dma40_chan *ch)
 	}
 	mtx_unlock(&ch->sc->mtx);
 	return (pos);
+}
+
+void
+bcm_dma40_copy_reset(struct bcm_dma40_chan *ch)
+{
+	KASSERT(ch->maxblocks != 0 && !ch->running,
+	    ("%s: channel %u is cyclic or running", __func__, ch->num));
+	ch->nblocks = 0;
+}
+
+/* Write the control block of the last block. */
+static void
+bcm_dma40_copy_flush(struct bcm_dma40_chan *ch, bool end)
+{
+	struct bcm_dma40_cb *cb;
+
+	cb = (struct bcm_dma40_cb *)ch->ring + ch->nblocks - 1;
+	cb->ti = end ? DMA40_TI_INTEN | DMA40_TI_WAIT_RESP : 0;
+	cb->src = (uint32_t)ch->last_src;
+	cb->srci = DMA40_COPY_INFO | (ch->last_src >> 32 & 0xff);
+	cb->dst = (uint32_t)ch->last_dst;
+	cb->dsti = DMA40_COPY_INFO | (ch->last_dst >> 32 & 0xff);
+	cb->len = ch->last_len;
+	cb->next = end ? 0 :
+	    (ch->busaddr + ch->nblocks * sizeof(*cb)) >> DMA40_CB_SHIFT;
+	cb->reserved = 0;
+}
+
+bool
+bcm_dma40_copy_add(struct bcm_dma40_chan *ch, vm_paddr_t dst, vm_paddr_t src,
+    uint32_t len)
+{
+	uint32_t n;
+
+	while (len != 0) {
+		/* The upper bits of an address do not change in a block. */
+		n = MIN(len, DMA40_COPY_BLOCK);
+		n = MIN(n, (1UL << 32) - (uint32_t)src);
+		n = MIN(n, (1UL << 32) - (uint32_t)dst);
+		if (ch->nblocks != 0 && (uint32_t)src != 0 &&
+		    (uint32_t)dst != 0 &&
+		    src == ch->last_src + ch->last_len &&
+		    dst == ch->last_dst + ch->last_len &&
+		    ch->last_len < DMA40_COPY_BLOCK) {
+			n = MIN(n, DMA40_COPY_BLOCK - ch->last_len);
+			ch->last_len += n;
+		} else {
+			if (ch->nblocks == ch->maxblocks)
+				return (false);
+			if (ch->nblocks != 0)
+				bcm_dma40_copy_flush(ch, false);
+			ch->nblocks++;
+			ch->last_src = src;
+			ch->last_dst = dst;
+			ch->last_len = n;
+		}
+		src += n;
+		dst += n;
+		len -= n;
+	}
+	return (true);
+}
+
+void
+bcm_dma40_copy_start(struct bcm_dma40_chan *ch)
+{
+	KASSERT(ch->nblocks != 0, ("%s: nothing to copy", __func__));
+	bcm_dma40_copy_flush(ch, true);
+	bcm_dma40_start(ch);
 }
 
 static int

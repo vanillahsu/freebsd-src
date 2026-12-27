@@ -54,6 +54,8 @@ The driver does not access the hardware of the display.
 It copies the images to the framebuffer that the firmware has set up, and that
 .Xr vt 4
 uses for the console.
+A channel of the DMA controller does this, so that the CPUs have little work.
+If no channel is free, or after an error of the DMA, the CPU copies the images.
 This has some consequences:
 .Bl -bullet
 .It
@@ -98,7 +100,17 @@ device, in MB.
 The default is 256.
 .El
 .Sh SYSCTL VARIABLES
-.Bl -tag -width "hw.rpi_kms.copy_us"
+.Bl -tag -width "hw.rpi_kms.dma_copies"
+.It Va hw.rpi_kms.dma
+Set to 0 to copy with the CPU.
+This is also a loader tunable, and can be changed at any time.
+The default is 1.
+.It Va hw.rpi_kms.dma_copies
+Number of copies by DMA.
+Small parts of an image are always copied by the CPU.
+.It Va hw.rpi_kms.dma_errors
+Number of copies by DMA that failed.
+After the first one, DMA is not used until the module is loaded again.
 .It Va hw.rpi_kms.flips
 Number of images that were displayed.
 .It Va hw.rpi_kms.waits

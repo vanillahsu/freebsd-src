@@ -33,8 +33,9 @@
 struct bcm_dma40_chan;
 
 /*
- * Called by the interrupt thread, without locks, after each period.  With
- * error set the channel has been stopped and there are no further calls.
+ * Called by the interrupt thread, without locks, after each period, or at the
+ * end of a copy.  With error set the channel has been stopped and there are no
+ * further calls.
  */
 typedef void bcm_dma40_cb_t(void *arg, bool error);
 
@@ -46,6 +47,12 @@ typedef void bcm_dma40_cb_t(void *arg, bool error);
 int	bcm_dma40_alloc_cyclic(device_t dev, uint32_t spec, vm_paddr_t dst,
 	    uint32_t period, u_int nperiods, bcm_dma40_cb_t *cb, void *arg,
 	    struct bcm_dma40_chan **chp);
+/*
+ * Get a free channel that copies memory, up to maxblocks blocks at a time.  May
+ * sleep.
+ */
+int	bcm_dma40_alloc_copy(device_t dev, u_int maxblocks, bcm_dma40_cb_t *cb,
+	    void *arg, struct bcm_dma40_chan **chp);
 /* Waits for a running callback.  May sleep. */
 void	bcm_dma40_free(struct bcm_dma40_chan *ch);
 
@@ -59,5 +66,15 @@ void	bcm_dma40_start(struct bcm_dma40_chan *ch);
 void	bcm_dma40_stop(struct bcm_dma40_chan *ch);
 /* Offset in the ring of what is read next, 0 if the channel is stopped. */
 uint32_t bcm_dma40_position(struct bcm_dma40_chan *ch);
+
+/*
+ * A copy: reset, add all blocks, start.  The channel must not be running.  The
+ * addresses are physical, and the caches are not looked at.  Adding fails if
+ * there are too many blocks.
+ */
+void	bcm_dma40_copy_reset(struct bcm_dma40_chan *ch);
+bool	bcm_dma40_copy_add(struct bcm_dma40_chan *ch, vm_paddr_t dst,
+	    vm_paddr_t src, uint32_t len);
+void	bcm_dma40_copy_start(struct bcm_dma40_chan *ch);
 
 #endif /* !_BCM2712_DMA40_H_ */
