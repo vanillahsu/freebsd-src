@@ -55,8 +55,23 @@
 
 static struct ofw_compat_data compat_data[] = {
 	{"freebsd,spigen", true},
+	/* Placeholder of the Raspberry Pi device trees for user space */
+	{"spidev",         true},
 	{NULL,             false}
 };
+
+/*
+ * SPI10 of the Raspberry Pi 5 has a "spidev" node as well, but it connects the
+ * EEPROM with the boot loader.  Do not invite anyone to write there.
+ */
+static bool
+spigen_reserved(device_t dev)
+{
+	return (ofw_bus_is_compatible(dev, "spidev") &&
+	    ofw_bus_node_is_compatible(OF_finddevice("/"), "brcm,bcm2712") &&
+	    ofw_bus_is_compatible(device_get_parent(device_get_parent(dev)),
+	    "brcm,bcm2835-spi"));
+}
 
 #endif
 
@@ -91,7 +106,8 @@ spigen_probe(device_t dev)
 
 #ifdef FDT
 	if (ofw_bus_status_okay(dev) &&
-	    ofw_bus_search_compatible(dev, compat_data)->ocd_data)
+	    ofw_bus_search_compatible(dev, compat_data)->ocd_data &&
+	    !spigen_reserved(dev))
                 rv = BUS_PROBE_DEFAULT;
 #endif
 
