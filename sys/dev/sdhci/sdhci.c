@@ -100,6 +100,7 @@ static int sdhci_tune_slot(struct sdhci_slot *slot, bool hs400);
 static void sdhci_handle_card_present_locked(struct sdhci_slot *slot,
     bool is_present);
 static void sdhci_finish_command(struct sdhci_slot *slot);
+static void sdhci_enable_intr(struct sdhci_slot *slot);
 static void sdhci_init(struct sdhci_slot *slot);
 static void sdhci_read_block_pio(struct sdhci_slot *slot);
 static void sdhci_req_done(struct sdhci_slot *slot);
@@ -388,8 +389,13 @@ sdhci_init(struct sdhci_slot *slot)
 {
 
 	SDHCI_RESET(slot->bus, slot, SDHCI_RESET_ALL);
+	sdhci_enable_intr(slot);
+}
 
-	/* Enable interrupts. */
+static void
+sdhci_enable_intr(struct sdhci_slot *slot)
+{
+
 	slot->intmask = SDHCI_INT_BUS_POWER | SDHCI_INT_DATA_END_BIT |
 	    SDHCI_INT_DATA_CRC | SDHCI_INT_DATA_TIMEOUT | SDHCI_INT_INDEX |
 	    SDHCI_INT_END_BIT | SDHCI_INT_CRC | SDHCI_INT_TIMEOUT |
@@ -2191,6 +2197,97 @@ sdhci_start(struct sdhci_slot *slot)
 }
 #endif
 
+/*
+ * After a panic, only this CPU runs: no interrupts, callouts or other threads.
+ */
+static bool
+sdhci_dumping(void)
+{
+
+	return (dumping && SCHEDULER_STOPPED());
+}
+
+/* More than the data timeout of the controller, less than a watchdog's. */
+#define	SDHCI_DUMP_TIMEOUT	3
+
+/*
+ * Poll for the end of the current request.
+ */
+static bool
+sdhci_dump_wait(struct sdhci_slot *slot, int seconds)
+{
+	int i;
+
+	for (i = 0; slot->req != NULL && i < seconds * 100000; i++) {
+		sdhci_generic_intr(slot);
+		DELAY(10);
+	}
+	return (slot->req == NULL);
+}
+
+/*
+ * Stop the current request in the controller.
+ */
+static void
+sdhci_dump_reset(struct sdhci_slot *slot)
+{
+
+	SDHCI_RESET(slot->bus, slot, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
+	WR4(slot, SDHCI_INT_STATUS, SDHCI_INT_CMD_MASK | SDHCI_INT_DATA_MASK);
+	slot->flags &= ~PLATFORM_DATA_STARTED;
+	slot->req->cmd->error = MMC_ERR_TIMEOUT;
+}
+
+static void
+sdhci_dump_fail(struct sdhci_slot *slot)
+{
+
+	sdhci_dump_reset(slot);
+	/* A request without a command has not been started. */
+	if (slot->curcmd == NULL)
+		slot->curcmd = slot->req->cmd;
+	slot->curcmd->error = MMC_ERR_TIMEOUT;
+	sdhci_req_done(slot);
+}
+
+/*
+ * End the request that a panic has interrupted, before the dump uses the card.
+ * If the CPU which handled an interrupt of it was stopped halfway, the request
+ * never ends by itself.
+ */
+static void
+sdhci_dump_takeover(struct sdhci_slot *slot)
+{
+
+	if ((slot->intmask & ~(SDHCI_INT_CARD_INSERT | SDHCI_INT_CARD_REMOVE)) ==
+	    SDHCI_INT_DATA_AVAIL) {
+		/* In the middle of sdhci_exec_tuning().  Go on without DMA. */
+		WR2(slot, SDHCI_HOST_CONTROL2, RD2(slot, SDHCI_HOST_CONTROL2) &
+		    ~SDHCI_CTRL2_EXEC_TUNING);
+		if (slot->req != NULL)
+			sdhci_dump_fail(slot);
+		sdhci_enable_intr(slot);
+		return;
+	}
+	/* It may have been about to do this at its end. */
+	WR4(slot, SDHCI_INT_ENABLE, slot->intmask | SDHCI_INT_DMA_END |
+	    SDHCI_INT_RESPONSE);
+
+	if (sdhci_dump_wait(slot, 1))
+		return;
+
+	slot_printf(slot, "Aborting the interrupted request\n");
+	if (slot->req->stop != NULL) {
+		/* The card may still wait for data. */
+		sdhci_dump_reset(slot);
+		slot->flags |= CMD_STARTED | STOP_STARTED;
+		sdhci_start_command(slot, slot->req->stop);
+		if (sdhci_dump_wait(slot, 1))
+			return;
+	}
+	sdhci_dump_fail(slot);
+}
+
 int
 sdhci_generic_request(device_t brdev __unused, device_t reqdev,
     struct mmc_request *req)
@@ -2213,7 +2310,12 @@ sdhci_generic_request(device_t brdev __unused, device_t reqdev,
 	slot->flags = 0;
 	sdhci_start(slot);
 	SDHCI_UNLOCK(slot);
-	if (dumping) {
+	if (sdhci_dumping()) {
+		if (!sdhci_dump_wait(slot, SDHCI_DUMP_TIMEOUT)) {
+			slot_printf(slot, "Controller timeout\n");
+			sdhci_dump_fail(slot);
+		}
+	} else if (dumping) {
 		while (slot->req != NULL) {
 			sdhci_generic_intr(slot);
 			DELAY(10);
@@ -2245,12 +2347,9 @@ sdhci_generic_acquire_host(device_t brdev __unused, device_t reqdev)
 	 * If the bus is busy at dump time, it may have stopped in the middle of
 	 * a transaction.  Try to complete that transaction before continuing.
 	 */
-	if (slot->bus_busy && dumping) {
+	if (slot->bus_busy && sdhci_dumping()) {
 		SDHCI_UNLOCK(slot);
-		while (slot->req != NULL) {
-			sdhci_generic_intr(slot);
-			DELAY(10);
-		}
+		sdhci_dump_takeover(slot);
 		return (0);
 	}
 	while (slot->bus_busy)

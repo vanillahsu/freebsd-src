@@ -55,6 +55,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/conf.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/lock.h>
@@ -320,7 +321,8 @@ mmc_acquire_bus(device_t busdev, device_t dev)
 		return (err);
 	sc = device_get_softc(busdev);
 	MMC_LOCK(sc);
-	if (sc->owner)
+	/* A panic can interrupt the owner, and the dump takes the bus then. */
+	if (sc->owner != NULL && !(dumping && SCHEDULER_STOPPED()))
 		panic("mmc: host bridge didn't serialize us.");
 	sc->owner = dev;
 	MMC_UNLOCK(sc);

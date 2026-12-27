@@ -71,6 +71,7 @@
 #include <sys/slicer.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/watchdog.h>
 
 #include <geom/geom.h>
 #include <geom/geom_disk.h>
@@ -1368,6 +1369,57 @@ unpause:
 	return (block);
 }
 
+/*
+ * A panic can interrupt a transfer, and an error leaves the card anywhere.
+ * Wait until it accepts the next one, for up to about five seconds.
+ */
+static int
+mmcsd_dump_ready(struct mmcsd_softc *sc)
+{
+	struct mmc_command cmd;
+	int errors, i, repairs;
+
+	errors = repairs = 0;
+	for (i = 0; i < 5000 && errors < 5 && repairs < 5; i++) {
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.opcode = MMC_SEND_STATUS;
+		cmd.arg = (uint32_t)sc->rca << 16;
+		cmd.flags = MMC_RSP_R1 | MMC_CMD_AC;
+		if (mmc_wait_for_cmd(sc->mmcbus, sc->dev, &cmd, 0) !=
+		    MMC_ERR_NONE) {
+			errors++;
+			wdog_kern_pat(WD_LASTVAL);
+			DELAY(1000);
+			continue;
+		}
+		errors = 0;
+		switch (R1_CURRENT_STATE(cmd.resp[0])) {
+		case R1_STATE_TRAN:
+			return (0);
+		case R1_STATE_STBY:
+			memset(&cmd, 0, sizeof(cmd));
+			cmd.opcode = MMC_SELECT_CARD;
+			cmd.arg = (uint32_t)sc->rca << 16;
+			cmd.flags = MMC_RSP_R1B | MMC_CMD_AC;
+			break;
+		case R1_STATE_DATA:
+		case R1_STATE_RCV:
+			memset(&cmd, 0, sizeof(cmd));
+			cmd.opcode = MMC_STOP_TRANSMISSION;
+			cmd.flags = MMC_RSP_R1B | MMC_CMD_AC;
+			break;
+		default:
+			DELAY(1000);
+			continue;
+		}
+		repairs++;
+		(void)mmc_wait_for_cmd(sc->mmcbus, sc->dev, &cmd, 0);
+		wdog_kern_pat(WD_LASTVAL);
+	}
+	device_printf(sc->dev, "The card is not ready for the dump\n");
+	return (EIO);
+}
+
 static int
 mmcsd_dump(void *arg, void *virtual, off_t offset, size_t length)
 {
@@ -1377,7 +1429,7 @@ mmcsd_dump(void *arg, void *virtual, off_t offset, size_t length)
 	struct mmcsd_softc *sc;
 	struct mmcsd_part *part;
 	device_t dev, mmcbus;
-	int err;
+	int err, tries;
 
 	disk = arg;
 	part = disk->d_drv1;
@@ -1402,6 +1454,9 @@ mmcsd_dump(void *arg, void *virtual, off_t offset, size_t length)
 	bp.bio_cmd = BIO_WRITE;
 	end = bp.bio_pblkno + bp.bio_bcount / disk->d_sectorsize;
 	MMCBUS_ACQUIRE_BUS(mmcbus, dev);
+	/* The switch needs a card that is ready, too. */
+	if (SCHEDULER_STOPPED() && part->type != sc->part_curr)
+		(void)mmcsd_dump_ready(sc);
 	err = mmcsd_switch_part(mmcbus, dev, sc->rca, part->type);
 	if (err != MMC_ERR_NONE) {
 		if (ppsratecheck(&sc->log_time, &sc->log_count, LOG_PPS))
@@ -1409,9 +1464,23 @@ mmcsd_dump(void *arg, void *virtual, off_t offset, size_t length)
 		MMCBUS_RELEASE_BUS(mmcbus, dev);
 		return (EIO);
 	}
-	block = mmcsd_rw(part, &bp);
+	/* A dump that lacks its end is of no use, so try hard. */
+	block = bp.bio_pblkno;
+	for (tries = SCHEDULER_STOPPED() ? 4 : 1; block < end && tries > 0;
+	    tries--) {
+		if (SCHEDULER_STOPPED()) {
+			wdog_kern_pat(WD_LASTVAL);
+			if (mmcsd_dump_ready(sc) != 0)
+				continue;
+		}
+		bp.bio_data = (char *)virtual +
+		    (block - offset / disk->d_sectorsize) * disk->d_sectorsize;
+		bp.bio_pblkno = block;
+		bp.bio_bcount = (end - block) * disk->d_sectorsize;
+		block = mmcsd_rw(part, &bp);
+	}
 	MMCBUS_RELEASE_BUS(mmcbus, dev);
-	return ((end < block) ? EIO : 0);
+	return ((block < end) ? EIO : 0);
 }
 
 static void
