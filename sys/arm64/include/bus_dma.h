@@ -7,6 +7,8 @@
 
 #include <machine/bus_dma_impl.h>
 
+void bus_dma_tag_set_offset(bus_dma_tag_t dmat, bus_addr_t offset);
+
 /*
  * Is DMA address 1:1 mapping of physical address
  */

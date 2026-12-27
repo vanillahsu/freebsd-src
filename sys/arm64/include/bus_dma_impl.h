@@ -42,6 +42,7 @@ struct bus_dma_tag_common {
 	bus_dma_lock_t	 *lockfunc;
 	void		 *lockfuncarg;
 	int		  domain;
+	bus_addr_t	  offset;	/* Bus address of physical address 0 */
 };
 
 struct bus_dma_impl {

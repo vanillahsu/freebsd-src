@@ -96,6 +96,18 @@ common_bus_dma_tag_create(struct bus_dma_tag_common *parent,
 	/* Take into account any restrictions imposed by our parent tag */
 	if (parent != NULL) {
 		common->impl = parent->impl;
+		common->offset = parent->offset;
+		if (common->offset != 0) {
+			/*
+			 * The caller specifies the limit as seen by the
+			 * device, while tags hold physical addresses.
+			 */
+			if (common->lowaddr < common->offset) {
+				free(newtag, M_DEVBUF);
+				return (EINVAL);
+			}
+			common->lowaddr -= common->offset;
+		}
 		common->lowaddr = MIN(parent->lowaddr, common->lowaddr);
 		common->highaddr = MAX(parent->highaddr, common->highaddr);
 		common->alignment = MAX(parent->alignment, common->alignment);
@@ -156,7 +168,12 @@ bus_dma_template_clone(bus_dma_template_t *t, bus_dma_tag_t dmat)
 
 	t->alignment = common->alignment;
 	t->boundary = common->boundary;
+	/* The limit of a tag that has none must not wrap around. */
 	t->lowaddr = common->lowaddr;
+	if (t->lowaddr <= BUS_SPACE_MAXADDR - common->offset)
+		t->lowaddr += common->offset;
+	else
+		t->lowaddr = BUS_SPACE_MAXADDR;
 	t->highaddr = common->highaddr;
 	t->maxsize = common->maxsize;
 	t->nsegments = common->nsegments;
@@ -173,6 +190,21 @@ bus_dma_tag_destroy(bus_dma_tag_t dmat)
 
 	tc = (struct bus_dma_tag_common *)dmat;
 	return (tc->impl->tag_destroy(dmat));
+}
+
+/*
+ * Set the constant difference between bus and physical addresses for a bus
+ * that doesn't see system memory identity mapped.  Has to be called before
+ * the tag is used to load a map or to derive other tags from it, these inherit
+ * the offset.
+ */
+void
+bus_dma_tag_set_offset(bus_dma_tag_t dmat, bus_addr_t offset)
+{
+	struct bus_dma_tag_common *tc;
+
+	tc = (struct bus_dma_tag_common *)dmat;
+	tc->offset = offset;
 }
 
 int

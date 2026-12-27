@@ -375,6 +375,9 @@ static bool
 bounce_bus_dma_id_mapped(bus_dma_tag_t dmat, vm_paddr_t buf, bus_size_t buflen)
 {
 
+	/* Callers use the physical address as the bus address. */
+	if (dmat->common.offset != 0)
+		return (false);
 	if (!might_bounce(dmat, NULL, buf, buflen))
 		return (true);
 	return (!_bus_dmamap_pagesneeded(dmat, NULL, buf, buflen, NULL));
@@ -777,7 +780,8 @@ bounce_bus_dmamap_load_phys(bus_dma_tag_t dmat, bus_dmamap_t map,
 		    BF_COHERENT && !in_realm(),
 		    ("%s: invalid NULL map for tag %p", __func__, dmat));
 		map = &nobounce_dmamap;
-		if (!_bus_dmamap_addsegs(dmat, map, buf, buflen, segs, segp)) {
+		if (!_bus_dmamap_addsegs(dmat, map, buf + dmat->common.offset,
+		    buflen, segs, segp)) {
 			bus_dmamap_unload(dmat, map);
 			return (EFBIG); /* XXX better return value here? */
 		}
@@ -832,8 +836,8 @@ bounce_bus_dmamap_load_phys(bus_dma_tag_t dmat, bus_dmamap_t map,
 			} else
 				sl->datacount += sgsize;
 		}
-		if (!_bus_dmamap_addsegs(dmat, map, curaddr, sgsize, segs,
-		    segp))
+		if (!_bus_dmamap_addsegs(dmat, map,
+		    curaddr + dmat->common.offset, sgsize, segs, segp))
 			break;
 		buf += sgsize;
 		buflen -= sgsize;
@@ -959,8 +963,8 @@ bounce_bus_dmamap_load_buffer(bus_dma_tag_t dmat, bus_dmamap_t map, void *buf,
 			} else
 				sl->datacount += sgsize;
 		}
-		if (!_bus_dmamap_addsegs(dmat, map, curaddr, sgsize, segs,
-		    segp))
+		if (!_bus_dmamap_addsegs(dmat, map,
+		    curaddr + dmat->common.offset, sgsize, segs, segp))
 			break;
 		vaddr += sgsize;
 		buflen -= MIN(sgsize, buflen); /* avoid underflow */
