@@ -307,10 +307,11 @@ ng_btsocket_l2cap_node_connect(hook_p hook)
 	NG_HOOK_SET_PRIVATE(hook, NULL);
 	NG_HOOK_REF(hook); /* Keep extra reference to the hook */
 
-#if 0
-	NG_HOOK_FORCE_QUEUE(NG_HOOK_PEER(hook));
+	/*
+	 * Queue everything for this node. Otherwise a packet that is delivered
+	 * directly can overtake one that netgraph has queued before.
+	 */
 	NG_HOOK_FORCE_QUEUE(hook);
-#endif
 
 	return (0);
 } /* ng_btsocket_l2cap_node_connect */

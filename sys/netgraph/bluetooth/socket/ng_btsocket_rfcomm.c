@@ -155,6 +155,8 @@ static int ng_btsocket_rfcomm_receive_rls
 	(ng_btsocket_rfcomm_session_p s, struct mbuf *m0);
 static int ng_btsocket_rfcomm_receive_pn
 	(ng_btsocket_rfcomm_session_p s, struct mbuf *m0);
+static int ng_btsocket_rfcomm_first_credits
+	(ng_btsocket_rfcomm_pcb_p pcb);
 static void ng_btsocket_rfcomm_set_pn
 	(ng_btsocket_rfcomm_pcb_p pcb, u_int8_t cr, u_int8_t flow_control, 
 	 u_int8_t credits, u_int16_t mtu);
@@ -938,6 +940,29 @@ ng_btsocket_rfcomm_peeraddr(struct socket *so, struct sockaddr *sa)
 }
 
 /*
+ * The application has read data. Let the task return credits, if remote side
+ * is running out of them.
+ */
+
+int
+ng_btsocket_rfcomm_rcvd(struct socket *so, int flags __unused)
+{
+	ng_btsocket_rfcomm_pcb_p	pcb = so2rfcomm_pcb(so);
+	int				wakeup;
+
+	if (pcb == NULL)
+		return (EINVAL);
+
+	mtx_lock(&pcb->pcb_mtx);
+	wakeup = pcb->state == NG_BTSOCKET_RFCOMM_DLC_CONNECTED &&
+	    (pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) != 0 &&
+	    pcb->rx_cred <= RFCOMM_MAX_CREDITS / 2;
+	mtx_unlock(&pcb->pcb_mtx);
+
+	return (wakeup ? ng_btsocket_rfcomm_task_wakeup() : 0);
+} /* ng_btsocket_rfcomm_rcvd */
+
+/*
  * Send data to socket
  */
 
@@ -1048,12 +1073,18 @@ ng_btsocket_rfcomm_sessions_task(void *ctx, int pending)
 				panic("%s: DLC list is not empty\n", __func__);
 
 			/* Close L2CAP socket */
-			SOCKBUF_LOCK(&s->l2so->so_rcv);
-			soupcall_clear(s->l2so, SO_RCV);
-			SOCKBUF_UNLOCK(&s->l2so->so_rcv);
-			SOCKBUF_LOCK(&s->l2so->so_snd);
-			soupcall_clear(s->l2so, SO_SND);
-			SOCKBUF_UNLOCK(&s->l2so->so_snd);
+			if (SOLISTENING(s->l2so)) {
+				SOLISTEN_LOCK(s->l2so);
+				solisten_upcall_set(s->l2so, NULL, NULL);
+				SOLISTEN_UNLOCK(s->l2so);
+			} else {
+				SOCKBUF_LOCK(&s->l2so->so_rcv);
+				soupcall_clear(s->l2so, SO_RCV);
+				SOCKBUF_UNLOCK(&s->l2so->so_rcv);
+				SOCKBUF_LOCK(&s->l2so->so_snd);
+				soupcall_clear(s->l2so, SO_SND);
+				SOCKBUF_UNLOCK(&s->l2so->so_snd);
+			}
 			soclose(s->l2so);
 
 			mtx_unlock(&s->session_mtx);
@@ -1079,7 +1110,9 @@ ng_btsocket_rfcomm_session_task(ng_btsocket_rfcomm_session_p s)
 {
 	mtx_assert(&s->session_mtx, MA_OWNED);
 
-	if (s->l2so->so_rcv.sb_state & SBS_CANTRCVMORE) {
+	/* The buffers of a listening socket overlap its accept queues. */
+	if (s->state != NG_BTSOCKET_RFCOMM_SESSION_LISTENING &&
+	    (s->l2so->so_rcv.sb_state & SBS_CANTRCVMORE)) {
 		NG_BTSOCKET_RFCOMM_INFO(
 "%s: L2CAP connection has been terminated, so=%p, so_state=%#x, so_count=%d, " \
 "state=%d, flags=%#x\n", __func__, s->l2so, s->l2so->so_state, 
@@ -1344,6 +1377,11 @@ ng_btsocket_rfcomm_session_create(ng_btsocket_rfcomm_session_p *sp,
 		error = solisten(s->l2so, 10, td);
 		if (error != 0)
 			goto bad;
+
+		/* solisten() has dropped the upcalls set above */
+		SOLISTEN_LOCK(s->l2so);
+		solisten_upcall_set(s->l2so, ng_btsocket_rfcomm_upcall, NULL);
+		SOLISTEN_UNLOCK(s->l2so);
 	} else {
 		s->flags = NG_BTSOCKET_RFCOMM_SESSION_INITIATOR;
 		s->state = NG_BTSOCKET_RFCOMM_SESSION_CONNECTING;
@@ -1452,6 +1490,9 @@ ng_btsocket_rfcomm_session_accept(ng_btsocket_rfcomm_session_p s0)
 					sizeof(struct rfcomm_frame_hdr) - 1 - 1;
 
 			mtx_unlock(&s->session_mtx);
+
+			/* Data may have arrived before the upcalls were set */
+			ng_btsocket_rfcomm_task_wakeup();
 		} else {
 			NG_BTSOCKET_RFCOMM_ALERT(
 "%s: Failed to create new RFCOMM session, error=%d\n", __func__, error);
@@ -1538,12 +1579,12 @@ ng_btsocket_rfcomm_session_receive(ng_btsocket_rfcomm_session_p s)
 {
 	struct mbuf	*m = NULL;
 	struct uio	 uio;
-	int		 more, flags, error;
+	int		 flags, error;
 
 	mtx_assert(&s->session_mtx, MA_OWNED);
 
-	/* Can we read from the L2CAP socket? */
-	if (!soreadable(s->l2so))
+	/* Can we read from the L2CAP socket? An empty packet has no bytes. */
+	if (!soreadable(s->l2so) && s->l2so->so_rcv.sb_mb == NULL)
 		return (0);
 
 	/* First check for error on L2CAP socket */
@@ -1558,14 +1599,14 @@ ng_btsocket_rfcomm_session_receive(ng_btsocket_rfcomm_session_p s)
 	}
 
 	/*
-	 * Read all packets from the L2CAP socket. 
-	 * XXX FIXME/VERIFY is that correct? For now use m->m_nextpkt as
-	 * indication that there is more packets on the socket's buffer.
+	 * Read all packets from the L2CAP socket. There may be no other upcall
+	 * for the packets that are already there, and soreceive() does not tell
+	 * if there are more (it clears m_nextpkt), so read until it is empty.
 	 * Also what should we use in uio.uio_resid?
 	 * May be s->mtu + sizeof(struct rfcomm_frame_hdr) + 1 + 1?
 	 */
 
-	for (more = 1; more; ) {
+	while (s->state != NG_BTSOCKET_RFCOMM_SESSION_CLOSED) {
 		/* Try to get next packet from socket */
 		bzero(&uio, sizeof(uio));
 /*		uio.uio_td = NULL; */
@@ -1576,8 +1617,9 @@ ng_btsocket_rfcomm_session_receive(ng_btsocket_rfcomm_session_p s)
 		error = soreceive(s->l2so, NULL, &uio, &m,
 		    (struct mbuf **) NULL, &flags);
 		if (error != 0) {
+			NG_FREE_M(m); /* checks for != NULL */
 			if (error == EWOULDBLOCK)
-				return (0); /* XXX can happen? */
+				return (0); /* no more packets */
 
 			NG_BTSOCKET_RFCOMM_ERR(
 "%s: Could not receive data from L2CAP socket, error=%d\n", __func__, error);
@@ -1585,8 +1627,11 @@ ng_btsocket_rfcomm_session_receive(ng_btsocket_rfcomm_session_p s)
 			return (error);
 		}
 
-		more = (m->m_nextpkt != NULL);
-		m->m_nextpkt = NULL;
+		if (m == NULL)
+			return (0); /* end of file */
+
+		/* soreceive() puts the next packet behind an empty one */
+		m_fixhdr(m);
 
 		ng_btsocket_rfcomm_receive_frame(s, m);
 	}
@@ -1735,6 +1780,10 @@ ng_btsocket_rfcomm_session_process_pcb(ng_btsocket_rfcomm_session_p s)
 			error = ng_btsocket_rfcomm_pcb_send(pcb, ALOT);
 			if (error != 0)
 				ng_btsocket_rfcomm_pcb_kill(pcb, error);
+			else if ((pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) &&
+			    pcb->rx_cred <= RFCOMM_MAX_CREDITS / 2)
+				/* The application may have made room */
+				ng_btsocket_rfcomm_send_credits(pcb);
 			break;
 
 		/*
@@ -1806,7 +1855,6 @@ ng_btsocket_rfcomm_session_by_addr(bdaddr_p src, bdaddr_p dst)
 
 /*
  * Process incoming RFCOMM frame. Caller must hold s->session_mtx.
- * XXX FIXME check frame length
  */
 
 static int
@@ -1820,6 +1868,15 @@ ng_btsocket_rfcomm_receive_frame(ng_btsocket_rfcomm_session_p s,
 	int			 error = 0;
 
 	mtx_assert(&s->session_mtx, MA_OWNED);
+
+	/* Must have at least the header and the FCS */
+	if (m0->m_pkthdr.len < sizeof(*hdr) + 1) {
+		NG_BTSOCKET_RFCOMM_ERR(
+"%s: Invalid RFCOMM packet. Too short, len=%d\n", __func__, m0->m_pkthdr.len);
+		NG_FREE_M(m0);
+
+		return (EINVAL);
+	}
 
 	/* Pullup as much as we can into first mbuf (for direct access) */
 	length = min(m0->m_pkthdr.len, MHLEN);
@@ -1856,9 +1913,13 @@ ng_btsocket_rfcomm_receive_frame(ng_btsocket_rfcomm_session_p s,
 
 	for (m = m0; m->m_next != NULL; m = m->m_next)
 		;
-	if (m->m_len <= 0)
-		panic("%s: Empty mbuf at the end of the chain, len=%d\n",
-			__func__, m->m_len);
+	if (m->m_len <= 0) {
+		NG_BTSOCKET_RFCOMM_ERR(
+"%s: Invalid RFCOMM packet. No FCS\n", __func__);
+		NG_FREE_M(m0);
+
+		return (EINVAL);
+	}
 
 	/*
 	 * Check FCS. We only need to calculate FCS on first 2 or 3 bytes
@@ -2295,19 +2356,9 @@ ng_btsocket_rfcomm_receive_uih(ng_btsocket_rfcomm_session_p s, int dlci,
 		goto drop1;
 	}
 
-	/* Check dlci flow control */
-	if (((pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) && pcb->rx_cred <= 0) ||
-	     (pcb->lmodem & RFCOMM_MODEM_FC)) {
-		NG_BTSOCKET_RFCOMM_ERR(
-"%s: Got UIH for dlci=%d with asserted flow control, state=%d, " \
-"flags=%#x, rx_cred=%d, lmodem=%#x\n",
-			__func__, dlci, pcb->state, pcb->flags,
-			pcb->rx_cred, pcb->lmodem);
-		goto drop1;
-	}
-
 	/* Did we get any credits? */
-	if ((pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) && pf) {
+	if ((pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) && pf &&
+	    m0->m_pkthdr.len > 0) {
 		NG_BTSOCKET_RFCOMM_INFO(
 "%s: Got %d more credits for dlci=%d, state=%d, flags=%#x, " \
 "rx_cred=%d, tx_cred=%d\n",
@@ -2321,19 +2372,23 @@ ng_btsocket_rfcomm_receive_uih(ng_btsocket_rfcomm_session_p s, int dlci,
 		ng_btsocket_rfcomm_pcb_send(pcb, ALOT);
 	} 
 
+	/* Check dlci flow control, a frame without data needs no credit */
+	if (m0->m_pkthdr.len > 0 &&
+	    (((pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) && pcb->rx_cred <= 0) ||
+	     (pcb->lmodem & RFCOMM_MODEM_FC))) {
+		NG_BTSOCKET_RFCOMM_ERR(
+"%s: Got UIH for dlci=%d with asserted flow control, state=%d, " \
+"flags=%#x, rx_cred=%d, lmodem=%#x\n",
+			__func__, dlci, pcb->state, pcb->flags,
+			pcb->rx_cred, pcb->lmodem);
+		goto drop1;
+	}
+
 	/* OK the of the rest of the mbuf is the data */
 	if (m0->m_pkthdr.len > 0) {
 		/* If we are using credit flow control decrease rx_cred here */
-		if (pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) {
-			/* Give remote peer more credits (if needed) */
-			if (-- pcb->rx_cred <= RFCOMM_MAX_CREDITS / 2)
-				ng_btsocket_rfcomm_send_credits(pcb);
-			else
-				NG_BTSOCKET_RFCOMM_INFO(
-"%s: Remote side still has credits, dlci=%d, state=%d, flags=%#x, " \
-"rx_cred=%d, tx_cred=%d\n",		__func__, dlci, pcb->state, pcb->flags,
-					pcb->rx_cred, pcb->tx_cred);
-		}
+		if (pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC)
+			pcb->rx_cred --;
 		
 		/* Check packet against mtu on dlci */
 		if (m0->m_pkthdr.len > pcb->mtu) {
@@ -2364,6 +2419,14 @@ ng_btsocket_rfcomm_receive_uih(ng_btsocket_rfcomm_session_p s, int dlci,
 
 			sorwakeup(pcb->so);
 		}
+
+		/*
+		 * Give remote peer more credits (if needed). Only now, so that
+		 * the room taken by this packet is not offered once more.
+		 */
+		if ((pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) &&
+		    pcb->rx_cred <= RFCOMM_MAX_CREDITS / 2)
+			ng_btsocket_rfcomm_send_credits(pcb);
 	}
 drop1:
 	mtx_unlock(&pcb->pcb_mtx);
@@ -2402,7 +2465,7 @@ static int
 ng_btsocket_rfcomm_receive_mcc(ng_btsocket_rfcomm_session_p s, struct mbuf *m0)
 {
 	struct rfcomm_mcc_hdr	*hdr = NULL;
-	u_int8_t		 cr, type, length;
+	u_int8_t		 cr, type, length, minlen;
 
 	mtx_assert(&s->session_mtx, MA_OWNED);
 
@@ -2422,6 +2485,42 @@ ng_btsocket_rfcomm_receive_mcc(ng_btsocket_rfcomm_session_p s, struct mbuf *m0)
 		NG_BTSOCKET_RFCOMM_ERR(
 "%s: Invalid MCC frame length=%d, len=%d\n",
 			__func__, length, m0->m_pkthdr.len);
+		NG_FREE_M(m0);
+
+		return (EMSGSIZE);
+	}
+
+	/* Check that the parameters are there */
+	switch (type) {
+	case RFCOMM_MCC_MSC:
+		minlen = sizeof(struct rfcomm_mcc_msc);
+		break;
+
+	case RFCOMM_MCC_RPN:
+		/* Either only the dlci or everything */
+		minlen = (length == 1)? 1 : sizeof(struct rfcomm_mcc_rpn);
+		break;
+
+	case RFCOMM_MCC_RLS:
+		minlen = sizeof(struct rfcomm_mcc_rls);
+		break;
+
+	case RFCOMM_MCC_PN:
+		minlen = sizeof(struct rfcomm_mcc_pn);
+		break;
+
+	case RFCOMM_MCC_NSC:
+		minlen = 1;
+		break;
+
+	default:
+		minlen = 0;
+		break;
+	}
+
+	if (length < minlen) {
+		NG_BTSOCKET_RFCOMM_ERR(
+"%s: MCC type=%#x is too short, length=%d\n", __func__, type, length);
 		NG_FREE_M(m0);
 
 		return (EMSGSIZE);
@@ -2809,18 +2908,25 @@ ng_btsocket_rfcomm_receive_pn(ng_btsocket_rfcomm_session_p s, struct mbuf *m0)
 		mtx_lock(&pcb->pcb_mtx);
 
 		if (RFCOMM_CR(hdr->type)) {
-			/* PN Request */
-			ng_btsocket_rfcomm_set_pn(pcb, 1, pn->flow_control,
-				pn->credits, pn->mtu);
+			/*
+			 * PN Request. The parameters of an open DLC stay as
+			 * they are, see ng_btsocket_rfcomm_set_pn().
+			 */
+			if (pcb->state != NG_BTSOCKET_RFCOMM_DLC_CONNECTED)
+				ng_btsocket_rfcomm_set_pn(pcb, 1,
+					pn->flow_control, pn->credits, pn->mtu);
 
-			if (pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) {
+			if (pcb->state != NG_BTSOCKET_RFCOMM_DLC_CONNECTED &&
+			    (pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC)) {
 				pn->flow_control = 0xe0;
-				pn->credits = RFCOMM_DEFAULT_CREDITS;
+				pn->credits =
+				    ng_btsocket_rfcomm_first_credits(pcb);
 			} else {
 				pn->flow_control = 0;
 				pn->credits = 0;
 			}
 
+			pn->mtu = htole16(pcb->mtu);
 			hdr->type = RFCOMM_MKMCC_TYPE(0, RFCOMM_MCC_PN);
 			error = ng_btsocket_rfcomm_send_uih(s, 
 					RFCOMM_MKADDRESS(INITIATOR(s), 0),
@@ -2857,12 +2963,14 @@ ng_btsocket_rfcomm_receive_pn(ng_btsocket_rfcomm_session_p s, struct mbuf *m0)
 
 			if (pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) {
 				pn->flow_control = 0xe0;
-				pn->credits = RFCOMM_DEFAULT_CREDITS;
+				pn->credits =
+				    ng_btsocket_rfcomm_first_credits(pcb);
 			} else {
 				pn->flow_control = 0;
 				pn->credits = 0;
 			}
 
+			pn->mtu = htole16(pcb->mtu);
 			hdr->type = RFCOMM_MKMCC_TYPE(0, RFCOMM_MCC_PN);
 			error = ng_btsocket_rfcomm_send_uih(s, 
 					RFCOMM_MKADDRESS(INITIATOR(s), 0),
@@ -2916,7 +3024,12 @@ ng_btsocket_rfcomm_set_pn(ng_btsocket_rfcomm_pcb_p pcb, u_int8_t cr,
 {
 	mtx_assert(&pcb->pcb_mtx, MA_OWNED);
 
-	pcb->mtu = le16toh(mtu);
+	/*
+	 * L2CAP refuses frames that are larger than the MTU of the session, and
+	 * a frame that never fits in the receive buffer would stall the DLC.
+	 */
+	pcb->mtu = lmin(lmin(le16toh(mtu), pcb->session->mtu),
+	    pcb->so->so_rcv.sb_hiwat);
 
 	if (cr) {
 		if (flow_control == 0xf0) {
@@ -3141,12 +3254,13 @@ ng_btsocket_rfcomm_send_pn(ng_btsocket_rfcomm_pcb_p pcb)
 
 	pn->priority = (pcb->dlci < 56)? (((pcb->dlci >> 3) << 3) + 7) : 61;
 	pn->ack_timer = 0;
+	pcb->mtu = lmin(pcb->mtu, pcb->so->so_rcv.sb_hiwat);
 	pn->mtu = htole16(pcb->mtu);
 	pn->max_retrans = 0;
 
 	if (pcb->flags & NG_BTSOCKET_RFCOMM_DLC_CFC) {
 		pn->flow_control = 0xf0;
-		pn->credits = pcb->rx_cred;
+		pn->credits = ng_btsocket_rfcomm_first_credits(pcb);
 	} else {
 		pn->flow_control = 0;
 		pn->credits = 0;
@@ -3162,14 +3276,30 @@ ng_btsocket_rfcomm_send_pn(ng_btsocket_rfcomm_pcb_p pcb)
 } /* ng_btsocket_rfcomm_send_pn */
 
 /*
+ * Credits to give in the PN command: no more than fit in the receive buffer
+ */
+
+static int
+ng_btsocket_rfcomm_first_credits(ng_btsocket_rfcomm_pcb_p pcb)
+{
+	mtx_assert(&pcb->pcb_mtx, MA_OWNED);
+
+	pcb->rx_cred = 0;
+	if (pcb->mtu != 0)
+		pcb->rx_cred = lmax(0, lmin(sbspace(&pcb->so->so_rcv) /
+		    pcb->mtu, RFCOMM_DEFAULT_CREDITS));
+
+	return (pcb->rx_cred);
+} /* ng_btsocket_rfcomm_first_credits */
+
+/*
  * Calculate and send credits based on available space in receive buffer
  */
 
 static int
 ng_btsocket_rfcomm_send_credits(ng_btsocket_rfcomm_pcb_p pcb)
 {
-	int		error = 0;
-	u_int8_t	credits;
+	int		error = 0, credits;
 
 	mtx_assert(&pcb->pcb_mtx, MA_OWNED);
 	mtx_assert(&pcb->session->session_mtx, MA_OWNED);
@@ -3180,11 +3310,12 @@ ng_btsocket_rfcomm_send_credits(ng_btsocket_rfcomm_pcb_p pcb)
 		__func__, pcb->dlci, pcb->state, pcb->flags, pcb->mtu,
 		sbspace(&pcb->so->so_rcv), pcb->tx_cred, pcb->rx_cred);
 
-	credits = sbspace(&pcb->so->so_rcv) / pcb->mtu;
+	/* Leave out the room for which remote side already has credits */
+	credits = 0;
+	if (pcb->mtu != 0)
+		credits = lmin(sbspace(&pcb->so->so_rcv) / pcb->mtu,
+		    RFCOMM_MAX_CREDITS) - pcb->rx_cred;
 	if (credits > 0) {
-		if (pcb->rx_cred + credits > RFCOMM_MAX_CREDITS)
-			credits = RFCOMM_MAX_CREDITS - pcb->rx_cred;
-
 		error = ng_btsocket_rfcomm_send_uih(
 				pcb->session,
 				RFCOMM_MKADDRESS(INITIATOR(pcb->session),

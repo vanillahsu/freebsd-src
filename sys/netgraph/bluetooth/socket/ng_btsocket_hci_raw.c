@@ -236,6 +236,9 @@ ng_btsocket_hci_raw_node_newhook(node_p node, hook_p hook, char const *name)
 static int
 ng_btsocket_hci_raw_node_connect(hook_p hook)
 {
+	/* Keep the packets in order, see ng_btsocket_l2cap_node_connect() */
+	NG_HOOK_FORCE_QUEUE(hook);
+
 	return (0);
 } /* ng_btsocket_hci_raw_node_connect */
 

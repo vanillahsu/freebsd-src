@@ -644,10 +644,10 @@ le_read_buffer_size(int s, int argc, char *argv[])
 static int
 le_scan(int s, int argc, char *argv[])
 {
-	int n, bufsize, scancount, numscans;
+	int n, bufsize, error, scancount, numscans;
 	bool verbose;
 	uint8_t active = 0;
-	char ch;
+	int ch;
 
 	char			 b[512];
 	ng_hci_event_pkt_t	*e = (ng_hci_event_pkt_t *) b;
@@ -716,17 +716,19 @@ le_scan(int s, int argc, char *argv[])
 		return (FAILED);
 	}
 
+	error = 0;
 	scancount = 0;
 	while (scancount < numscans) {
 		/* wait for scan events */
 		bufsize = sizeof(b);
 		if (hci_recv(s, b, &bufsize) == ERROR) {
-			return (ERROR);
+			error = errno;
+			break;
 		}
 
 		if (bufsize < sizeof(*e)) {
-			errno = EIO;
-			return (ERROR);
+			error = EIO;
+			break;
 		}
 		scancount++;
 		if (e->event == NG_HCI_EVENT_LE) {
@@ -735,16 +737,24 @@ le_scan(int s, int argc, char *argv[])
 		}
 	}
 
-	fprintf(stdout, "Scan complete\n");
+	if (error == 0)
+		fprintf(stdout, "Scan complete\n");
 
-	/* Disable scanning */
+	/* Disable scanning, also after an error */
 	n = sizeof(scan_enable_rp);
 	scan_enable_cp.le_scan_enable = 0;
 	if (hci_request(s, NG_HCI_OPCODE(NG_HCI_OGF_LE,
 		NG_HCI_OCF_LE_SET_SCAN_ENABLE), 
 		(void *)&scan_enable_cp, sizeof(scan_enable_cp),
-		(void *)&scan_enable_rp, &n) == ERROR)
+		(void *)&scan_enable_rp, &n) == ERROR) {
+		if (error != 0)
+			errno = error;
 		return (ERROR);
+	}
+	if (error != 0) {
+		errno = error;
+		return (ERROR);
+	}
 			
 	if (scan_enable_rp.status != 0x00) {
 		fprintf(stdout, "LE_Scan_Enable disable failed. Status: %s [%#02x]\n", 
@@ -842,7 +852,7 @@ le_add_device_to_white_list(int s, int argc, char *argv[])
 	ng_hci_le_add_device_to_white_list_cp cp;
 	ng_hci_le_add_device_to_white_list_rp rp;
 	int n;
-	char ch;
+	int ch;
 	optreset = 1;
 	optind = 0;
 	bool addr_set = false;
@@ -901,7 +911,7 @@ le_remove_device_from_white_list(int s, int argc, char *argv[])
 	ng_hci_le_remove_device_from_white_list_cp cp;
 	ng_hci_le_remove_device_from_white_list_rp rp;
 	int n;
-	char ch;
+	int ch;
 	optreset = 1;
 	optind = 0;
 	bool addr_set = false;
@@ -939,7 +949,7 @@ le_remove_device_from_white_list(int s, int argc, char *argv[])
 		return (USAGE);
 
 	if (hci_request(s, NG_HCI_OPCODE(NG_HCI_OGF_LE,
-		NG_HCI_OCF_LE_ADD_DEVICE_TO_WHITE_LIST), 
+		NG_HCI_OCF_LE_REMOVE_DEVICE_FROM_WHITE_LIST),
 		(void *)&cp, sizeof(cp), (void *)&rp, &n) == ERROR)
 		return (ERROR);
 			
@@ -963,7 +973,7 @@ le_connect(int s, int argc, char *argv[])
 	ng_hci_event_pkt_t	*e = (ng_hci_event_pkt_t *) b;
 
 	int n, scancount, bufsize;
-	char ch;
+	int ch;
 	bool addr_set = false;
 	bool verbose = false;
 

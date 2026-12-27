@@ -272,10 +272,8 @@ ng_btsocket_sco_node_connect(hook_p hook)
 	NG_HOOK_SET_PRIVATE(hook, NULL);
 	NG_HOOK_REF(hook); /* Keep extra reference to the hook */
 
-#if 0
-	NG_HOOK_FORCE_QUEUE(NG_HOOK_PEER(hook));
+	/* Keep the packets in order, see ng_btsocket_l2cap_node_connect() */
 	NG_HOOK_FORCE_QUEUE(hook);
-#endif
 
 	return (0);
 } /* ng_btsocket_sco_node_connect */

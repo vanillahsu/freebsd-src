@@ -969,7 +969,8 @@ encryption_change(ng_hci_unit_p unit, struct mbuf *event)
 			__func__, NG_NODE_NAME(unit->node), ep->status);
 
 	/*Anyway, propagete encryption status to upper layer*/
-	ng_hci_lp_enc_change(con, con->encryption_mode);
+	if (con != NULL)
+		ng_hci_lp_enc_change(con, con->encryption_mode);
 
 	NG_FREE_M(event);
 
