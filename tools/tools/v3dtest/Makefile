@@ -1,6 +1,6 @@
 # Tests of the device nodes of v3d(4), only for arm64
 
-PROGS=	v3dtest drmtest drmjob
+PROGS=	v3dtest drmtest drmjob kmstest
 MAN=
 CFLAGS+= -I${SRCTOP}/sys
 

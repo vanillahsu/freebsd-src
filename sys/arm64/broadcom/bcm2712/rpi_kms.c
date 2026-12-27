@@ -1,0 +1,1869 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+
+/*
+ * A minimal DRM display device (KMS) on the framebuffer that the firmware has
+ * set up for the console.
+ *
+ * There is one display with one mode, which cannot be changed.  Programs, and
+ * v3d(4) on their behalf, draw into buffers in the memory.  A kernel process
+ * copies the current one to the framebuffer at a rate of 60 Hz, which is not
+ * related to the real refresh, so that images may tear.  Like with other
+ * drivers that copy, programs that draw into the current buffer have to tell
+ * about it (DIRTYFB).
+ *
+ * No hardware is accessed except for the memory of the framebuffer.  The
+ * console does not draw while a program uses the display.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/conf.h>
+#include <sys/event.h>
+#include <sys/fbio.h>
+#include <sys/fcntl.h>
+#include <sys/filio.h>
+#include <sys/kernel.h>
+#include <sys/kthread.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/module.h>
+#include <sys/mutex.h>
+#include <sys/poll.h>
+#include <sys/proc.h>
+#include <sys/queue.h>
+#include <sys/rwlock.h>
+#include <sys/selinfo.h>
+#include <sys/sx.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+
+#include <vm/vm.h>
+#include <vm/pmap.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
+
+#include <machine/atomic.h>
+
+#include <dev/vt/vt.h>
+
+#include <arm64/broadcom/bcm2712/rpi_kms_drm.h>
+#include <arm64/broadcom/bcm2712/v3d_dmabuf.h>
+#include <arm64/broadcom/bcm2712/v3d_drm.h>
+#include <arm64/broadcom/bcm2712/v3d_sync.h>
+
+/* Card 0 would get the sysctls of the first render node, see v3d(4). */
+#define	KMS_MINOR		1
+#define	KMS_RATE		60	/* Hz */
+#define	KMS_PERIOD		(SBT_1S / KMS_RATE)
+#define	KMS_MAX_SIZE		8192	/* Pixels of a line, and lines */
+#define	KMS_MAX_EVENTS		128	/* For each open file */
+#define	KMS_MAX_FBS		1024	/* For each open file */
+#define	KMS_MAX_HANDLES		4096	/* For each open file */
+#define	KMS_PITCH_ALIGN		64
+#define	KMS_BYTES		4	/* Of a pixel */
+
+/* The names of all objects */
+enum kms_id {
+	KMS_ID_CRTC = 1,
+	KMS_ID_ENCODER,
+	KMS_ID_CONNECTOR,
+	KMS_ID_PLANE,
+	KMS_ID_PROP_TYPE,
+	KMS_ID_PROP_DPMS,
+	KMS_ID_FIRST_FB = 64
+};
+
+static const struct kms_prop_enum kms_plane_types[] = {
+	{ 0, "Overlay" },
+	{ 1, "Primary" },
+	{ 2, "Cursor" },
+};
+#define	KMS_PLANE_PRIMARY	1
+
+static const struct kms_prop_enum kms_dpms_states[] = {
+	{ 0, "On" },
+	{ 1, "Standby" },
+	{ 2, "Suspend" },
+	{ 3, "Off" },
+};
+
+/* A buffer, which may come from another device */
+struct kms_bo {
+	u_int			refs;	/* The handle and framebuffers */
+	struct v3d_dmabuf	*db;
+	uint32_t		npages;
+	bool			imported;
+	char			*kva;	/* NULL if it is not mapped */
+};
+
+/* An image that can be displayed */
+struct kms_fb {
+	TAILQ_ENTRY(kms_fb)	link;
+	u_int			refs;	/* The list and the display */
+	uint32_t		id;
+	struct kms_client	*client; /* NULL if it is not in the list */
+	struct kms_bo		*bo;
+	uint32_t		width;
+	uint32_t		height;
+	uint32_t		pitch;
+	uint32_t		offset;
+};
+
+struct kms_queued {
+	TAILQ_ENTRY(kms_queued)	link;
+	struct kms_client	*client;
+	uint32_t		target;	/* Sequence number to wait for */
+	struct kms_event	event;
+};
+TAILQ_HEAD(kms_queue, kms_queued);
+
+/* An open file */
+struct kms_client {
+	struct kms_softc	*sc;
+	struct v3d_handles	handles;
+	u_int			nbos;
+	u_int			nfbs;
+	bool			planes;	/* Knows about the primary plane */
+	/* Protected by event_mtx */
+	struct kms_queue	events;
+	u_int			nevents; /* With those still to come */
+	struct selinfo		sel;
+};
+
+struct kms_softc {
+	struct sx		lock;	/* All that has no other lock */
+	struct mtx		event_mtx;
+	struct cdev		*cdev;
+	struct sysctl_ctx_list	sysctl_ctx;
+	bool			dying;
+	u_int			nclients;
+	struct kms_client	*master; /* May change the display */
+
+	struct fb_info		*info;	/* Of the console */
+	char			*screen; /* Its framebuffer, see kms_load() */
+	uint32_t		width;
+	uint32_t		height;
+	uint32_t		formats[2];
+	struct kms_mode		mode;
+	bool			held;	/* The console does not draw. */
+
+	TAILQ_HEAD(, kms_fb)	fbs;
+	uint32_t		last_id;
+	uint64_t		pages;
+
+	struct kms_fb		*fb;	/* On the display, NULL: off */
+	uint32_t		x;	/* Its part that is displayed */
+	uint32_t		y;
+	uint32_t		dpms;
+	struct kms_fb		*next;	/* Will replace it */
+	struct kms_queued	*next_event;
+	bool			copying;
+	struct kms_queue	waits;	/* Events at a later refresh */
+	sbintime_t		start;	/* Of refresh 0 */
+	struct proc		*worker;
+	bool			worker_stop;
+};
+
+/* Sleeps until that time, or until somebody wakes it up. */
+#define	kms_sleep_until(chan, sc, pri, wmesg, time)			\
+	_sleep((chan), &(sc)->lock.lock_object, (pri), (wmesg), (time),	\
+	    0, C_ABSOLUTE)
+
+extern struct vt_device *main_vd;	/* The console */
+
+static struct kms_softc kms_softc;
+
+static MALLOC_DEFINE(M_KMS, "rpi_kms", "Raspberry Pi display");
+
+static SYSCTL_NODE(_hw, OID_AUTO, rpi_kms, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "DRM display device");
+
+static int kms_enable = 0;
+SYSCTL_INT(_hw_rpi_kms, OID_AUTO, enable, CTLFLAG_RDTUN, &kms_enable, 0,
+    "Create a DRM display device for root");
+
+static u_int kms_mem = 256;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, mem, CTLFLAG_RDTUN, &kms_mem, 0,
+    "Limit of the memory for buffers (MB)");
+
+static u_int kms_flips;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, flips, CTLFLAG_RD, &kms_flips, 0,
+    "Images that were displayed");
+
+static u_int kms_waits;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, waits, CTLFLAG_RD, &kms_waits, 0,
+    "Refreshes that an image missed because it was not finished");
+
+static u_int kms_copy_us;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, copy_us, CTLFLAG_RD, &kms_copy_us, 0,
+    "Time of the last copy of a whole image (us)");
+
+/*
+ * Console
+ */
+
+/* The framebuffer of the console, if this driver can use it */
+static struct fb_info *
+kms_console_info(void)
+{
+	const char *name;
+
+	if (main_vd == NULL || main_vd->vd_driver == NULL ||
+	    main_vd->vd_softc == NULL)
+		return (NULL);
+	/* These use the structure for their framebuffers. */
+	name = main_vd->vd_driver->vd_name;
+	if (strcmp(name, "efifb") != 0 && strcmp(name, "fb") != 0)
+		return (NULL);
+	return (main_vd->vd_softc);
+}
+
+static void
+kms_console_hold(struct kms_softc *sc)
+{
+	sc->held = true;
+	atomic_set_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
+}
+
+static void
+kms_console_release(struct kms_softc *sc)
+{
+	struct vt_device *vd;
+
+	if (!sc->held)
+		return;
+	sc->held = false;
+	memset(sc->screen, 0, sc->info->fb_size);
+	wmb();
+	atomic_clear_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
+	/* Draws all of it again. */
+	vd = main_vd;
+	VT_LOCK(vd);
+	vd->vd_flags |= VDF_INVALID;
+	VT_UNLOCK(vd);
+	if (vd->vd_curwindow != NULL)
+		vt_resume_flush_timer(vd->vd_curwindow, 0);
+}
+
+/*
+ * Buffers and framebuffers
+ */
+static void
+kms_bo_put(struct kms_softc *sc, struct kms_bo *bo)
+{
+	sx_assert(&sc->lock, SA_XLOCKED);
+
+	if (--bo->refs != 0)
+		return;
+	if (bo->kva != NULL) {
+		pmap_qremove(bo->kva, bo->npages);
+		kva_free(bo->kva, ptoa((vm_size_t)bo->npages));
+	}
+	if (!bo->imported)
+		sc->pages -= bo->npages;
+	v3d_dmabuf_put(bo->db);
+	free(bo, M_KMS);
+}
+
+/* Maps the memory with its own attribute, as it is not cached. */
+static int
+kms_bo_map(struct kms_bo *bo)
+{
+	vm_object_t obj;
+	vm_page_t *pages;
+	uint32_t i;
+
+	if (bo->kva != NULL)
+		return (0);
+	pages = mallocarray(bo->npages, sizeof(*pages), M_KMS, M_WAITOK);
+	obj = v3d_dmabuf_object(bo->db);
+	VM_OBJECT_RLOCK(obj);
+	for (i = 0; i < bo->npages; i++) {
+		pages[i] = vm_page_lookup(obj, i);
+		KASSERT(pages[i] != NULL, ("rpi_kms: no page %u", i));
+	}
+	VM_OBJECT_RUNLOCK(obj);
+	bo->kva = kva_alloc(ptoa((vm_size_t)bo->npages));
+	if (bo->kva != NULL)
+		pmap_qenter(bo->kva, pages, bo->npages);
+	free(pages, M_KMS);
+	return (bo->kva != NULL ? 0 : ENOMEM);
+}
+
+static struct kms_fb *
+kms_fb_find(struct kms_softc *sc, uint32_t id)
+{
+	struct kms_fb *fb;
+
+	TAILQ_FOREACH(fb, &sc->fbs, link) {
+		if (fb->id == id)
+			break;
+	}
+	return (fb);
+}
+
+static void
+kms_fb_put(struct kms_softc *sc, struct kms_fb *fb)
+{
+	sx_assert(&sc->lock, SA_XLOCKED);
+
+	if (fb == NULL || --fb->refs != 0)
+		return;
+	KASSERT(fb->client == NULL, ("rpi_kms: framebuffer in use"));
+	kms_bo_put(sc, fb->bo);
+	free(fb, M_KMS);
+}
+
+static void
+kms_fb_unlink(struct kms_softc *sc, struct kms_fb *fb)
+{
+	TAILQ_REMOVE(&sc->fbs, fb, link);
+	fb->client->nfbs--;
+	fb->client = NULL;
+	kms_fb_put(sc, fb);
+}
+
+/*
+ * Events
+ */
+
+/* Reserves the space for an event. */
+static struct kms_queued *
+kms_event_alloc(struct kms_client *client, uint32_t type, uint64_t user_data)
+{
+	struct kms_softc *sc;
+	struct kms_queued *q;
+	bool full;
+
+	sc = client->sc;
+	q = malloc(sizeof(*q), M_KMS, M_WAITOK | M_ZERO);
+	q->client = client;
+	q->event.type = type;
+	q->event.length = sizeof(q->event);
+	q->event.user_data = user_data;
+	q->event.crtc_id = KMS_ID_CRTC;
+	mtx_lock(&sc->event_mtx);
+	full = client->nevents >= KMS_MAX_EVENTS;
+	if (!full)
+		client->nevents++;
+	mtx_unlock(&sc->event_mtx);
+	if (full) {
+		free(q, M_KMS);
+		return (NULL);
+	}
+	return (q);
+}
+
+/* Lets the program read the event. */
+static void
+kms_event_send(struct kms_softc *sc, struct kms_queued *q, uint32_t seq)
+{
+	struct kms_client *client;
+	struct timeval tv;
+
+	tv = sbttotv(sc->start + seq * KMS_PERIOD);
+	q->event.tv_sec = tv.tv_sec;
+	q->event.tv_usec = tv.tv_usec;
+	q->event.sequence = seq;
+	client = q->client;
+	mtx_lock(&sc->event_mtx);
+	TAILQ_INSERT_TAIL(&client->events, q, link);
+	KNOTE_LOCKED(&client->sel.si_note, 0);
+	selwakeup(&client->sel);
+	wakeup(&client->events);
+	mtx_unlock(&sc->event_mtx);
+}
+
+/*
+ * Display
+ */
+
+/* The number of the last refresh */
+static uint32_t
+kms_seq(struct kms_softc *sc)
+{
+	return ((sbinuptime() - sc->start) / KMS_PERIOD);
+}
+
+/* Copies a part of the display, with the limits x2 and y2 outside. */
+static void
+kms_copy(struct kms_softc *sc, struct kms_fb *fb, uint32_t x1, uint32_t y1,
+    uint32_t x2, uint32_t y2)
+{
+	const char *src;
+	char *dst;
+	uint32_t y;
+
+	src = fb->bo->kva + fb->offset +
+	    (size_t)(sc->y + y1) * fb->pitch + (sc->x + x1) * KMS_BYTES;
+	dst = sc->screen + (size_t)y1 * sc->info->fb_stride + x1 * KMS_BYTES;
+	for (y = y1; y < y2; y++) {
+		memcpy(dst, src, (x2 - x1) * KMS_BYTES);
+		src += fb->pitch;
+		dst += sc->info->fb_stride;
+	}
+	wmb();
+}
+
+/* Starts to write to the display, without the lock from then on. */
+static void
+kms_copy_begin(struct kms_softc *sc)
+{
+	sx_assert(&sc->lock, SA_XLOCKED);
+
+	while (sc->copying)
+		sx_sleep(&sc->copying, &sc->lock, 0, "kmscpy", 0);
+	sc->copying = true;
+	sx_xunlock(&sc->lock);
+}
+
+static void
+kms_copy_end(struct kms_softc *sc)
+{
+	sx_xlock(&sc->lock);
+	sc->copying = false;
+	wakeup(&sc->copying);
+}
+
+/* Waits until the display does not change, which may drop the lock. */
+static void
+kms_wait_idle(struct kms_softc *sc)
+{
+	sx_assert(&sc->lock, SA_XLOCKED);
+
+	while (sc->next != NULL || sc->copying)
+		sx_sleep(&sc->copying, &sc->lock, 0, "kmsidl", 0);
+}
+
+/* Displays the next image at this refresh. */
+static void
+kms_flip(struct kms_softc *sc, uint32_t seq)
+{
+	struct kms_fb *old;
+	sbintime_t time;
+
+	kms_copy_begin(sc);
+	if (sc->dpms == 0) {
+		time = sbinuptime();
+		kms_copy(sc, sc->next, 0, 0, sc->width, sc->height);
+		kms_copy_us = sbttous(sbinuptime() - time);
+	}
+	kms_copy_end(sc);
+	old = sc->fb;
+	sc->fb = sc->next;
+	sc->next = NULL;
+	kms_flips++;
+	if (sc->next_event != NULL) {
+		kms_event_send(sc, sc->next_event, seq);
+		sc->next_event = NULL;
+	}
+	kms_fb_put(sc, old);
+}
+
+static void
+kms_worker(void *arg)
+{
+	struct kms_queued *q, *tmp;
+	struct kms_softc *sc;
+	uint32_t seq;
+
+	sc = arg;
+	sx_xlock(&sc->lock);
+	while (!sc->worker_stop) {
+		if (sc->next == NULL && TAILQ_EMPTY(&sc->waits)) {
+			sx_sleep(&sc->worker, &sc->lock, 0, "kmswrk", 0);
+			continue;
+		}
+		seq = kms_seq(sc) + 1;
+		(void)kms_sleep_until(&sc->start, sc, 0, "kmsvbl",
+		    sc->start + seq * KMS_PERIOD);
+		seq = kms_seq(sc);
+		TAILQ_FOREACH_SAFE(q, &sc->waits, link, tmp) {
+			if ((int32_t)(seq - q->target) >= 0) {
+				TAILQ_REMOVE(&sc->waits, q, link);
+				kms_event_send(sc, q, seq);
+			}
+		}
+		if (sc->next == NULL)
+			continue;
+		/* Programs need not wait for the end of their jobs. */
+		if (v3d_dmabuf_idle(sc->next->bo->db))
+			kms_flip(sc, seq);
+		else
+			kms_waits++;
+	}
+	sx_xunlock(&sc->lock);
+	kproc_exit(0);
+}
+
+/* Queues an image.  The caller has made sure that there is no other one. */
+static void
+kms_set_next(struct kms_softc *sc, struct kms_fb *fb, struct kms_queued *event)
+{
+	fb->refs++;
+	sc->next = fb;
+	sc->next_event = event;
+	wakeup(&sc->worker);
+}
+
+/* Gives the display back to the console. */
+static void
+kms_off(struct kms_softc *sc)
+{
+	struct kms_fb *fb;
+
+	kms_wait_idle(sc);
+	fb = sc->fb;
+	sc->fb = NULL;
+	sc->dpms = 0;
+	kms_console_release(sc);
+	kms_fb_put(sc, fb);
+}
+
+/* Whether the image covers the display from this position on */
+static bool
+kms_fb_covers(struct kms_softc *sc, struct kms_fb *fb, uint32_t x, uint32_t y)
+{
+	return (fb->width >= sc->width && x <= fb->width - sc->width &&
+	    fb->height >= sc->height && y <= fb->height - sc->height);
+}
+
+/*
+ * Requests.  The lock is held, except for those of buffers.
+ */
+
+/* Returns an array if there is space for all of it, and always its size. */
+static int
+kms_array_out(uint64_t ptr, uint32_t *count, const void *array, uint32_t n,
+    size_t size)
+{
+	int error;
+
+	error = 0;
+	if (ptr != 0 && *count >= n && n != 0)
+		error = copyout(array, (void *)(uintptr_t)ptr, n * size);
+	*count = n;
+	return (error);
+}
+
+static int
+kms_string_out(const char *str, char *buf, uint64_t *len)
+{
+	uint64_t n;
+	int error;
+
+	n = strlen(str);
+	error = 0;
+	if (buf != NULL && *len != 0)
+		error = copyout(str, buf, MIN(n, *len));
+	*len = n;
+	return (error);
+}
+
+static int
+kms_version(struct v3d_drm_version *arg)
+{
+	int error;
+
+	arg->major = 1;
+	arg->minor = 0;
+	arg->patchlevel = 0;
+	error = kms_string_out("rpi_kms", arg->name, &arg->name_len);
+	if (error == 0)
+		error = kms_string_out("0", arg->date, &arg->date_len);
+	if (error == 0)
+		error = kms_string_out("Raspberry Pi firmware framebuffer",
+		    arg->desc, &arg->desc_len);
+	return (error);
+}
+
+static int
+kms_get_cap(struct v3d_drm_get_cap *arg)
+{
+	switch (arg->cap) {
+	case KMS_CAP_DUMB_BUFFER:
+	case KMS_CAP_ADDFB2_MODIFIERS:
+	case KMS_CAP_CRTC_IN_VBLANK_EVENT:
+	case V3D_DRM_CAP_TIMESTAMP_MONOTONIC:
+	/* Reading the memory is slow. */
+	case KMS_CAP_DUMB_PREFER_SHADOW:
+		arg->value = 1;
+		return (0);
+	case KMS_CAP_DUMB_PREFERRED_DEPTH:
+		arg->value = 24;
+		return (0);
+	case KMS_CAP_CURSOR_WIDTH:
+	case KMS_CAP_CURSOR_HEIGHT:
+		arg->value = 64;
+		return (0);
+	case V3D_DRM_CAP_PRIME:
+		arg->value = V3D_DRM_PRIME_IMPORT | V3D_DRM_PRIME_EXPORT;
+		return (0);
+	case KMS_CAP_ASYNC_PAGE_FLIP:
+	case V3D_DRM_CAP_SYNCOBJ:
+	case V3D_DRM_CAP_SYNCOBJ_TIMELINE:
+		arg->value = 0;
+		return (0);
+	default:
+		return (EINVAL);
+	}
+}
+
+static int
+kms_create_dumb(struct kms_client *client, struct kms_create_dumb *arg)
+{
+	struct kms_softc *sc;
+	struct kms_bo *bo;
+	vm_object_t obj;
+	uint64_t limit, npages;
+	int error;
+
+	if (arg->flags != 0 || arg->width == 0 || arg->height == 0 ||
+	    arg->bpp == 0)
+		return (EINVAL);
+	if (arg->width > 2 * KMS_MAX_SIZE || arg->height > 2 * KMS_MAX_SIZE ||
+	    arg->bpp > 64)
+		return (EINVAL);
+	arg->pitch = roundup2(howmany(arg->width * arg->bpp, NBBY),
+	    KMS_PITCH_ALIGN);
+	arg->size = round_page((uint64_t)arg->pitch * arg->height);
+	npages = atop(arg->size);
+
+	sc = client->sc;
+	limit = ((uint64_t)kms_mem << 20) >> PAGE_SHIFT;
+	sx_xlock(&sc->lock);
+	if (client->nbos >= KMS_MAX_HANDLES || npages > limit ||
+	    sc->pages > limit - npages) {
+		sx_xunlock(&sc->lock);
+		return (ENOMEM);
+	}
+	client->nbos++;
+	sc->pages += npages;
+	sx_xunlock(&sc->lock);
+
+	error = v3d_mem_alloc(npages, &obj);
+	if (error != 0) {
+		sx_xlock(&sc->lock);
+		client->nbos--;
+		sc->pages -= npages;
+		sx_xunlock(&sc->lock);
+		return (error);
+	}
+	bo = malloc(sizeof(*bo), M_KMS, M_WAITOK | M_ZERO);
+	bo->refs = 1;
+	bo->npages = npages;
+	bo->db = v3d_dmabuf_create(obj, npages);
+	vm_object_deallocate(obj);
+	sx_xlock(&sc->lock);
+	arg->handle = v3d_handle_alloc(&client->handles, bo);
+	sx_xunlock(&sc->lock);
+	return (0);
+}
+
+static int
+kms_close_handle(struct kms_client *client, uint32_t handle)
+{
+	struct kms_softc *sc;
+	struct kms_bo *bo;
+
+	sc = client->sc;
+	sx_xlock(&sc->lock);
+	bo = v3d_handle_remove(&client->handles, handle);
+	if (bo != NULL) {
+		client->nbos--;
+		kms_bo_put(sc, bo);
+	}
+	sx_xunlock(&sc->lock);
+	return (bo != NULL ? 0 : EINVAL);
+}
+
+static int
+kms_prime_to_fd(struct kms_client *client, struct v3d_drm_prime_handle *arg,
+    struct thread *td)
+{
+	struct v3d_dmabuf *db;
+	struct kms_softc *sc;
+	struct kms_bo *bo;
+	int error;
+
+	if ((arg->flags & ~(O_CLOEXEC | O_RDWR)) != 0)
+		return (EINVAL);
+	sc = client->sc;
+	sx_xlock(&sc->lock);
+	bo = v3d_handle_find(&client->handles, arg->handle);
+	db = bo != NULL ? v3d_dmabuf_ref(bo->db) : NULL;
+	sx_xunlock(&sc->lock);
+	if (db == NULL)
+		return (ENOENT);
+	error = v3d_dmabuf_file_create(td, db, arg->flags, &arg->fd);
+	v3d_dmabuf_put(db);
+	return (error);
+}
+
+/* A buffer has only one handle in each client. */
+static int
+kms_prime_from_fd(struct kms_client *client, struct v3d_drm_prime_handle *arg,
+    struct thread *td)
+{
+	struct v3d_dmabuf *db;
+	struct kms_softc *sc;
+	struct kms_bo *bo;
+	uint32_t i;
+	int error;
+
+	error = v3d_dmabuf_file_get(td, arg->fd, &db);
+	if (error != 0)
+		return (error);
+	sc = client->sc;
+	sx_xlock(&sc->lock);
+	for (i = 1; i < client->handles.size; i++) {
+		bo = client->handles.table[i];
+		if (bo != NULL && bo->db == db)
+			break;
+	}
+	if (i < client->handles.size)
+		arg->handle = i;
+	else if (client->nbos >= KMS_MAX_HANDLES)
+		error = ENOMEM;
+	else {
+		client->nbos++;
+		bo = malloc(sizeof(*bo), M_KMS, M_WAITOK | M_ZERO);
+		bo->refs = 1;
+		bo->npages = v3d_dmabuf_npages(db);
+		bo->db = v3d_dmabuf_ref(db);
+		bo->imported = true;
+		arg->handle = v3d_handle_alloc(&client->handles, bo);
+	}
+	sx_xunlock(&sc->lock);
+	v3d_dmabuf_put(db);
+	return (error);
+}
+
+static int
+kms_get_resources(struct kms_client *client, struct kms_resources *arg)
+{
+	static const uint32_t crtc = KMS_ID_CRTC, encoder = KMS_ID_ENCODER,
+	    connector = KMS_ID_CONNECTOR;
+	struct kms_softc *sc;
+	struct kms_fb *fb;
+	uint32_t *ids, n;
+	int error;
+
+	sc = client->sc;
+	ids = mallocarray(client->nfbs + 1, sizeof(*ids), M_KMS, M_WAITOK);
+	n = 0;
+	TAILQ_FOREACH(fb, &sc->fbs, link) {
+		if (fb->client == client)
+			ids[n++] = fb->id;
+	}
+	error = kms_array_out(arg->fb_id_ptr, &arg->count_fbs, ids, n,
+	    sizeof(*ids));
+	free(ids, M_KMS);
+	if (error == 0)
+		error = kms_array_out(arg->crtc_id_ptr, &arg->count_crtcs,
+		    &crtc, 1, sizeof(crtc));
+	if (error == 0)
+		error = kms_array_out(arg->encoder_id_ptr,
+		    &arg->count_encoders, &encoder, 1, sizeof(encoder));
+	if (error == 0)
+		error = kms_array_out(arg->connector_id_ptr,
+		    &arg->count_connectors, &connector, 1, sizeof(connector));
+	arg->min_width = arg->min_height = 1;
+	arg->max_width = arg->max_height = KMS_MAX_SIZE;
+	return (error);
+}
+
+static int
+kms_get_crtc(struct kms_softc *sc, struct kms_crtc *arg)
+{
+	if (arg->crtc_id != KMS_ID_CRTC)
+		return (ENOENT);
+	arg->gamma_size = 0;
+	arg->x = sc->x;
+	arg->y = sc->y;
+	arg->fb_id = sc->fb != NULL && sc->fb->client != NULL ? sc->fb->id : 0;
+	arg->mode_valid = sc->fb != NULL;
+	if (sc->fb != NULL)
+		arg->mode = sc->mode;
+	else
+		memset(&arg->mode, 0, sizeof(arg->mode));
+	return (0);
+}
+
+static int
+kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
+{
+	struct kms_softc *sc;
+	struct kms_fb *fb;
+	uint32_t connector;
+	int error;
+
+	sc = client->sc;
+	if (sc->master != client)
+		return (EACCES);
+	if (arg->crtc_id != KMS_ID_CRTC)
+		return (ENOENT);
+	if (arg->mode_valid == 0) {
+		if (arg->count_connectors != 0)
+			return (EINVAL);
+		kms_off(sc);
+		return (0);
+	}
+	if (arg->count_connectors != 1 ||
+	    arg->mode.hdisplay != sc->mode.hdisplay ||
+	    arg->mode.vdisplay != sc->mode.vdisplay)
+		return (EINVAL);
+	error = copyin((void *)(uintptr_t)arg->set_connectors_ptr, &connector,
+	    sizeof(connector));
+	if (error != 0)
+		return (error);
+	if (connector != KMS_ID_CONNECTOR)
+		return (ENOENT);
+	fb = arg->fb_id == UINT32_MAX ? sc->fb : kms_fb_find(sc, arg->fb_id);
+	if (fb == NULL)
+		return (arg->fb_id == UINT32_MAX ? EINVAL : ENOENT);
+	if (!kms_fb_covers(sc, fb, arg->x, arg->y))
+		return (ENOSPC);
+
+	fb->refs++;
+	kms_wait_idle(sc);
+	/* The lock may have been dropped. */
+	if (sc->master != client)
+		error = EACCES;
+	else {
+		sc->x = arg->x;
+		sc->y = arg->y;
+		sc->dpms = 0;
+		if (!sc->held)
+			kms_console_hold(sc);
+		kms_set_next(sc, fb, NULL);
+		kms_wait_idle(sc);
+	}
+	kms_fb_put(sc, fb);
+	return (error);
+}
+
+static int
+kms_page_flip(struct kms_client *client, struct kms_page_flip *arg)
+{
+	struct kms_queued *event;
+	struct kms_softc *sc;
+	struct kms_fb *fb;
+
+	sc = client->sc;
+	if (sc->master != client)
+		return (EACCES);
+	if ((arg->flags & ~KMS_PAGE_FLIP_EVENT) != 0 || arg->reserved != 0)
+		return (EINVAL);
+	if (arg->crtc_id != KMS_ID_CRTC)
+		return (ENOENT);
+	fb = kms_fb_find(sc, arg->fb_id);
+	if (fb == NULL)
+		return (ENOENT);
+	if (sc->fb == NULL || sc->next != NULL)
+		return (EBUSY);
+	if (!kms_fb_covers(sc, fb, sc->x, sc->y))
+		return (ENOSPC);
+	event = NULL;
+	if ((arg->flags & KMS_PAGE_FLIP_EVENT) != 0) {
+		event = kms_event_alloc(client, KMS_EVENT_FLIP_COMPLETE,
+		    arg->user_data);
+		if (event == NULL)
+			return (ENOMEM);
+	}
+	kms_set_next(sc, fb, event);
+	return (0);
+}
+
+static int
+kms_dirty(struct kms_client *client, struct kms_dirty *arg)
+{
+	struct v3d_fence *fence;
+	struct kms_clip *clips;
+	struct kms_softc *sc;
+	struct kms_fb *fb;
+	uint32_t i, x1, x2, y1, y2;
+	int error;
+
+	sc = client->sc;
+	if (sc->master != client)
+		return (EACCES);
+	fb = kms_fb_find(sc, arg->fb_id);
+	if (fb == NULL)
+		return (ENOENT);
+	if (arg->num_clips > KMS_DIRTY_MAX_CLIPS ||
+	    (arg->num_clips != 0) != (arg->clips_ptr != 0))
+		return (EINVAL);
+	/* The smallest rectangle with all clips, in terms of the image */
+	x1 = arg->num_clips == 0 ? 0 : UINT16_MAX;
+	y1 = x1;
+	x2 = arg->num_clips == 0 ? UINT16_MAX : 0;
+	y2 = x2;
+	if (arg->num_clips != 0) {
+		clips = mallocarray(arg->num_clips, sizeof(*clips), M_KMS,
+		    M_WAITOK);
+		error = copyin((void *)(uintptr_t)arg->clips_ptr, clips,
+		    arg->num_clips * sizeof(*clips));
+		for (i = 0; error == 0 && i < arg->num_clips; i++) {
+			x1 = MIN(x1, clips[i].x1);
+			y1 = MIN(y1, clips[i].y1);
+			x2 = MAX(x2, clips[i].x2);
+			y2 = MAX(y2, clips[i].y2);
+		}
+		free(clips, M_KMS);
+		if (error != 0)
+			return (error);
+	}
+
+	error = 0;
+	fb->refs++;
+	fence = v3d_dmabuf_get_fence(fb->bo->db);
+	if (fence != NULL) {
+		sx_xunlock(&sc->lock);
+		error = v3d_fence_wait(fence, SBT_MAX);
+		v3d_fence_put(fence);
+		sx_xlock(&sc->lock);
+	}
+	kms_wait_idle(sc);
+	/* An image that is not displayed will be copied as a whole. */
+	if (error == 0 && sc->fb == fb && sc->dpms == 0) {
+		x1 = MAX(x1, sc->x) - sc->x;
+		y1 = MAX(y1, sc->y) - sc->y;
+		x2 = MIN(MAX(x2, sc->x) - sc->x, sc->width);
+		y2 = MIN(MAX(y2, sc->y) - sc->y, sc->height);
+		if (x1 < x2 && y1 < y2) {
+			kms_copy_begin(sc);
+			kms_copy(sc, fb, x1, y1, x2, y2);
+			kms_copy_end(sc);
+		}
+	}
+	kms_fb_put(sc, fb);
+	return (error);
+}
+
+static int
+kms_get_encoder(struct kms_softc *sc, struct kms_encoder *arg)
+{
+	if (arg->encoder_id != KMS_ID_ENCODER)
+		return (ENOENT);
+	arg->encoder_type = KMS_ENCODER_TMDS;
+	arg->crtc_id = sc->fb != NULL ? KMS_ID_CRTC : 0;
+	arg->possible_crtcs = 1;
+	arg->possible_clones = 0;
+	return (0);
+}
+
+static int
+kms_get_connector(struct kms_softc *sc, struct kms_connector *arg)
+{
+	static const uint32_t encoder = KMS_ID_ENCODER, prop = KMS_ID_PROP_DPMS;
+	uint32_t count;
+	uint64_t dpms;
+	int error;
+
+	if (arg->connector_id != KMS_ID_CONNECTOR)
+		return (ENOENT);
+	dpms = sc->dpms;
+	count = arg->count_props;
+	error = kms_array_out(arg->modes_ptr, &arg->count_modes, &sc->mode, 1,
+	    sizeof(sc->mode));
+	if (error == 0)
+		error = kms_array_out(arg->encoders_ptr, &arg->count_encoders,
+		    &encoder, 1, sizeof(encoder));
+	if (error == 0)
+		error = kms_array_out(arg->props_ptr, &arg->count_props, &prop,
+		    1, sizeof(prop));
+	if (error == 0)
+		error = kms_array_out(arg->prop_values_ptr, &count, &dpms, 1,
+		    sizeof(dpms));
+	arg->encoder_id = sc->fb != NULL ? KMS_ID_ENCODER : 0;
+	arg->connector_type = KMS_CONNECTOR_HDMIA;
+	arg->connector_type_id = 1;
+	arg->connection = KMS_CONNECTED;
+	arg->mm_width = arg->mm_height = 0;
+	arg->subpixel = KMS_SUBPIXEL_UNKNOWN;
+	arg->pad = 0;
+	return (error);
+}
+
+static int
+kms_get_property(struct kms_get_property *arg)
+{
+	const struct kms_prop_enum *enums;
+	uint64_t values[nitems(kms_dpms_states)];
+	uint32_t i, n;
+	int error;
+
+	memset(arg->name, 0, sizeof(arg->name));
+	arg->flags = KMS_PROP_ENUM;
+	switch (arg->prop_id) {
+	case KMS_ID_PROP_TYPE:
+		strlcpy(arg->name, "type", sizeof(arg->name));
+		arg->flags |= KMS_PROP_IMMUTABLE;
+		enums = kms_plane_types;
+		n = nitems(kms_plane_types);
+		break;
+	case KMS_ID_PROP_DPMS:
+		strlcpy(arg->name, "DPMS", sizeof(arg->name));
+		enums = kms_dpms_states;
+		n = nitems(kms_dpms_states);
+		break;
+	default:
+		return (ENOENT);
+	}
+	for (i = 0; i < n; i++)
+		values[i] = enums[i].value;
+	error = kms_array_out(arg->values_ptr, &arg->count_values, values, n,
+	    sizeof(values[0]));
+	if (error == 0)
+		error = kms_array_out(arg->enum_blob_ptr,
+		    &arg->count_enum_blobs, enums, n, sizeof(*enums));
+	return (error);
+}
+
+static int
+kms_obj_get_properties(struct kms_softc *sc,
+    struct kms_obj_get_properties *arg)
+{
+	uint64_t value;
+	uint32_t count, n, prop, type;
+	int error;
+
+	n = 1;
+	value = 0;
+	prop = 0;
+	switch (arg->obj_id) {
+	case KMS_ID_CRTC:
+		type = KMS_OBJECT_CRTC;
+		n = 0;
+		break;
+	case KMS_ID_CONNECTOR:
+		type = KMS_OBJECT_CONNECTOR;
+		prop = KMS_ID_PROP_DPMS;
+		value = sc->dpms;
+		break;
+	case KMS_ID_PLANE:
+		type = KMS_OBJECT_PLANE;
+		prop = KMS_ID_PROP_TYPE;
+		value = KMS_PLANE_PRIMARY;
+		break;
+	default:
+		return (ENOENT);
+	}
+	if (arg->obj_type != 0 && arg->obj_type != type)
+		return (ENOENT);
+	count = arg->count_props;
+	error = kms_array_out(arg->props_ptr, &arg->count_props, &prop, n,
+	    sizeof(prop));
+	if (error == 0)
+		error = kms_array_out(arg->prop_values_ptr, &count, &value, n,
+		    sizeof(value));
+	return (error);
+}
+
+/* Off only makes the display black. */
+static int
+kms_set_property(struct kms_client *client, uint32_t obj, uint32_t prop,
+    uint64_t value)
+{
+	struct kms_softc *sc;
+	struct kms_fb *fb;
+
+	sc = client->sc;
+	if (sc->master != client)
+		return (EACCES);
+	if (obj != KMS_ID_CONNECTOR || prop != KMS_ID_PROP_DPMS)
+		return (obj == KMS_ID_PLANE && prop == KMS_ID_PROP_TYPE ?
+		    EINVAL : ENOENT);
+	if (value >= nitems(kms_dpms_states))
+		return (EINVAL);
+	kms_wait_idle(sc);
+	if (sc->fb == NULL || (sc->dpms != 0) == (value != 0)) {
+		if (sc->fb != NULL)
+			sc->dpms = value;
+		return (0);
+	}
+	sc->dpms = value;
+	fb = sc->fb;
+	fb->refs++;
+	kms_copy_begin(sc);
+	if (value != 0)
+		memset(sc->screen, 0, sc->info->fb_size);
+	else
+		kms_copy(sc, fb, 0, 0, sc->width, sc->height);
+	kms_copy_end(sc);
+	kms_fb_put(sc, fb);
+	return (0);
+}
+
+static int
+kms_get_plane(struct kms_softc *sc, struct kms_plane *arg)
+{
+	if (arg->plane_id != KMS_ID_PLANE)
+		return (ENOENT);
+	arg->crtc_id = sc->fb != NULL ? KMS_ID_CRTC : 0;
+	arg->fb_id = sc->fb != NULL && sc->fb->client != NULL ? sc->fb->id : 0;
+	arg->possible_crtcs = 1;
+	arg->gamma_size = 0;
+	return (kms_array_out(arg->format_type_ptr, &arg->count_format_types,
+	    sc->formats, nitems(sc->formats), sizeof(sc->formats[0])));
+}
+
+static int
+kms_add_fb(struct kms_client *client, uint32_t handle, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t offset, uint32_t format,
+    uint32_t *id)
+{
+	struct kms_softc *sc;
+	struct kms_bo *bo;
+	struct kms_fb *fb;
+	int error;
+
+	sc = client->sc;
+	if (format != sc->formats[0] && format != sc->formats[1])
+		return (EINVAL);
+	if (width == 0 || height == 0 || width > KMS_MAX_SIZE ||
+	    height > KMS_MAX_SIZE || pitch < width * KMS_BYTES ||
+	    pitch % KMS_BYTES != 0 || offset % KMS_BYTES != 0)
+		return (EINVAL);
+	bo = v3d_handle_find(&client->handles, handle);
+	if (bo == NULL)
+		return (ENOENT);
+	if (offset + (uint64_t)pitch * (height - 1) + width * KMS_BYTES >
+	    ptoa((uint64_t)bo->npages))
+		return (EINVAL);
+	if (client->nfbs >= KMS_MAX_FBS)
+		return (ENOMEM);
+	error = kms_bo_map(bo);
+	if (error != 0)
+		return (error);
+
+	fb = malloc(sizeof(*fb), M_KMS, M_WAITOK | M_ZERO);
+	fb->refs = 1;
+	fb->client = client;
+	bo->refs++;
+	fb->bo = bo;
+	fb->width = width;
+	fb->height = height;
+	fb->pitch = pitch;
+	fb->offset = offset;
+	do {
+		if (++sc->last_id < KMS_ID_FIRST_FB || sc->last_id > INT32_MAX)
+			sc->last_id = KMS_ID_FIRST_FB;
+	} while (kms_fb_find(sc, sc->last_id) != NULL);
+	fb->id = sc->last_id;
+	TAILQ_INSERT_TAIL(&sc->fbs, fb, link);
+	client->nfbs++;
+	*id = fb->id;
+	return (0);
+}
+
+static int
+kms_add_fb1(struct kms_client *client, struct kms_fb_cmd *arg)
+{
+	if (arg->bpp != 32 || (arg->depth != 24 && arg->depth != 32))
+		return (EINVAL);
+	/* The format of this request has a fixed order of the colors. */
+	return (kms_add_fb(client, arg->handle, arg->width, arg->height,
+	    arg->pitch, 0, KMS_FOURCC(arg->depth == 24 ? 'X' : 'A', 'R', '2',
+	    '4'), &arg->fb_id));
+}
+
+static int
+kms_add_fb2(struct kms_client *client, struct kms_fb_cmd2 *arg)
+{
+	int i;
+
+	if ((arg->flags & ~KMS_FB_MODIFIERS) != 0)
+		return (EINVAL);
+	for (i = 0; i < nitems(arg->handles); i++) {
+		if (i != 0 && (arg->handles[i] != 0 || arg->pitches[i] != 0 ||
+		    arg->offsets[i] != 0))
+			return (EINVAL);
+		if ((arg->flags & KMS_FB_MODIFIERS) != 0 &&
+		    arg->modifier[i] != 0)
+			return (EINVAL);
+	}
+	return (kms_add_fb(client, arg->handles[0], arg->width, arg->height,
+	    arg->pitches[0], arg->offsets[0], arg->pixel_format, &arg->fb_id));
+}
+
+static int
+kms_rm_fb(struct kms_client *client, uint32_t id)
+{
+	struct kms_softc *sc;
+	struct kms_fb *fb;
+
+	sc = client->sc;
+	fb = kms_fb_find(sc, id);
+	if (fb == NULL || fb->client != client)
+		return (ENOENT);
+	fb->refs++;
+	if (sc->next == fb)
+		kms_wait_idle(sc);
+	if (sc->fb == fb)
+		kms_off(sc);
+	/* Another thread may have removed it meanwhile. */
+	if (fb->client != NULL)
+		kms_fb_unlink(sc, fb);
+	kms_fb_put(sc, fb);
+	return (0);
+}
+
+static int
+kms_wait_vblank(struct kms_client *client, union kms_wait_vblank *arg)
+{
+	struct kms_queued *q;
+	struct kms_softc *sc;
+	struct timeval tv;
+	uint32_t seq, target, type;
+	int error;
+
+	sc = client->sc;
+	type = arg->request.type;
+	if ((type & ~(KMS_VBLANK_RELATIVE | KMS_VBLANK_EVENT |
+	    KMS_VBLANK_NEXTONMISS)) != 0 || sc->fb == NULL)
+		return (EINVAL);
+	seq = kms_seq(sc);
+	target = arg->request.sequence;
+	if ((type & KMS_VBLANK_RELATIVE) != 0)
+		target += seq;
+	if ((type & KMS_VBLANK_NEXTONMISS) != 0 &&
+	    (int32_t)(seq - target) >= 0)
+		target = seq + 1;
+
+	if ((type & KMS_VBLANK_EVENT) != 0) {
+		q = kms_event_alloc(client, KMS_EVENT_VBLANK,
+		    arg->request.signal);
+		if (q == NULL)
+			return (ENOMEM);
+		q->target = target;
+		if ((int32_t)(seq - target) >= 0)
+			kms_event_send(sc, q, seq);
+		else {
+			TAILQ_INSERT_TAIL(&sc->waits, q, link);
+			wakeup(&sc->worker);
+		}
+		arg->reply.sequence = target;
+		return (0);
+	}
+
+	error = 0;
+	while ((int32_t)(seq - target) < 0 && error == 0) {
+		error = kms_sleep_until(&sc->waits, sc, PCATCH, "kmswvb",
+		    sc->start + (seq + 1) * KMS_PERIOD);
+		if (error == EWOULDBLOCK)
+			error = 0;
+		seq = kms_seq(sc);
+	}
+	tv = sbttotv(sc->start + seq * KMS_PERIOD);
+	arg->reply.type = type;
+	arg->reply.sequence = seq;
+	arg->reply.tv_sec = tv.tv_sec;
+	arg->reply.tv_usec = tv.tv_usec;
+	return (error);
+}
+
+/* The master is the first one that opens the device. */
+static int
+kms_set_master(struct kms_client *client, bool set)
+{
+	struct kms_softc *sc;
+
+	sc = client->sc;
+	if (set) {
+		if (sc->master != NULL && sc->master != client)
+			return (EBUSY);
+		sc->master = client;
+		return (0);
+	}
+	if (sc->master != client)
+		return (EINVAL);
+	/* The next master has to set up the display again. */
+	kms_off(sc);
+	if (sc->master == client)
+		sc->master = NULL;
+	return (0);
+}
+
+static int
+kms_ioctl_locked(struct kms_client *client, u_long cmd, caddr_t data)
+{
+	struct kms_connector_set_property *cprop;
+	struct kms_plane_resources *planes;
+	struct kms_obj_set_property *oprop;
+	struct kms_client_cap *cap;
+	struct kms_softc *sc;
+	uint32_t plane;
+
+	sc = client->sc;
+	switch (cmd) {
+	case KMS_GET_MAGIC:
+		/* Only root can open the device, so all are trusted. */
+		((struct kms_auth *)data)->magic = 1;
+		return (0);
+	case KMS_AUTH_MAGIC:
+		if (sc->master != client)
+			return (EACCES);
+		return (((struct kms_auth *)data)->magic == 1 ? 0 : EINVAL);
+	case KMS_SET_CLIENT_CAP:
+		cap = (struct kms_client_cap *)data;
+		if (cap->cap != KMS_CLIENT_CAP_UNIVERSAL_PLANES)
+			return (EOPNOTSUPP);
+		if (cap->value > 1)
+			return (EINVAL);
+		client->planes = cap->value != 0;
+		return (0);
+	case KMS_SET_MASTER:
+		return (kms_set_master(client, true));
+	case KMS_DROP_MASTER:
+		return (kms_set_master(client, false));
+	case KMS_WAIT_VBLANK:
+		return (kms_wait_vblank(client,
+		    (union kms_wait_vblank *)data));
+	case KMS_GETRESOURCES:
+		return (kms_get_resources(client,
+		    (struct kms_resources *)data));
+	case KMS_GETCRTC:
+		return (kms_get_crtc(sc, (struct kms_crtc *)data));
+	case KMS_SETCRTC:
+		return (kms_set_crtc(client, (struct kms_crtc *)data));
+	case KMS_GETENCODER:
+		return (kms_get_encoder(sc, (struct kms_encoder *)data));
+	case KMS_GETCONNECTOR:
+		return (kms_get_connector(sc, (struct kms_connector *)data));
+	case KMS_GETPROPERTY:
+		return (kms_get_property((struct kms_get_property *)data));
+	case KMS_SETPROPERTY:
+		cprop = (struct kms_connector_set_property *)data;
+		return (kms_set_property(client, cprop->connector_id,
+		    cprop->prop_id, cprop->value));
+	case KMS_OBJ_GETPROPERTIES:
+		return (kms_obj_get_properties(sc,
+		    (struct kms_obj_get_properties *)data));
+	case KMS_OBJ_SETPROPERTY:
+		oprop = (struct kms_obj_set_property *)data;
+		return (kms_set_property(client, oprop->obj_id, oprop->prop_id,
+		    oprop->value));
+	case KMS_ADDFB:
+		return (kms_add_fb1(client, (struct kms_fb_cmd *)data));
+	case KMS_ADDFB2:
+		return (kms_add_fb2(client, (struct kms_fb_cmd2 *)data));
+	case KMS_RMFB:
+		return (kms_rm_fb(client, *(uint32_t *)data));
+	case KMS_PAGE_FLIP:
+		return (kms_page_flip(client, (struct kms_page_flip *)data));
+	case KMS_DIRTYFB:
+		return (kms_dirty(client, (struct kms_dirty *)data));
+	case KMS_GETPLANERESOURCES:
+		planes = (struct kms_plane_resources *)data;
+		plane = KMS_ID_PLANE;
+		return (kms_array_out(planes->plane_id_ptr,
+		    &planes->count_planes, &plane, client->planes ? 1 : 0,
+		    sizeof(plane)));
+	case KMS_GETPLANE:
+		return (kms_get_plane(sc, (struct kms_plane *)data));
+	default:
+		return (EINVAL);
+	}
+}
+
+/* EAGAIN must not be returned: libdrm repeats the request until it ends. */
+static int
+kms_ioctl(struct cdev *cdev, u_long cmd, caddr_t data, int fflag,
+    struct thread *td)
+{
+	struct kms_map_dumb *map;
+	struct kms_client *client;
+	struct kms_softc *sc;
+	int error;
+
+	error = devfs_get_cdevpriv((void **)&client);
+	if (error != 0)
+		return (error);
+	sc = client->sc;
+	switch (cmd) {
+	case FIONBIO:
+	case FIOASYNC:
+		return (0);
+	case V3D_DRM_VERSION:
+		return (kms_version((struct v3d_drm_version *)data));
+	case V3D_DRM_GET_CAP:
+		return (kms_get_cap((struct v3d_drm_get_cap *)data));
+	case V3D_DRM_GEM_CLOSE:
+		return (kms_close_handle(client,
+		    ((struct v3d_drm_gem_close *)data)->handle));
+	case V3D_DRM_PRIME_TO_FD:
+		return (kms_prime_to_fd(client,
+		    (struct v3d_drm_prime_handle *)data, td));
+	case V3D_DRM_PRIME_FROM_FD:
+		return (kms_prime_from_fd(client,
+		    (struct v3d_drm_prime_handle *)data, td));
+	case KMS_CREATE_DUMB:
+		return (kms_create_dumb(client,
+		    (struct kms_create_dumb *)data));
+	case KMS_DESTROY_DUMB:
+		return (kms_close_handle(client,
+		    ((struct kms_destroy_dumb *)data)->handle));
+	case KMS_MAP_DUMB:
+		map = (struct kms_map_dumb *)data;
+		map->offset = (uint64_t)map->handle << 32;
+		sx_xlock(&sc->lock);
+		if (v3d_handle_find(&client->handles, map->handle) == NULL)
+			error = ENOENT;
+		sx_xunlock(&sc->lock);
+		return (error);
+	default:
+		sx_xlock(&sc->lock);
+		error = kms_ioctl_locked(client, cmd, data);
+		sx_xunlock(&sc->lock);
+		return (error);
+	}
+}
+
+static int
+kms_mmap_single(struct cdev *cdev, vm_ooffset_t *offset, vm_size_t size,
+    struct vm_object **objp, int nprot)
+{
+	struct kms_client *client;
+	struct kms_softc *sc;
+	struct kms_bo *bo;
+	uint64_t len, start;
+	int error;
+
+	error = devfs_get_cdevpriv((void **)&client);
+	if (error != 0)
+		return (error);
+	if ((nprot & VM_PROT_EXECUTE) != 0)
+		return (EACCES);
+	if (*offset < 0)
+		return (EINVAL);
+
+	sc = client->sc;
+	start = (uint32_t)*offset;
+	sx_xlock(&sc->lock);
+	bo = v3d_handle_find(&client->handles, *offset >> 32);
+	len = bo != NULL ? ptoa((uint64_t)bo->npages) : 0;
+	if (start >= len || size > len - start)
+		error = EINVAL;
+	else {
+		*objp = v3d_dmabuf_object(bo->db);
+		vm_object_reference(*objp);
+		*offset = start;
+	}
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+/* Returns as many whole events as fit. */
+static int
+kms_read(struct cdev *cdev, struct uio *uio, int ioflag)
+{
+	struct kms_client *client;
+	struct kms_softc *sc;
+	struct kms_queued *q;
+	bool some;
+	int error;
+
+	error = devfs_get_cdevpriv((void **)&client);
+	if (error != 0)
+		return (error);
+	sc = client->sc;
+	some = false;
+	while (error == 0 && uio->uio_resid >= sizeof(q->event)) {
+		mtx_lock(&sc->event_mtx);
+		while ((q = TAILQ_FIRST(&client->events)) == NULL && !some &&
+		    error == 0) {
+			if ((ioflag & O_NONBLOCK) != 0)
+				error = EWOULDBLOCK;
+			else
+				error = msleep(&client->events, &sc->event_mtx,
+				    PCATCH, "kmsrd", 0);
+		}
+		if (q != NULL) {
+			TAILQ_REMOVE(&client->events, q, link);
+			client->nevents--;
+		}
+		mtx_unlock(&sc->event_mtx);
+		if (q == NULL)
+			break;
+		error = uiomove(&q->event, sizeof(q->event), uio);
+		free(q, M_KMS);
+		some = true;
+	}
+	return (error);
+}
+
+static int
+kms_poll(struct cdev *cdev, int events, struct thread *td)
+{
+	struct kms_client *client;
+	struct kms_softc *sc;
+	int revents;
+
+	if (devfs_get_cdevpriv((void **)&client) != 0)
+		return (POLLHUP);
+	sc = client->sc;
+	revents = 0;
+	mtx_lock(&sc->event_mtx);
+	if (!TAILQ_EMPTY(&client->events))
+		revents = events & (POLLIN | POLLRDNORM);
+	else if ((events & (POLLIN | POLLRDNORM)) != 0)
+		selrecord(td, &client->sel);
+	mtx_unlock(&sc->event_mtx);
+	return (revents);
+}
+
+static void
+kms_filt_detach(struct knote *kn)
+{
+	struct kms_client *client;
+
+	client = kn->kn_hook;
+	knlist_remove(&client->sel.si_note, kn, 0);
+}
+
+static int
+kms_filt_event(struct knote *kn, long hint)
+{
+	struct kms_client *client;
+
+	client = kn->kn_hook;
+	mtx_assert(&client->sc->event_mtx, MA_OWNED);
+	kn->kn_data = TAILQ_EMPTY(&client->events) ? 0 :
+	    sizeof(struct kms_event);
+	return (kn->kn_data != 0);
+}
+
+static const struct filterops kms_filterops = {
+	.f_isfd =	1,
+	.f_detach =	kms_filt_detach,
+	.f_event =	kms_filt_event,
+	.f_copy =	knote_triv_copy,
+};
+
+static int
+kms_kqfilter(struct cdev *cdev, struct knote *kn)
+{
+	struct kms_client *client;
+	int error;
+
+	error = devfs_get_cdevpriv((void **)&client);
+	if (error != 0)
+		return (error);
+	if (kn->kn_filter != EVFILT_READ)
+		return (EINVAL);
+	kn->kn_fop = &kms_filterops;
+	kn->kn_hook = client;
+	knlist_add(&client->sel.si_note, kn, 0);
+	return (0);
+}
+
+/* The last close of the file */
+static void
+kms_client_dtor(void *arg)
+{
+	struct kms_queued *q, *qtmp;
+	struct kms_client *client;
+	struct kms_fb *fb, *ftmp;
+	struct kms_softc *sc;
+	uint32_t i;
+
+	client = arg;
+	sc = client->sc;
+	sx_xlock(&sc->lock);
+	/* The next image may be from this file, or have an event for it. */
+	kms_wait_idle(sc);
+	if (sc->master == client ||
+	    (sc->fb != NULL && sc->fb->client == client))
+		kms_off(sc);
+	if (sc->master == client)
+		sc->master = NULL;
+	TAILQ_FOREACH_SAFE(q, &sc->waits, link, qtmp) {
+		if (q->client == client) {
+			TAILQ_REMOVE(&sc->waits, q, link);
+			free(q, M_KMS);
+		}
+	}
+	TAILQ_FOREACH_SAFE(fb, &sc->fbs, link, ftmp) {
+		if (fb->client == client)
+			kms_fb_unlink(sc, fb);
+	}
+	for (i = 0; i < client->handles.size; i++) {
+		if (client->handles.table[i] != NULL)
+			kms_bo_put(sc, client->handles.table[i]);
+	}
+	sc->nclients--;
+	sx_xunlock(&sc->lock);
+
+	while ((q = TAILQ_FIRST(&client->events)) != NULL) {
+		TAILQ_REMOVE(&client->events, q, link);
+		free(q, M_KMS);
+	}
+	seldrain(&client->sel);
+	knlist_clear(&client->sel.si_note, 0);
+	knlist_destroy(&client->sel.si_note);
+	v3d_handles_free(&client->handles);
+	free(client, M_KMS);
+}
+
+static int
+kms_open(struct cdev *cdev, int oflags, int devtype, struct thread *td)
+{
+	struct kms_client *client;
+	struct kms_softc *sc;
+	int error;
+
+	if ((oflags & (FREAD | FWRITE)) != (FREAD | FWRITE))
+		return (EACCES);
+	sc = cdev->si_drv1;
+	client = malloc(sizeof(*client), M_KMS, M_WAITOK | M_ZERO);
+	client->sc = sc;
+	TAILQ_INIT(&client->events);
+	knlist_init_mtx(&client->sel.si_note, &sc->event_mtx);
+	sx_xlock(&sc->lock);
+	error = sc->dying ? ENXIO : 0;
+	if (error == 0) {
+		sc->nclients++;
+		if (sc->master == NULL)
+			sc->master = client;
+	}
+	sx_xunlock(&sc->lock);
+	if (error != 0) {
+		knlist_destroy(&client->sel.si_note);
+		free(client, M_KMS);
+		return (error);
+	}
+	error = devfs_set_cdevpriv(client, kms_client_dtor);
+	if (error != 0)
+		kms_client_dtor(client);
+	return (error);
+}
+
+static struct cdevsw kms_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_open =	kms_open,
+	.d_read =	kms_read,
+	.d_ioctl =	kms_ioctl,
+	.d_poll =	kms_poll,
+	.d_kqfilter =	kms_kqfilter,
+	.d_mmap_single = kms_mmap_single,
+	.d_name =	"rpi_kms",
+};
+
+/*
+ * Module
+ */
+
+/* The firmware does not tell the timing, so this is a common one. */
+static void
+kms_mode_init(struct kms_softc *sc)
+{
+	struct kms_mode *mode;
+
+	mode = &sc->mode;
+	mode->hdisplay = sc->width;
+	mode->hsync_start = mode->hdisplay + 48;
+	mode->hsync_end = mode->hsync_start + 32;
+	mode->htotal = mode->hsync_end + 80;
+	mode->vdisplay = sc->height;
+	mode->vsync_start = mode->vdisplay + 3;
+	mode->vsync_end = mode->vsync_start + 5;
+	mode->vtotal = mode->vsync_end + 23;
+	mode->clock = (uint32_t)mode->htotal * mode->vtotal * KMS_RATE / 1000;
+	mode->vrefresh = KMS_RATE;
+	mode->flags = KMS_MODE_NHSYNC | KMS_MODE_NVSYNC;
+	mode->type = KMS_MODE_PREFERRED | KMS_MODE_DRIVER;
+	snprintf(mode->name, sizeof(mode->name), "%ux%u", sc->width,
+	    sc->height);
+}
+
+static int
+kms_check_console(struct kms_softc *sc)
+{
+	struct fb_info *info;
+
+	info = kms_console_info();
+	if (info == NULL || info->fb_vbase == 0 || info->fb_pbase == 0) {
+		printf("rpi_kms: the console has no framebuffer\n");
+		return (ENXIO);
+	}
+	if (info->fb_bpp != 32 || info->fb_width <= 0 ||
+	    info->fb_height <= 0 || info->fb_width > KMS_MAX_SIZE ||
+	    info->fb_height > KMS_MAX_SIZE ||
+	    info->fb_stride < info->fb_width * KMS_BYTES ||
+	    (uint64_t)info->fb_stride * info->fb_height >
+	    (uint64_t)info->fb_size) {
+		printf("rpi_kms: %dx%d with %d bits is not supported\n",
+		    info->fb_width, info->fb_height, info->fb_bpp);
+		return (ENXIO);
+	}
+	if (info->fb_rgboffs.red == 16 && info->fb_rgboffs.green == 8 &&
+	    info->fb_rgboffs.blue == 0) {
+		sc->formats[0] = KMS_FOURCC('X', 'R', '2', '4');
+		sc->formats[1] = KMS_FOURCC('A', 'R', '2', '4');
+	} else if (info->fb_rgboffs.red == 0 && info->fb_rgboffs.green == 8 &&
+	    info->fb_rgboffs.blue == 16) {
+		sc->formats[0] = KMS_FOURCC('X', 'B', '2', '4');
+		sc->formats[1] = KMS_FOURCC('A', 'B', '2', '4');
+	} else {
+		printf("rpi_kms: unknown order of the colors\n");
+		return (ENXIO);
+	}
+	sc->info = info;
+	sc->width = info->fb_width;
+	sc->height = info->fb_height;
+	return (0);
+}
+
+/* Tells libdrm what the device is, see v3d(4). */
+static void
+kms_add_sysctls(struct kms_softc *sc)
+{
+	struct sysctl_oid *oid;
+	char name[8];
+
+	sysctl_ctx_init(&sc->sysctl_ctx);
+	oid = SYSCTL_ADD_NODE(&sc->sysctl_ctx, SYSCTL_STATIC_CHILDREN(_hw),
+	    OID_AUTO, "dri", CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, "DRI Graphics");
+	snprintf(name, sizeof(name), "%d", KMS_MINOR);
+	oid = SYSCTL_ADD_NODE(&sc->sysctl_ctx, SYSCTL_CHILDREN(oid), OID_AUTO,
+	    name, CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, "Display device");
+	SYSCTL_ADD_STRING(&sc->sysctl_ctx, SYSCTL_CHILDREN(oid), OID_AUTO,
+	    "busid", CTLFLAG_RD, "platform:/rpi_kms", 0,
+	    "Bus and name of the device");
+	SYSCTL_ADD_STRING(&sc->sysctl_ctx, SYSCTL_CHILDREN(oid), OID_AUTO,
+	    "compatible", CTLFLAG_RD, "freebsd,rpi-kms", 0,
+	    "Compatible strings of the device");
+}
+
+static int
+kms_load(struct kms_softc *sc)
+{
+	struct make_dev_args args;
+	int error;
+
+	if (kms_enable == 0) {
+		printf("rpi_kms: disabled, see hw.rpi_kms.enable\n");
+		return (0);
+	}
+	error = kms_check_console(sc);
+	if (error != 0)
+		return (error);
+	/*
+	 * The mapping of the console can be that of device memory, which
+	 * memset() and memcpy() must not be used with: it does not allow
+	 * DC ZVA, nor accesses that are not aligned.
+	 */
+	sc->screen = pmap_mapdev_attr(sc->info->fb_pbase, sc->info->fb_size,
+	    VM_MEMATTR_WRITE_COMBINING);
+	if (sc->screen == NULL)
+		return (ENOMEM);
+	kms_mode_init(sc);
+	sx_init(&sc->lock, "rpi_kms");
+	mtx_init(&sc->event_mtx, "rpi_kms events", NULL, MTX_DEF);
+	TAILQ_INIT(&sc->fbs);
+	TAILQ_INIT(&sc->waits);
+	sc->start = sbinuptime();
+	error = kproc_create(kms_worker, sc, &sc->worker, 0, 0, "rpi_kms");
+	if (error != 0)
+		goto fail;
+	kms_add_sysctls(sc);
+
+	make_dev_args_init(&args);
+	args.mda_flags = MAKEDEV_CHECKNAME | MAKEDEV_WAITOK;
+	args.mda_devsw = &kms_cdevsw;
+	args.mda_uid = UID_ROOT;
+	args.mda_gid = GID_WHEEL;
+	args.mda_mode = 0600;
+	args.mda_si_drv1 = sc;
+	error = make_dev_s(&args, &sc->cdev, "dri/card%d", KMS_MINOR);
+	if (error == 0) {
+		printf("rpi_kms: %ux%u, copied to the framebuffer at %#jx\n",
+		    sc->width, sc->height, (uintmax_t)sc->info->fb_pbase);
+		return (0);
+	}
+	sc->cdev = NULL;
+	sysctl_ctx_free(&sc->sysctl_ctx);
+	sx_xlock(&sc->lock);
+	sc->worker_stop = true;
+	wakeup(&sc->worker);
+	sx_sleep(sc->worker, &sc->lock, 0, "kmsend", 0);
+	sx_xunlock(&sc->lock);
+fail:
+	printf("rpi_kms: cannot create the device: %d\n", error);
+	mtx_destroy(&sc->event_mtx);
+	sx_destroy(&sc->lock);
+	pmap_unmapdev(sc->screen, sc->info->fb_size);
+	return (error);
+}
+
+static int
+kms_unload(struct kms_softc *sc)
+{
+	if (sc->cdev == NULL)
+		return (0);
+	sx_xlock(&sc->lock);
+	if (sc->nclients != 0) {
+		sx_xunlock(&sc->lock);
+		return (EBUSY);
+	}
+	sc->dying = true;
+	sx_xunlock(&sc->lock);
+	destroy_dev(sc->cdev);
+	sysctl_ctx_free(&sc->sysctl_ctx);
+	sx_xlock(&sc->lock);
+	sc->worker_stop = true;
+	wakeup(&sc->worker);
+	/* It ends without the lock, and then wakes this up. */
+	sx_sleep(sc->worker, &sc->lock, 0, "kmsend", 0);
+	sx_xunlock(&sc->lock);
+	mtx_destroy(&sc->event_mtx);
+	sx_destroy(&sc->lock);
+	pmap_unmapdev(sc->screen, sc->info->fb_size);
+	return (0);
+}
+
+static int
+kms_modevent(module_t mod, int what, void *arg)
+{
+	switch (what) {
+	case MOD_LOAD:
+		return (kms_load(&kms_softc));
+	case MOD_UNLOAD:
+		return (kms_unload(&kms_softc));
+	default:
+		return (EOPNOTSUPP);
+	}
+}
+
+/* After the console and v3d(4), if this is not a module */
+DEV_MODULE_ORDERED(rpi_kms, kms_modevent, NULL, SI_ORDER_ANY);
+MODULE_VERSION(rpi_kms, 1);
+MODULE_DEPEND(rpi_kms, v3d, 1, 1, 1);

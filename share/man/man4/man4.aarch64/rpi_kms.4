@@ -1,0 +1,130 @@
+.\"-
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions
+.\" are met:
+.\" 1. Redistributions of source code must retain the above copyright
+.\"    notice, this list of conditions and the following disclaimer.
+.\" 2. Redistributions in binary form must reproduce the above copyright
+.\"    notice, this list of conditions and the following disclaimer in the
+.\"    documentation and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+.\" ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+.\" ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+.\" OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+.\" HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+.\" LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+.\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+.\" SUCH DAMAGE.
+.\"
+.Dd December 27, 2026
+.Dt RPI_KMS 4 aarch64
+.Os
+.Sh NAME
+.Nm rpi_kms
+.Nd minimal DRM display device for the Raspberry Pi 5
+.Sh SYNOPSIS
+To load the driver as a module after the system has booted:
+.Bd -literal -offset indent
+kenv hw.rpi_kms.enable=1
+kldload rpi_kms
+.Ed
+.Pp
+To compile it into the kernel:
+.Bd -ragged -offset indent
+.Cd "device v3d"
+.Cd "device rpi_kms"
+.Ed
+.Sh DESCRIPTION
+The
+.Nm
+driver lets programs show images on the display with a part of the DRM interface
+that Linux has for this
+.Pq KMS .
+Together with the render node of
+.Xr v3d 4 ,
+Mesa can draw to the display without a window system.
+.Pp
+The driver does not access the hardware of the display.
+It copies the images to the framebuffer that the firmware has set up, and that
+.Xr vt 4
+uses for the console.
+This has some consequences:
+.Bl -bullet
+.It
+There is one display with one mode, the one that the firmware has chosen.
+A display that is connected or removed later is not noticed.
+.It
+Images are copied 60 times per second at most.
+This is not related to the real refresh of the display, so that images may tear.
+The times and numbers of the refreshes are simulated.
+.It
+A program that draws into an image that is already on the display has to
+announce this with the request
+.Dv DIRTYFB .
+.It
+There are no hardware cursor, no overlays, no gamma table and no atomic
+requests.
+.El
+.Pp
+The console does not draw while a program uses the display.
+This includes messages of the kernel, even those of a panic, so a serial console
+or a login over the network is useful.
+Once the program has closed the device, the console draws all of its text again.
+.Pp
+Buffers can be passed between this device,
+.Xr v3d 4
+and programs as descriptors, the dma-bufs of Linux.
+An image is shown once the jobs of the GPU that draw it are done.
+.Pp
+The device belongs to root and has to be opened for reading and writing.
+The first program that opens it can change the display, and others only after
+this one has closed it or has given up its right.
+Libdrm needs the same patch as for
+.Xr v3d 4 .
+.Sh LOADER TUNABLES
+.Bl -tag -width "hw.rpi_kms.enable"
+.It Va hw.rpi_kms.enable
+Set to 1 to create the device.
+The default is 0.
+.It Va hw.rpi_kms.mem
+Limit of the memory that all programs together can allocate for images with this
+device, in MB.
+The default is 256.
+.El
+.Sh SYSCTL VARIABLES
+.Bl -tag -width "hw.rpi_kms.copy_us"
+.It Va hw.rpi_kms.flips
+Number of images that were displayed.
+.It Va hw.rpi_kms.waits
+How often an image was not shown at a refresh because the GPU had not finished
+it.
+.It Va hw.rpi_kms.copy_us
+Time of the last copy of a whole image, in microseconds.
+.It Va hw.dri.1.busid , hw.dri.1.compatible
+For libdrm.
+.El
+.Sh FILES
+.Bl -tag -width "/dev/dri/card1"
+.It Pa /dev/dri/card1
+Display device
+.El
+.Sh SEE ALSO
+.Xr kenv 1 ,
+.Xr v3d 4 ,
+.Xr vt 4 ,
+.Xr kldload 8
+.Sh CAVEATS
+All tests of the driver have only passed in a virtual machine so far, where the
+GPU cannot draw.
+.Pp
+Only framebuffers of the console with 32 bits per pixel are supported.
+.Pp
+The overlay
+.Pa vc4-kms-v3d-pi5
+must not be used, as it turns off the framebuffer of the firmware.

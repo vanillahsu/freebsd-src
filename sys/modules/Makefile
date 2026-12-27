@@ -359,6 +359,7 @@ SUBDIR=	\
 	rge \
 	rl \
 	${_rockchip} \
+	${_rpi_kms} \
 	rtsx \
 	${_rtw88} \
 	${_rtw89} \
@@ -705,6 +706,7 @@ _mpi3mr=mpi3mr
 .if ${MACHINE_CPUARCH} == "aarch64"
 _genet=		genet
 .if !empty(OPT_FDT)
+_rpi_kms=	rpi_kms
 _v3d=		v3d
 .endif
 .endif
