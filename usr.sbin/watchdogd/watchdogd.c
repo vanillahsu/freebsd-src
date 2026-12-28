@@ -75,7 +75,7 @@ static int debugging = 0;
 static int end_program = 0;
 static const char *pidfile = _PATH_VARRUN "watchdogd.pid";
 static sbintime_t timeout = 128 * SBT_1S;
-static u_int exit_timeout = WD_TO_NEVER;
+static sbintime_t exit_timeout = 0;
 static u_int pretimeout = 0;
 static u_int timeout_sec;
 static u_int nap = 10;
@@ -446,6 +446,9 @@ watchdog_onoff(int onoff)
 		/* pat one more time for good measure */
 		return watchdog_patpat(timeout);
 	 } else {
+		/* Leave it running for this long, so that a hang is noticed. */
+		if (exit_timeout != 0)
+			return watchdog_patpat(exit_timeout);
 		return watchdog_control(WD_CTRL_DISABLE);
 	 }
 failsafe:
@@ -699,8 +702,6 @@ parseargs(int argc, char *argv[])
 			break;
 		case 'x':
 			exit_timeout = parse_timeout_to_sbt(c, NULL, optarg);
-			if (exit_timeout != 0)
-				exit_timeout |= WD_ACTIVE;
 			break;
 		case 0:
 			lopt = longopts[longindex].name;

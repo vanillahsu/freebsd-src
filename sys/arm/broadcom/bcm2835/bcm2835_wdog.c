@@ -346,11 +346,12 @@ bcmwd_bcm2712_reboot(void *private, int howto)
 {
 	struct bcmwd_softc *sc;
 
+	/* "watchdogd -x" leaves it armed, and a halted board must stay halted. */
+	sc = private;
+	bcmwd_bcm2712_disarm(sc);
 	if ((howto & (RB_HALT | RB_POWEROFF)) != 0)
 		return;
 
-	sc = private;
-	bcmwd_bcm2712_disarm(sc);
 	mtx_lock_spin(&sc->mtx);
 	bcmwd_start(sc, BCMWD_SBT_TO_TICKS(BCMWD_REBOOT_GUARD));
 	mtx_unlock_spin(&sc->mtx);
