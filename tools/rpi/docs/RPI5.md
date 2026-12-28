@@ -553,7 +553,9 @@ sh desktop.sh stop
 - 需要 OpenGL 3.2 以上、OpenGL ES 1,或在 X11 上使用 EGL 的程式會無法啟動,請用 `cpu-run 程式` 啟動,它就只用官方的 Mesa。X11 不支援 GPU,請讓程式改用 Wayland(例如 `SDL_VIDEODRIVER=wayland`、`QT_QPA_PLATFORM=wayland`)。
 - 桌面之外(例如從 ssh)仍要用 `bin/gpu-run 程式`。
 - 桌面在 `ttyv8` 執行,執行期間主控台不繪圖。核心 panic 或進入除錯器(DDB)時,螢幕會改為顯示文字(2026-12-27 加入;panic 已在實機的桌面執行中確認,DDB 只在 VM 測過)。
-- 記錄在腳本旁的 `desktop-log/`。
+- A/B 系統的 `/boot` 唯讀,`nextboot` 不能用;自己的開機設定放在 `/boot/loader.conf.local`,預設核心在做映像時用 `-K` 選。
+- 記錄在腳本旁的 `desktop-log/`;唯讀的 A/B 系統則在 `/var/log/rpi5-desktop/`。
+- 用 `build-image.sh -A -P` 做的系統已經有這些套件,不用(也不能)`pkg install`,見 [specs/ab-update.md](specs/ab-update.md)。
 
 ## 監控
 

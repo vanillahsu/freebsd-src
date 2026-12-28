@@ -30,6 +30,7 @@ paths() {
 		cd $D/cur 2> /dev/null && for f in ssh/ssh_host_*; do echo "$f"; done
 		for l in /etc/keep.list $D/cur/keep.list; do
 			[ ! -f $l ] || sed -e 's/#.*//' -e 's/[[:space:]]*$//' \
+			    -e 's,^/usr/local/etc/,/etc/local/,' \
 			    -e 's,^/etc/,,' $l
 		done
 	) | grep -vE '[*[:space:]]|^$|^/|(^|/)\.\.(/|$)' | while read -r l; do
@@ -46,7 +47,8 @@ paths() {
 
 # Files in the kept directories that are not kept
 odd() {
-	[ ! -f /etc/keep.list ] || (cd /etc && sed -e 's/#.*//' -e 's,^/etc/,,' \
+	[ ! -f /etc/keep.list ] || (cd /etc && sed -e 's/#.*//' \
+	    -e 's,^/usr/local/etc/,/etc/local/,' -e 's,^/etc/,,' \
 	    keep.list | while read -r l; do
 		[ ! -d "$l" ] || find "$l" -name '*[[:space:]]*'
 	done) | sed 's/^/NOT KEPT, it has a space in its name: /'
@@ -117,7 +119,7 @@ accounts() {
 	/^#/ || NF < 3 { if (file == 3) print; next }
 	file == 2 {
 		if ($3 >= 1000 && $3 <= 65532) group[++n] = $0
-		else member[$1] = $4
+		else { member[$1] = $4; line[$1] = $1 OFS $2 OFS $3 }
 		next
 	}
 	$3 >= 1000 && $3 <= 65532 { next }
@@ -145,6 +147,14 @@ accounts() {
 		for (i = 1; i <= n; i++) {
 			split(group[i], f, ":")
 			if (!(f[1] in seen)) print group[i]
+		}
+		# Groups of packages that only the other system has
+		for (g in member) {
+			if (g in seen) continue
+			k = split(member[g], m, ","); $4 = ""; split("", in4)
+			for (i = 1; i <= k; i++)
+				if (m[i] in user) add(m[i])
+			if ($4 != "") print line[g], $4
 		}
 	}' "$t/master.passwd" "$s/group" /etc/group > "$t/group" &&
 	valid master.passwd "$t/master.passwd" && valid group "$t/group" &&

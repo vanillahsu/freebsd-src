@@ -42,7 +42,8 @@ make_partitions() {
 	[ -n "$total" ] && [ -n "$first" ] && [ -n "$used" ] || return 1
 	m=2048
 	sys=$((6 * 1024 * m))
-	max=$((total * 2 / 5 / m * m))
+	# The rest must have room for an update and its unpacked copy.
+	max=$((total * 35 / 100 / m * m))
 	[ $sys -le $max ] || sys=$max
 	swap=$((total / 10 / m * m))
 	[ $swap -le $((4 * 1024 * m)) ] || swap=$((4 * 1024 * m))

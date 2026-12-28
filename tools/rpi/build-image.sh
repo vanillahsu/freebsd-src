@@ -8,7 +8,7 @@
 # from rpi5-test-kernel/rpi5-kms-test.txz, if it exists (mesa-rpi5/build.sh).
 #
 # usage: build-image.sh [-A] [-B board] [-b bootdir] [-k key.pub] [-K conf]
-#                       [-o image] [-s size]
+#                       [-o image] [-P packages] [-s size]
 #   -B  rpi5 (default) or rpi4, which is also for the CM4
 #   -b  files for the FAT partition: u-boot.bin, *.dtb, overlays/ ...
 #       (default: boot-<board>).  Without u-boot.bin the image boots in QEMU only.
@@ -17,6 +17,8 @@
 #   -K  the default kernel, for example RPI5-NODEBUG (default: RPI5 or RPI4)
 #   -A  room for two read-only systems and a data partition, for the Raspberry
 #       Pi 5 only.  In development, see docs/specs/ab-update.md.
+#   -P  only with -A: also the official packages of rpi5-ab/packages.list, from
+#       this directory (rpi5-ab/packages.py fetch DIR).  Needs QEMU.
 #   -o  the image (default: <board>.img, with -A <board>-ab.img)
 #   -s  size of the root file system (default: 3g), it grows on the first boot
 set -eu
@@ -25,9 +27,9 @@ SRC=$(cd "$HERE/../.." && pwd)
 # Next to the source tree: obj/, tools-xbin/, logs, images and the files that
 # are not in the repository, see README.md
 ROOT=$(cd "${RPI_WORK:-$SRC/..}" && pwd)
-board=rpi5 bootdir= key= conf= out= size=3g ab=no
+board=rpi5 bootdir= key= conf= out= size=3g ab=no pkgs=
 usage() { sed -n '/^# usage/,/^#   -s/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
-while getopts AB:b:k:K:o:s: opt; do
+while getopts AB:b:k:K:o:P:s: opt; do
 	case $opt in
 	A) ab=yes ;;
 	B) board=$OPTARG ;;
@@ -35,6 +37,7 @@ while getopts AB:b:k:K:o:s: opt; do
 	k) key=$OPTARG ;;
 	K) conf=$OPTARG ;;
 	o) out=$OPTARG ;;
+	P) pkgs=$OPTARG ;;
 	s) size=$OPTARG ;;
 	*) usage ;;
 	esac
@@ -48,6 +51,7 @@ rpi4) kern=RPI4 title="Raspberry Pi 4 / CM4" dtbs='bcm2711*.dtb' doc=RPI4.md ;;
 *) die "unknown board $board" ;;
 esac
 [ $ab = no ] || [ $board = rpi5 ] || die "-A is for the Raspberry Pi 5 only"
+[ -z "$pkgs" ] || [ $ab = yes ] || die "-P is for images with -A only"
 : "${bootdir:=$ROOT/boot-$board}" "${conf:=$kern}"
 if [ -z "$out" ]; then
 	out=$ROOT/$board.img
@@ -200,6 +204,11 @@ put firstboot 0644
 
 board_files
 
+if [ -n "$pkgs" ]; then
+	. "$HERE/rpi5-ab/packages.sh"
+	packages "$pkgs"
+fi
+
 if [ -n "$key" ]; then
 	# No password: the user logs in with the key only.  root has no
 	# password on the console, and sshd refuses root and empty passwords.
@@ -227,6 +236,8 @@ fi
 echo "making the file systems"
 # Sorted, because a directory must come before its contents.
 LC_ALL=C sort -u "$meta" | sed -E 's/ (size|time)=[^ ]*//g' > "$dest/METALOG"
+# These keep their times: compiled files of Python and the font cache need them.
+[ -z "$pkgs" ] || cat "$work/pk/out/METALOG" >> "$dest/METALOG"
 ufs="-s $size -f 100000 -o softupdates=1,label=rootfs"
 # Nothing is written to a read-only system, so it needs no free space.
 [ $ab = no ] || ufs="-b 1%"

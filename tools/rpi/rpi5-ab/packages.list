@@ -1,0 +1,8 @@
+# Official packages in the image of build-image.sh -A -P, their dependencies
+# come along.  See packages.py.
+pkg
+cage
+labwc
+foot
+seatd
+dejavu

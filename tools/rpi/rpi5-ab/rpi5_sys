@@ -24,6 +24,19 @@ rpi5_sys_start()
 	case $(cat /data/rpi5-ab/pending 2> /dev/null) in
 	*tried) rm -f /var/db/rpi5-wifi.trying ;;
 	esac
+	# Our manual and scripts in /root are those of this system.
+	for f in /conf/data/root/RPI5.md /conf/data/root/rpi5-*.sh; do
+		[ ! -f "$f" ] || cmp -s "$f" "/root/${f##*/}" || cp -p "$f" /root/
+	done
+	# The directories of the packages, and what they have made for the fonts
+	if [ -f /usr/local/share/rpi5-ab/var.mtree ]; then
+		mtree -deUq -f /usr/local/share/rpi5-ab/var.mtree -p /var > /dev/null
+		f=var/db/fontconfig
+		diff -rq /conf/data/$f /$f > /dev/null 2>&1 || {
+			rm -rf /$f
+			cp -Rp /conf/data/$f /$f
+		}
+	fi
 	if [ -d /usr/local/share/pkgdb ]; then
 		mkdir -p /var/db/pkg
 		mount -t nullfs -o ro /usr/local/share/pkgdb /var/db/pkg

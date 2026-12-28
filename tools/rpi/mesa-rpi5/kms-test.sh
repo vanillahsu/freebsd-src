@@ -13,10 +13,12 @@
 # DELAY is the pause in ms before each step of v3d (default 1000: the kernel
 # log only wakes its readers every 200 ms).
 # Every step is written to the disk before it starts: kms-log/log next to this
-# script.  The driver only copies images to the framebuffer of the firmware, and
+# script, or /var/log/rpi5-kms/log on a read-only system.  The driver only copies images to the framebuffer of the firmware, and
 # does not access the registers of the display.
 cd "$(dirname "$0")" || exit 1
 K=$(uname -i); D=$PWD/kms-log
+# A read-only system, see rpi5-ab
+[ -w "$PWD" ] || D=/var/log/rpi5-kms
 [ "$(id -u)" = 0 ] || { echo "run this as root"; exit 1; }
 # The modules next to this script, or else those of the running kernel
 mod() { if [ -f "$PWD/$K/$1.ko" ]; then echo "$PWD/$K/$1.ko"; else echo "$1"; fi; }

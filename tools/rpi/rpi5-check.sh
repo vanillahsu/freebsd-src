@@ -342,9 +342,10 @@ section() { printf '\n===== %s =====\n' "$1"; }
 	section summary;	cat "$tmp/summary"
 	section "suspicious messages"; cat "$tmp/bad"
 	section "active options"
-	grep -v '^[[:space:]]*#' /boot/loader.conf 2>/dev/null
-	[ -r /boot/efi/config.txt ] && { echo "-- config.txt"
-	    grep -v '^[[:space:]]*#' /boot/efi/config.txt; }
+	for f in /boot/loader.conf /boot/loader.conf.local \
+	    /boot/efi/config.txt /boot/efi/config.user.txt; do
+		[ -r $f ] && { echo "-- $f"; grep -v '^[[:space:]]*#' $f; }
+	done
 	section "console";	sysctl kern.console
 	section "Pi sensors"
 	sysctl dev.rpi_throttle dev.rpi_pmic dev.rpi_fan dev.rpi_rtc \

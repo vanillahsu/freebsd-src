@@ -20,7 +20,10 @@
 #
 # It runs on ttyv8, where no getty reads what the keyboard sends to the console.
 cd "$(dirname "$0")" || exit 1
-D=$PWD; LOG=$D/desktop-log; PID=/var/run/rpi5-desktop.pid
+D=$PWD; LOG=$D/desktop-log
+# A read-only system, see rpi5-ab
+[ -w "$D" ] || LOG=/var/log/rpi5-desktop
+PID=/var/run/rpi5-desktop.pid
 STATE=/var/run/rpi5-desktop.state; EXIT=/var/run/rpi5-desktop.exit
 SOCK=/var/run/seatd.sock; VT=9; TTY=/dev/ttyv8
 PKGS="cage labwc foot seatd dejavu"
@@ -55,14 +58,20 @@ system() {
 	else
 		bad "a kernel that copies with DMA, $k is too old"
 	fi
-	[ "$(uname -i)" != RPI5 ] ||
-	    note "RPI5 is slow, for speed: nextboot -k kernel.RPI5-NODEBUG"
+	if [ "$(uname -i)" != RPI5 ]; then :
+	elif [ -w /boot ]; then
+		note "RPI5 is slow, for speed: nextboot -k kernel.RPI5-NODEBUG"
+	else
+		note "RPI5 is slow, for speed: build the image with -K RPI5-NODEBUG"
+	fi
 	if [ "$(date +%Y)" -ge 2026 ]; then
 		ok "clock: $(date)"
 	else
 		bad "the right time, which https needs: $(date)"
 	fi
-	if [ ! -x /usr/local/bin/labwc ]; then
+	if [ ! -x /usr/local/bin/labwc ] && [ ! -w /usr/local ]; then
+		bad "the packages, this system is read-only: build-image.sh -A -P"
+	elif [ ! -x /usr/local/bin/labwc ]; then
 		free=$(df -m /usr/local | awk 'NR == 2 { print $4 }')
 		if [ "$free" -ge 3000 ]; then
 			ok "$free MB free"
@@ -273,6 +282,11 @@ check)
 	system; programs; user "$2"
 	echo "$fail missing"; [ $fail = 0 ] ;;
 list)
+	if [ ! -w /usr/local ]; then
+		echo "read-only system, its packages come with it: build-image.sh -A -P"
+		[ ! -x /usr/local/sbin/pkg ] || pkg info
+		exit 0
+	fi
 	pkg -N > /dev/null 2>&1 || { echo "first: pkg bootstrap"; exit 1; }
 	pkg install -n -r FreeBSD-ports $PKGS ;;
 cage)
