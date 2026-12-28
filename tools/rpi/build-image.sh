@@ -15,8 +15,8 @@
 #   -k  SSH public key.  Creates the user "freebsd" and enables sshd.  Without
 #       it nothing can log in over the network.
 #   -K  the default kernel, for example RPI5-NODEBUG (default: RPI5 or RPI4)
-#   -A  room for two read-only systems and a data partition, for the Raspberry
-#       Pi 5 only.  In development, see docs/specs/ab-update.md.
+#   -A  two read-only systems and a data partition, so that the board can be
+#       updated without a new SD card, see docs/RPI5.md.  Raspberry Pi 5 only.
 #   -P  only with -A: also the official packages of rpi5-ab/packages.list, from
 #       this directory (rpi5-ab/packages.py fetch DIR).  Needs QEMU.
 #   -o  the image (default: <board>.img, with -A <board>-ab.img)

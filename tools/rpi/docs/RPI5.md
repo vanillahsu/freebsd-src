@@ -27,6 +27,7 @@
 | 新映像 `rpi5.img`(2026-12-27) | 兩個核心都能開機,`rpi5-check.sh -t` 沒有 FAIL,Wi-Fi 可連線,GPU 與螢幕輸出測試 0 個失敗。以下在 `RPI5-NODEBUG` 測得:GPU 畫的方塊 1200 張、每秒 60 張,複製一張 1920×1080 影像 5.1 ms;自動升頻(ARM 1500 MHz)使 shader 從 50.1 降到 26.2 ms、copy 從 12.4 降到 7.1 ms,約高 3 °C;載入、畫圖、卸載 5 輪正常;HDMI 音訊乾淨;`bhyve` 3 輪通過(1 和 4 個 vCPU);Wi-Fi 上 1000 個 ping 掉 5 個 |
 | GPU 長時間滿載(`rpi5-gpu-temp.sh`,2026-12-27) | `RPI5-NODEBUG`,約 30 分鐘,0 個失敗,沒有降頻或欠壓。只有 GPU 滿載 16 分鐘:最高 57.6 °C,風扇第 1 級;GPU 加 4 顆 CPU 滿載 10 分鐘:最高 75.6 °C,風扇第 4 級約 9500 rpm,之後穩定在 71 到 74 °C;停止後 3 分鐘降到約 49 °C。GPU 全程 960 MHz,繪圖速度不變。室溫與外殼未記錄 |
 | 用 DMA 複製影像(`hw.rpi_kms.dma`,2026-12-27) | `RPI5-NODEBUG`,1920×1080、每秒 60 張:CPU 用量從約 33% 降到約 5%(一顆核心為 100%),複製一張仍是 5.1 ms,像素正確,DMA 錯誤 0 次;同時播放 HDMI 音訊聲音乾淨、畫面順暢;載入、畫圖、卸載 10 輪正常。`rpi5.img`(2026-12-27)還沒有這個功能 |
+| A/B 系統與更新(2026-12-28) | 第一次開機、更新、退回、試用中當住或斷電、安裝中斷電都正確;有桌面套件的版本桌面正常;從 Mac 用一個指令更新成功。板子上還沒有實際檢查過簽章。詳細見 [specs/ab-update.md](specs/ab-update.md) |
 | Wayland 桌面(`desktop.sh`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),1920×1080,官方套件加上我們的 Mesa 與 libdrm。`cage` 由 V3D 7.1.10.2 繪圖,沒有錯誤訊息;終端機、鍵盤與滑鼠正常。`labwc` 視窗操作順暢。兩者結束後文字畫面都恢復。`labwc` 以一般使用者 `freebsd` 執行也正常,結束後文字畫面恢復 |
 | Wayland 視窗裡的 OpenGL ES(`gpu-run wlgles`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),`labwc`,一般使用者。V3D 7.1.10.2 在 800×600 視窗、1920×1080 全螢幕與 10-bit 顏色都是每秒 60 張,最長間隔 18 ms,像素檢查全部通過,GPU 沒有失敗的工作或重置。執行中改變視窗大小見下一列 |
 | 桌面版 OpenGL(`gpu-run wlgl`,2026-12-27) | 同上,經由官方套件 `libglvnd` 1.7.0。V3D 7.1.10.2 回報 OpenGL 3.1,包含固定管線與 `glBegin`:800×600 視窗、1920×1080 全螢幕與 10-bit 顏色都是每秒 60 張(第一次執行有一次停頓 332 ms,原因不明,重測時沒有再出現),像素檢查全部通過,GPU 沒有失敗的工作或重置。30 秒內改變視窗大小 250 次,仍是每秒 60 張,最長間隔 18 ms |
@@ -37,7 +38,7 @@
 在 macOS 上,於 `tools/rpi/` 執行;第一次請先執行 `./setup.sh`:
 
 ```sh
-./build-kernel.sh RPI5            # 保留除錯檢查,第一次開機用這個
+./build-kernel.sh RPI5            # 保留除錯檢查,找驅動的問題時用
 ./build-kernel.sh RPI5-NODEBUG    # 平常使用,速度較快
 ```
 
@@ -47,18 +48,30 @@
 
 ## 製作 SD 卡映像
 
-不需要 root,也不需要另一台 FreeBSD:
+不需要 root,也不需要另一台 FreeBSD。平常使用的是 **A/B 映像**:卡上有兩份唯讀的系統,更新時寫到沒在用的那份,新版有問題就自動回到舊版,設定和資料不受影響。
 
 ```sh
 ./build-kernel.sh RPI5
 ./build-kernel.sh RPI5-NODEBUG
 ./build-world.sh                  # 使用者空間,約 10 分鐘,之後會快很多
-./build-image.sh -k ~/.ssh/id_ed25519.pub
+./build-image.sh -A -K RPI5-NODEBUG -k ~/.ssh/id_ed25519.pub
 ```
 
-(Pi 4 與 CM4 用 `./build-image.sh -B rpi4`,見 [RPI4.md](RPI4.md)。)
+產生的檔案在原始碼的上一層目錄:
 
-產生 `rpi5.img`。兩個核心都會裝進去,預設用 `RPI5`,可在開機選單的 Kernel 項目切換到 `kernel.RPI5-NODEBUG`;想改預設值用 `-K RPI5-NODEBUG`。
+| 檔案 | 用途 |
+|---|---|
+| `rpi5-ab.img` | 寫入新的 SD 卡 |
+| `rpi5-ab-update.tar` | 更新已經在用 A/B 系統的板子,見「更新」 |
+
+| 選項 | 作用 |
+|---|---|
+| `-k 公鑰` | 建立使用者 `freebsd` 並啟用 SSH。沒有它就不能從網路登入,也不能用 `update-board.sh` 更新 |
+| `-K RPI5-NODEBUG` | 預設用沒有除錯檢查的核心,速度較快。兩個核心都會裝進去 |
+| `-S 公鑰` | 系統只接受用這把金鑰簽過的更新檔,見「簽章」 |
+| `-P 目錄` | 加入 Wayland 桌面的官方套件,見「Wayland 桌面」 |
+
+(Pi 4 與 CM4 用 `./build-image.sh -B rpi4`,見 [RPI4.md](RPI4.md)。不加 `-A` 的映像見「只有一份系統的映像」。)
 
 在 Pi 5 上開機需要 `boot-rpi5/` 裡的檔案,已從 FreeBSD 套件 `u-boot-rpi-arm64` 2026.10_2 與 `rpi-firmware` 1.20260521 取出(來源與雜湊見 `boot-rpi5/README.txt`):
 
@@ -67,94 +80,101 @@
 | `u-boot.bin` | 韌體載入它,它再載入 FreeBSD |
 | `bcm2712-rpi-5-b.dtb`、`bcm2712d0-rpi-5-b.dtb` | 裝置樹 |
 | `overlays/bcm2712d0.dtbo` | 較新的 D0 板子需要,否則除錯序列埠等設定不正確 |
-| `overlays/imx219.dtbo` | Camera Module 2,在 `config.txt` 啟用後才會用到 |
+| `overlays/imx219.dtbo` | Camera Module 2,在設定裡啟用後才會用到 |
 
 缺少這些檔案時腳本會警告,做出來的映像只能在 QEMU 開機。
 
+- **卡的大小:** 沒有套件時至少 8 GB,有桌面套件時至少 16 GB。
 - **登入:** 主控台用 `root`,沒有密碼。第一次登入後請用 `passwd` 設定。
-- **SSH:** 只有用 `-k` 加入公開金鑰時才會啟用。使用者是 `freebsd`,只能用金鑰登入,再用 `su` 取得 root。
-- **第一次開機**會把根目錄擴展到整張卡;卡大於 15 GB 時會自動建立 swap。
+- **SSH:** 使用者是 `freebsd`,只能用金鑰登入,再用 `su` 取得 root。
+- **第一次開機**會把其餘的空間分給第二份系統、swap 和資料。
 - 映像不含編譯器與測試程式。需要編譯器時用 `FULL=1 ./build-world.sh` 重建,時間會長很多(未測試)。
 
 寫入 SD 卡(**會清除整張卡**,請先用 `diskutil list` 確認編號,把 `N` 換掉):
 
 ```sh
 diskutil unmountDisk /dev/diskN
-sudo dd if=rpi5.img of=/dev/rdiskN bs=4m
+sudo dd if=../../../rpi5-ab.img of=/dev/rdiskN bs=4m
 ```
 
 映像含有你的帳號名稱與電腦名稱(寫在核心版本字串裡),要給別人之前請留意。
-
-2026-12-27 晚上再次重做的 `rpi5.img`(核心版本 `0ab18a484d29`)另外包含:用 DMA 複製影像、支援 OpenGL 與 OpenGL ES 的 Mesa(`rpi5-gpu-run`),以及 Wayland 桌面的啟動腳本 `/usr/local/rpi5-gpu/desktop.sh`(桌面套件要自己安裝,見「Wayland 桌面」一節)。
-
-2026-12-27 上午重做的 `rpi5.img` 以當天的 FreeBSD `main`(`43b3eea902c`)為基礎,加上 GPU 與螢幕輸出(預設關閉)、OpenGL ES 和 GPIO 修正。同一天已在 Pi 5 上從新的 SD 卡開機並通過測試(見「實機測試結果」);之前也在 QEMU 確認兩個核心都能開機、螢幕輸出測試與映像自己的 `bhyve`(1 和 4 個 vCPU)通過。
-
-2026-12-26 重做的 `rpi5.img` 包含到當天為止的所有修正,並在 QEMU 確認兩個核心都能開機、重新開機,自動連線服務會啟動,映像自己的 `bhyve` 可執行 1 和 4 個 vCPU 的虛擬機。2026-12-26 已在 Pi 5 上從 SD 卡開機(`RPI5` 核心),並在開機後自動連上 Wi-Fi。
-
-映像已在 QEMU 驗證:開機、擴展分割區、swap、網路、SSH、兩個核心各自作為預設核心開機,以及用模擬晶片跑完藍牙的韌體載入與掃描。U-Boot 這一段用 QEMU 的 Pi 3 機型測過:同一支 `u-boot.bin` 能從映像載入 loader 與核心並開始執行,之後停在 Pi 3 專屬 SD 驅動的逾時,未修改的核心也一樣。Pi 5 實機上的 U-Boot 可以載入 FreeBSD(需要下一段的修正)。
 
 ### 停在 `U-Boot>`
 
 除錯用的序列埠沒接線時,雜訊會被 U-Boot 當成「按任意鍵」而停止開機。這在 Pi 5 實機上發生過。`build-image.sh` 因此會改寫映像裡 `u-boot.bin` 的內建環境變數(不改程式碼,見 `rpi5-u-boot-fix/patch-u-boot.py`):
 
-- 開機時不再等待按鍵,U-Boot 與 FreeBSD loader 也不讀任何輸入,所以**無法從序列埠操作 U-Boot 或 loader 選單**。需要時,把 `boot-rpi5/u-boot.bin`(原版)複製到 FAT 分割區。
-- 要換核心,在 FreeBSD 裡用 `nextboot -k` 或改 `/boot/loader.conf`。
-- 找不到系統時,畫面會顯示 `SD check` 與 SD 卡的偵測結果。
+- 開機時不再等待按鍵,U-Boot 與 FreeBSD loader 也不讀任何輸入,所以**無法從序列埠操作 U-Boot 或 loader 選單**。
+- 要換核心,見「可調項目」。
+- 只有一份系統的映像找不到系統時,畫面會顯示 `SD check` 與 SD 卡的偵測結果。A/B 系統則會重開,試用中的新版就這樣回到舊版。
 
-## 不換 SD 卡更新(`rpi5-update`)
+## 更新
 
-更新核心、模組,以及映像加上的檔案(Wi-Fi 與藍牙韌體、開機服務、GPU 函式庫與桌面腳本、測試程式)。**不更新** FreeBSD 本身的程式,也不改 `/etc`、`loader.conf`、`config.txt` 和 Wi-Fi 密碼;新版如果需要新的設定,要自己加。
+更新的是整個系統:韌體檔案、U-Boot、核心、FreeBSD 的程式、套件和我們加的檔案。更新過程中隨時斷電,正在用的系統都不受影響。設計與測試結果見 [specs/ab-update.md](specs/ab-update.md)。
 
-在 Mac 上,核心編譯完成後:
+### 從 Mac 用一個指令
 
-```sh
-./build-update.sh                 # 產生 ../../../rpi5-update.txz,約 35 MB;-K RPI5 換成除錯核心
-scp ../../../rpi5-update.txz freebsd@<Pi 的位址>:/tmp/
-```
-
-核心和目前的原始碼不符,或編譯時有未 commit 的修改,會停下來;加 `-f` 可以略過。
-
-在 Pi 上以 root 執行:
+先做好新的映像,再執行:
 
 ```sh
-rm -rf /var/tmp/rpi5-update; tar xf /tmp/rpi5-update.txz -C /var/tmp
-sh /var/tmp/rpi5-update/rpi5-update.sh install
-shutdown -r now
+./update-board.sh freebsd@板子的位址 ../../../rpi5-ab-update.tar
 ```
 
-第一次 `install` 只準備一個開機程式的測試,不安裝任何東西。重開後再執行一次同樣的 `install`:它先確認 loader 真的能把「只用一次」寫回磁碟,才會安裝。不能寫的話,一個會當住的核心就會每次都被選中,所以會拒絕安裝。
+更新檔要簽章時加上 `-k ~/.ssh/rpi5-update`。它會依序傳送、核對、安裝、重開,然後等新版自己檢查完,最後說明新版已成為預設,或已退回舊版和原因。
 
-安裝後重開,用的是新核心。確認正常後:
+- 安裝前,板子的 `su` 會問 root 的密碼。
+- 途中斷線或按了 Ctrl-C,再執行一次同一個指令就會接著做。
+- 板子需要約兩倍更新檔大小的空間(沒有套件約 450 MB,有桌面套件約 1.8 GB)。
 
-```sh
-rpi5-update confirm
-shutdown -r now
-```
+### 在板子上操作
+
+也可以自己把更新檔放到板子上,以 root 執行:
 
 | 指令 | 作用 |
 |---|---|
-| `rpi5-update status` | 目前、預設與等待確認的版本 |
-| `rpi5-update try` | 下次開機再試一次新核心 |
-| `rpi5-update cancel` | 移除還沒確認的更新;新核心正在執行時,先重開再執行一次 |
-| `rpi5-update rollback` | 退回上一次確認之前,核心和檔案都還原;之後要重開機 |
-| `rpi5-update clean` | 列出不再需要的舊更新,加 `yes` 才刪除;不會刪不是它裝的核心 |
+| `rpi5-ab install 更新檔` | 核對後寫入沒在用的那份 |
+| `rpi5-ab try` | 重開並試用新版一次 |
+| `rpi5-ab status` | 兩份系統的版本、預設是哪份、上次更新的結果 |
+| `rpi5-ab rollback` | 把另一份改回預設,之後要重開 |
+| `rpi5-ab confirm` | 試用中不等自動檢查,直接成為預設 |
+| `rpi5-ab hold` | 試用中不要自動決定;重開仍會回到舊版 |
 
-板子上(2026-12-28,`RPI5-NODEBUG`,SD 卡)完成一次更新:loader 能把「只用一次」寫回 SD 卡,試用時 `rpi5-check.sh` 沒有 FAIL、`labwc` 桌面正常,`confirm` 換了 11 個檔案、新增 17 個,重開後成為預設,開機保護正常解除。板子上還沒試過 `rollback`、開機失敗後的自動退回,以及中途斷電。
+試用時會檢查資料分割區、設定、網路和 `sshd`,約半分鐘都正常才成為預設。5 分鐘內做不到,或當機、斷電、重開,都會回到舊版。試用失敗的版本可以再 `try` 一次。
 
-虛擬機(2026-12-27):連續更新兩次再退回、沒有確認、新核心當機或損壞、確認後第一次開機當住,以及 `install`、`confirm`、`rollback` 在每次 `fsync` 之前斷電(共 50 個時間點),全部通過。
+### 簽章
 
-保護方式:
+建議使用。先產生一把專用的金鑰,設定密碼並備份:
 
-- 新核心放在 `/boot/kernel.<編號>`,原本的核心不動。沒有 `confirm` 以前只用 `nextboot` 選一次,當機、斷電或重開後都回到舊核心。
-- 其他檔案在 `confirm` 時才更換,舊的留在 `/var/db/rpi5-update/`。`confirm` 後的第一次開機如果沒有完成,再開機時 `rpi5_update` 服務會自動退回;這次開機仍是新核心,再重開一次才是舊核心。所以 `confirm` 後第一次開機的前兩分鐘不要直接拔電源,那也算沒有完成;正常重開機沒有關係。
-- 這個保護不包括新核心在 `confirm` 之後才出現、而且早於 `rc` 的問題。
-- 換掉的檔案如果自己改過,`rollback` 會把改過的版本留在 `/var/db/rpi5-update/edited/`。
-- 中途斷電後先看 `rpi5-update status`,再重新執行同一個指令。`confirm` 中斷後若回到舊核心,要先 `try` 並重開。
-- 用 `rpi5-nvme-root.sh` 把根目錄移到 NVMe 後,`/boot` 是共用的,但 `/var/db/rpi5-update/` 不是:只在 NVMe 的系統上使用這個工具。
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/rpi5-update
+```
+
+做映像時加上 `-S ~/.ssh/rpi5-update.pub`(公鑰),更新時用 `update-board.sh -k ~/.ssh/rpi5-update`(私鑰)。板子的系統裡有公鑰之後,就會拒絕沒有簽過的更新檔。換金鑰、遺失金鑰時怎麼辦,見 [specs/ab-update.md](specs/ab-update.md) 的「簽章」。
+
+### 設定和資料放在哪裡
+
+系統是唯讀的。可以寫的地方和更新後是否保留:
+
+| 位置 | 更新後 |
+|---|---|
+| `/home`、`/root`、`/var`、`/data` | 保留 |
+| `/etc` 的帳號與密碼、`rc.conf`、`wpa_supplicant.conf`、`hosts`、`sysctl.conf.local`、`fstab.local`、SSH 主機金鑰等 | 保留。改完後 5 分鐘內自動存檔,要立刻存用 `rpi5-etc save` |
+| `/etc` 與 `/usr/local/etc` 的其他檔案 | **重開後就還原**,除非把路徑寫進 `/etc/keep.list`,一行一個 |
+| `/boot/loader.conf.local` | 保留。要改時見「可調項目」 |
+| `/boot/efi/config.user.txt` | 保留。取代 `config.txt` 的使用者部分 |
+
+`rpi5-etc status` 會列出保留的檔案。不要直接改 `loader.conf` 和 `config.txt`,否則 `rpi5-ab install` 會停下來說明。`pkg install` 不能用。要增減套件,就改 `rpi5-ab/packages.list`,刪掉套件目錄裡的 `packagesite.pkg`(舊的套件目錄清單),再執行一次 `packages.py fetch`,然後用 `-P` 做新的更新檔,見「Wayland 桌面」;沒有 `-P` 的更新檔不含任何套件。
+
+## 只有一份系統的映像
+
+不加 `-A` 時產生 `rpi5.img`,系統可以寫入,也能用 `pkg install`,但**只能重寫 SD 卡來更新**,設定和資料會一起消失。需要把根目錄放在 NVMe 時才用它。
+
+- 第一次開機把根目錄擴展到整張卡;卡大於 15 GB 時會自動建立 swap。
+- 啟動設定直接寫在 `/boot/loader.conf` 和 `/boot/efi/config.txt`。
+- 舊的 `rpi5-update`(不換 SD 卡更新核心)已由 A/B 更新取代,2026-12-28 移除。從這種映像換到 A/B 要重寫一次 SD 卡,請先備份。
 
 ## 把根目錄放在 NVMe
 
-目前的 U-Boot 不能從 NVMe 開機,所以 SD 卡要留著:它負責開機並保存 `/boot`(loader、核心、模組),其他都放在 NVMe。
+**只適用於「只有一份系統的映像」**,A/B 系統還不支援。目前的 U-Boot 不能從 NVMe 開機,所以 SD 卡要留著:它負責開機並保存 `/boot`(loader、核心、模組),其他都放在 NVMe。
 
 1. 在 `/boot/efi/config.txt` 啟用 `dtparam=pciex1`,重新開機,確認 `nvmecontrol devlist` 看得到磁碟。
 2. 執行下面的指令。它**會清除整顆 NVMe**,動手前會列出磁碟內容並要求輸入磁碟名稱:
@@ -163,11 +183,12 @@ shutdown -r now
    sh /root/rpi5-nvme-root.sh nda0
    ```
 
-3. 重新開機。根目錄在 NVMe,SD 卡掛載在 `/sdcard`,`/boot` 是指向 `/sdcard/boot` 的連結,所以更新核心時只有一份要更新。
+3. 重新開機。根目錄在 NVMe,SD 卡掛載在 `/sdcard`,`/boot` 是指向 `/sdcard/boot` 的連結。
 
 - NVMe 不見或連線失敗時,會自動改用 SD 卡上的系統開機。
 - 還原:`sh /root/rpi5-nvme-root.sh -u`,再重新開機。
 - 32 GB 以上的磁碟會建立 4 GB swap,之後不再使用 SD 卡上的 swap。
+- 為了更新而重寫 SD 卡之後,會從 SD 卡上的系統開機,NVMe 還保留舊的系統。再執行一次這個腳本會清除 NVMe,請先備份。
 - **不要**把 `rpi5.img` 直接寫到 NVMe 又同時插著 SD 卡。兩邊的檔案系統同名,會用到哪一個無法預期。
 
 這個腳本在 QEMU 用模擬的 NVMe 測過(複製、開機、拔掉 NVMe、還原),實機尚未測試。
@@ -177,7 +198,7 @@ shutdown -r now
 驅動只支援裝置樹(FDT)開機,用 ACPI 開機時不會載入。以下取自網路上的報告,沒有人回報過完整跑通「U-Boot 從 NVMe 開機」這一整條路:
 
 - 建議順序:Raspberry Pi 韌體 → U-Boot → FreeBSD loader。
-- `config.txt` 的 `[pi5]` 段落:`device_tree_address=`(留空)、`framebuffer_depth=32`。使用外接 PCIe/NVMe 時加上 `dtparam=pciex1`。
+- `config.txt` 需要的設定(映像已經有):`device_tree_address=`(留空)、`framebuffer_depth=32`。使用外接 PCIe/NVMe 時加上 `dtparam=pciex1`。
 - 從 NVMe 開機需要 2026 年 11 月 20 日之後的 U-Boot。較舊的版本(包括映像裡的這一版)可以從 SD 開機,再把根目錄放在 NVMe,見上一節。
 - 使用 EDK2(UEFI)時,把設定選單改成 Device Tree,或在 `loader.conf` 加上 `kern.cfg.order=fdt`。
 
@@ -193,7 +214,7 @@ RTC 讀寫時間在兩者都可用,因為它直接透過韌體。
 ## 第一次開機建議
 
 1. 接上 UART 除錯序列埠(兩個 HDMI 之間的 3-pin 接頭,115200 8N1)。
-2. 使用 `RPI5` 核心,可調項目保持映像的預設值。
+2. 可調項目保持映像的預設值。要找驅動的問題時,用有除錯檢查的 `RPI5` 核心。
 3. 登入後執行檢查腳本:
 
    ```sh
@@ -205,7 +226,20 @@ RTC 讀寫時間在兩者都可用,因為它直接透過韌體。
 
 ## 可調項目
 
-寫在 `/boot/loader.conf`。標示「執行中」的也能用 `sysctl` 修改。
+寫在 `/boot/loader.conf.local`(只有一份系統的映像也可以用這個檔案,或直接改 `loader.conf`)。標示「執行中」的也能用 `sysctl` 修改;要每次開機都生效,寫進 `/etc/sysctl.conf.local`。
+
+A/B 系統的 `/boot` 是唯讀的,以 root 這樣改:
+
+```sh
+mount -uw /
+vi /boot/loader.conf.local        # 範例:/usr/local/share/rpi5-ab/loader.conf.sample
+mount -ur /
+```
+
+- 這個檔案只屬於正在執行的這份系統,`rpi5-ab install` 時會複製到新的那份。改錯而不能開機時不會自動退回,所以一次只改一項,**重開確認正常後才安裝更新**,否則錯誤會一起複製到另一份;救回的方法見「改錯設定而不能開機」。
+- **換核心:** 加上 `kernel="kernel.RPI5"`(除錯核心),刪掉這行就回到預設。`/boot/kernel` 是做映像時用 `-K` 選的核心,另一個在 `/boot/kernel.<名稱>`。更新後這行會保留,所以下次做映像時 `-K` 要相同;否則新版找不到這個核心,試用會失敗並回到舊版。
+- `nextboot` 要寫入 `/boot`,在 A/B 系統上不能用。
+- 韌體的設定(下文的 `dtparam=`、`dtoverlay=`)寫在 `/boot/efi/config.user.txt`;只有一份系統的映像寫在 `/boot/efi/config.txt`。韌體會不會讀取 `config.user.txt` 還沒有在實機確認過。
 
 | 名稱 | 預設 | 作用 |
 |---|---|---|
@@ -241,23 +275,36 @@ RTC 讀寫時間在兩者都可用,因為它直接透過韌體。
 
 **`hw.sdhci_bcm2712.uhs` 的風險:** 這會切換 SD 卡的電壓。根目錄在 SD 卡上時請先備份,並從 1 開始試。panic 或 `reboot -n` 之後,若板子無法從 SD 卡重新開機,請拔電再接上。
 
-**SPI:** 在 `config.txt` 啟用 `dtparam=spi=on` 後,程式可使用 `/dev/spigenX.Y`(X 是匯流排,Y 是 CS;看 `dmesg | grep spigen`)。連接開機 EEPROM 的 SPI10 刻意不開放。
+**SPI:** 在韌體的設定啟用 `dtparam=spi=on` 後,程式可使用 `/dev/spigenX.Y`(X 是匯流排,Y 是 CS;看 `dmesg | grep spigen`)。連接開機 EEPROM 的 SPI10 刻意不開放。
 
 **預期會出現的訊息:** `hw.bcm2712_gpio.aon=0` 時會有一行 `<ACT> failed to map pin`,表示活動 LED 沒有啟用,不是故障。
+
+### 改錯設定而不能開機
+
+U-Boot 和 loader 都不讀鍵盤與序列埠,要把 SD 卡接到電腦處理。以下依程式碼整理,還沒有在實機試過。
+
+- **A/B 系統**(已經更新過至少一次,另一份系統完整):改用另一份系統開機。FAT 分割區 `SELECT` 的 `autoboot.txt` 有兩行 `boot_partition=`,把 2 和 3 互換,其他都不能改。在 Mac 上:
+
+  ```sh
+  sed -i '' 'y/23/32/' /Volumes/SELECT/autoboot.txt
+  ```
+
+  開機後重新安裝一次更新檔,就會修好壞掉的那份。如果 `update-board.sh` 說板子已經在執行這個版本,就把更新檔複製到板子上,以 root 執行 `rpi5-ab install 更新檔` 和 `rpi5-ab try`。
+- **只有一份系統的映像:** 把 `boot-rpi5/u-boot.bin`(原版)複製到 FAT 分割區,就能從 UART 除錯序列埠(115200 8N1)操作 loader 選單;USB 鍵盤在這個階段不能用。修好後請換回映像裡改過的 `u-boot.bin`,否則沒接線時可能又停在 `U-Boot>`。
 
 ## 平常使用的建議設定
 
 `/etc/rc.conf`:
 
 ```sh
-powerd_enable="YES"      # 閒置時降低 CPU 時脈;核心開機時會先升到最高時脈
-watchdogd_enable="YES"   # 核心當住時自動重開機
+powerd_enable="YES"      # 閒置時降低 CPU 時脈;核心開機時會先升到最高時脈。映像已啟用
+watchdogd_enable="YES"   # 核心當住時自動重開機。A/B 系統已啟用
 ```
 
 - **當機紀錄:** panic 時核心會把紀錄寫到 SD 卡的 swap,重開機後存成 `/var/crash/vmcore.N`。原本若 SD 卡當時正在讀寫,紀錄會遺失;2026-12-27 修正後,在實機上持續寫入 SD 卡時觸發 panic,578 MB 的紀錄完整存下。寫入期間請不要拔電。
-- `RPI5-NODEBUG` 發生 panic 時會自動重開機。`RPI5` 會停在除錯器,想改成重開機可設定 `sysctl debug.debugger_on_panic=0`。
+- `RPI5-NODEBUG` 發生 panic 時會自動重開機。`RPI5` 會停在除錯器,想改成重開機可設定 `sysctl debug.debugger_on_panic=0`;A/B 系統已經這樣設定。
 - 要保留當機紀錄,swap 必須夠大,並設定 `dumpdev="AUTO"`。沒有合適的磁碟時,可用 `dumpon -s 伺服器位址 -c 本機位址 cgem0` 改從網路送出,接收端需執行 `netdumpd`。
-- 一張轉接板接兩顆 NVMe 時,中斷數量可能不夠,可在 `loader.conf` 設定 `hw.nvme.num_io_queues=2`。
+- 一張轉接板接兩顆 NVMe 時,中斷數量可能不夠,可設定 `hw.nvme.num_io_queues=2`(見「可調項目」)。
 - `ifconfig cgem0 rxcsum` 可讓網路卡代為檢查接收封包的總和檢查碼。
 
 ## 板載 Wi-Fi(`cywfm`)
@@ -290,7 +337,7 @@ service rpi5_wifi start
    ```
 
 3. 網路名稱與密碼寫在 `/etc/wpa_supplicant.conf`。
-4. 使用 IPv6 時,在 `/etc/sysctl.conf` 加上 `net.route.algo.inet6.algo=radix6`。原作者回報沒有這行時,移除 `wlan0` 或卸載模組可能 panic。
+4. 使用 IPv6 時,在 `/etc/sysctl.conf.local` 加上 `net.route.algo.inet6.algo=radix6`。原作者回報沒有這行時,移除 `wlan0` 或卸載模組可能 panic。
 
 第一次測試請先手動執行 `kldload cywfm`。正常的話,`dmesg` 最後會出現 `cywfm: stage net80211`。
 
@@ -332,7 +379,7 @@ service rpi5_wifi start
 
 四項全開後,兩個方向各傳 4 GB 仿隨機資料,SHA-256 都正確,傳送平均 13.4 MB/s。`poll_ms=1` 閒置時約用掉單一核心的 3.5%。
 
-2026-12-26 之後的映像已經開啟這四項。在其他系統上要固定使用,在 `/boot/loader.conf` 加上這四行。前三項只在載入模組時讀取,`poll_ms` 可以隨時用 `sysctl` 改:
+2026-12-26 之後的映像已經開啟這四項。在其他系統上要固定使用,在 `/boot/loader.conf.local` 加上這四行。前三項只在載入模組時讀取,`poll_ms` 可以隨時用 `sysctl` 改:
 
 ```sh
 hw.cywfm.f2_block="1"
@@ -385,7 +432,7 @@ hw.cywfm.poll_ms="1"
    ```
 
 4. 成功後在 `/etc/rc.conf` 加上 `rpibt_enable="YES"`。
-5. 在 `/boot/loader.conf` 加大 netgraph 的佇列。序列埠的資料是一次一個位元組送進核心,大量傳輸時可能用完預設的 4096 個:
+5. 在 `/boot/loader.conf.local` 加大 netgraph 的佇列。序列埠的資料是一次一個位元組送進核心,大量傳輸時可能用完預設的 4096 個:
 
    ```sh
    net.graph.maxdata=65536
@@ -404,7 +451,7 @@ hw.cywfm.poll_ms="1"
 
 1. 先確認板子能從 SSH 或序列埠登入,並且已備份資料。
 2. 螢幕要在開機前就接上並打開,而且必須是 HDMI(不是 DVI)。
-3. 第一次請不要改 `loader.conf`。用 `nextboot` 只對下一次開機生效(loader 選單不能操作,見「停在 `U-Boot>`」;在 QEMU 用同一支 U-Boot 確認過,loader 會在開機當下就把它清除):
+3. 第一次請不要改 `loader.conf`。用 `nextboot`(A/B 系統不能用,但它的映像已經啟用 HDMI 音訊)只對下一次開機生效(loader 選單不能操作,見「停在 `U-Boot>`」;在 QEMU 用同一支 U-Boot 確認過,loader 會在開機當下就把它清除):
 
    ```sh
    nextboot -e "hw.bcm2712_hdmi_audio.enable=1"
@@ -420,10 +467,10 @@ hw.cywfm.poll_ms="1"
    beep -F 440 -D 2000 -g 60
    ```
 
-5. 正常後再把 `hw.bcm2712_hdmi_audio.enable=1` 寫進 `/boot/loader.conf`。
+5. 正常後再把 `hw.bcm2712_hdmi_audio.enable=1` 寫進 `/boot/loader.conf.local`。
 
 - 主要風險:讀取沒有時脈的 HDMI 暫存器會讓整台機器當住。驅動會先問韌體並檢查時脈與重設狀態,但無法保證涵蓋所有情況。
-- 萬一每次開機都當住:把 SD 卡接到電腦,在 FAT 分割區建立 `efi/freebsd/loader.env`,內容為 `nextboot_enable=NO`,loader 就會略過一次性設定(依程式碼判斷,未測試)。
+- 萬一每次開機都當住(只有一份系統的映像):把 SD 卡接到電腦,在 FAT 分割區建立 `efi/freebsd/loader.env`,內容為 `nextboot_enable=NO`,loader 就會略過一次性設定(依程式碼判斷,未測試)。
 - 沒有聲音時,請提供 `sysctl dev.bcm2712_hdmi_audio.0.regs` 的輸出。
 - 開機後才接上的螢幕,或之後改變解析度,都不支援。
 - 不要使用 `vc4-kms-v3d-pi5` 覆蓋檔,它會關掉韌體提供的畫面。
@@ -432,7 +479,7 @@ hw.cywfm.poll_ms="1"
 
 **從未在實機上執行。** 只支援 IMX219(Camera Module 2),不支援 Camera Module 3、HQ 或其他相機。
 
-1. 關機並拔掉電源後接上相機,在 `/boot/efi/config.txt` 取消其中一行的註解:
+1. 關機並拔掉電源後接上相機,在 `/boot/efi/config.user.txt`(只有一份系統的映像是 `config.txt`)取消其中一行的註解:
 
    ```
    dtoverlay=imx219          # CAM/DISP 1
@@ -526,7 +573,7 @@ rpi5-gpu-run /usr/local/rpi5-gpu/kmsgles -r V3D -s 10    # 在螢幕上畫 10 �
 sh /usr/local/rpi5-gpu/test.sh                           # 完整測試
 ```
 
-每次開機都要用時,在 `rc.conf` 加上 `rpi5_gpu_enable="YES"`。
+也可以在 `rc.conf` 設定 `rpi5_gpu_enable="YES"` 每次開機載入,但在「DRM render node」一節說的當機原因查明之前不建議。`rc.conf` 是兩份系統共用的,萬一因此開不了機,換到另一份系統也沒有用。
 
 - 解析度固定為開機時的設定,最多每秒 60 張,可能有撕裂。沒有硬體游標、熱插拔與 atomic。
 - 程式使用螢幕時,console 不會更新,請用 SSH 登入操作;程式結束後 console 會自動重畫。核心 panic 或進入除錯器(DDB)時,螢幕會改為顯示文字(2026-12-27 加入;panic 已在實機的桌面執行中確認,DDB 只在 VM 測過)。
@@ -534,18 +581,33 @@ sh /usr/local/rpi5-gpu/test.sh                           # 完整測試
 
 ### Wayland 桌面(`mesa-rpi5/desktop.sh`)
 
-合成器用官方套件(`cage` 0.3.1 是一個全螢幕終端機,`labwc` 0.20.3 是有視窗的桌面),但用環境變數換成我們的 Mesa 與 libdrm,因為官方的 Mesa 沒有 `v3d` 驅動。不取代任何檔案,也不啟用服務。需要有 `rpi_kms` 游標修正的模組、`kernel.dma`、螢幕與 USB 鍵盤,從 SSH 以 root 執行:
+合成器用官方套件(`cage` 0.3.1 是一個全螢幕終端機,`labwc` 0.20.3 是有視窗的桌面),但用環境變數換成我們的 Mesa 與 libdrm,因為官方的 Mesa 沒有 `v3d` 驅動。不取代任何檔案,也不啟用服務。需要螢幕與 USB 鍵盤。
+
+A/B 系統在做映像時加入套件(需要 QEMU,見 [specs/ab-update.md](specs/ab-update.md) 的「官方套件」):
 
 ```sh
-sh desktop.sh list               # 只列出要安裝的套件(145 個,下載 411 MiB,安裝後約 3 GiB)
+rpi5-ab/packages.py fetch ../../../packages-desktop     # 約 420 MB;改過 packages.list 要再執行
+./build-image.sh -A -P ../../../packages-desktop -K RPI5-NODEBUG -k ~/.ssh/id_ed25519.pub
+```
+
+只有一份系統的映像則在板子上安裝:
+
+```sh
+sh /usr/local/rpi5-gpu/desktop.sh list    # 只列出要安裝的套件(145 個,下載 411 MiB,安裝後約 3 GiB)
 pkg install -r FreeBSD-ports cage labwc foot seatd dejavu
+```
+
+然後從 SSH 以 root 執行:
+
+```sh
+cd /usr/local/rpi5-gpu
 sh desktop.sh check freebsd      # 應為 0 missing
 sh desktop.sh cage freebsd       # 最多 120 秒
 sh desktop.sh labwc freebsd      # 最多 600 秒;TIME=0 不限時間
 sh desktop.sh stop
 ```
 
-用 `build-image.sh` 做的映像已經有這個腳本,先執行 `cd /usr/local/rpi5-gpu`。預設核心 `RPI5` 有除錯檢查,會比較慢;要順暢請用 `RPI5-NODEBUG`。
+核心 `RPI5` 有除錯檢查,會比較慢;要順暢請用 `RPI5-NODEBUG`。
 
 - 有寫使用者名稱時,合成器與桌面裡的程式都以該使用者執行,只有 `seatd` 是 root。兩個 `/dev/dri` 裝置在執行期間屬於該使用者,結束後還給 root。不寫名稱就全部以 root 執行。
 - 合成器結束時,從桌面啟動的程式也會一起結束。
@@ -553,9 +615,7 @@ sh desktop.sh stop
 - 需要 OpenGL 3.2 以上、OpenGL ES 1,或在 X11 上使用 EGL 的程式會無法啟動,請用 `cpu-run 程式` 啟動,它就只用官方的 Mesa。X11 不支援 GPU,請讓程式改用 Wayland(例如 `SDL_VIDEODRIVER=wayland`、`QT_QPA_PLATFORM=wayland`)。
 - 桌面之外(例如從 ssh)仍要用 `bin/gpu-run 程式`。
 - 桌面在 `ttyv8` 執行,執行期間主控台不繪圖。核心 panic 或進入除錯器(DDB)時,螢幕會改為顯示文字(2026-12-27 加入;panic 已在實機的桌面執行中確認,DDB 只在 VM 測過)。
-- A/B 系統的 `/boot` 唯讀,`nextboot` 不能用;自己的開機設定放在 `/boot/loader.conf.local`,預設核心在做映像時用 `-K` 選。
 - 記錄在腳本旁的 `desktop-log/`;唯讀的 A/B 系統則在 `/var/log/rpi5-desktop/`。
-- 用 `build-image.sh -A -P` 做的系統已經有這些套件,不用(也不能)`pkg install`,見 [specs/ab-update.md](specs/ab-update.md)。
 
 ## 監控
 
@@ -588,7 +648,7 @@ sysctl dev.pcib | grep link  # PCIe 連線速度與寬度
 
 - 立體聲播放,適合不需要另外設定的 DAC(例如 PCM5102A)。還不支援需要 I2C 設定的 DAC、錄音與 DMA。
 - 取樣率 32、44.1、48、88.2、96 kHz,16 或 32 位元。位元時脈來自 RP1 的音訊 PLL,48 kHz 和 44.1 kHz 兩個系列都是準確值。
-- 預設關閉。把 `boot-rpi5/overlays/rpi5-i2s.dtbo`(原始檔 `rpi5-i2s.dtso`)放進 FAT 分割區的 `overlays/`,並在 `config.txt` 加上 `dtoverlay=rpi5-i2s`。這份韌體的裝置樹沒有 `dtparam=i2s`。腳位是 GPIO 18(BCLK)、19(LRCLK)、21(DOUT)。
+- 預設關閉。把 `boot-rpi5/overlays/rpi5-i2s.dtbo`(原始檔 `rpi5-i2s.dtso`)放進 FAT 分割區的 `overlays/`,並在韌體的設定加上 `dtoverlay=rpi5-i2s`(見「可調項目」)。A/B 系統的 FAT 分割區在更新時會重寫,所以做映像前就要把 `.dtbo` 放進 `boot-rpi5/overlays/`。這份韌體的裝置樹沒有 `dtparam=i2s`。腳位是 GPIO 18(BCLK)、19(LRCLK)、21(DOUT)。
 - `dmesg` 應出現 `RP1 DesignWare I2S controller` 與新的 `pcm` 裝置。`dev.rp1_i2s.0.overruns` 應維持 0。
 - **尚未實機測試。** 只用依暫存器規格寫的模型,逐一比對送出的每個取樣。
 

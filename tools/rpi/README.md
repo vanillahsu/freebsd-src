@@ -14,8 +14,10 @@ cd src/tools/rpi
 ./build-world.sh                  # 不要和 build-kernel.sh 同時執行
 ./build-kernel.sh RPI5
 ./build-kernel.sh RPI5-NODEBUG
-./build-image.sh -k ~/.ssh/id_ed25519.pub
+./build-image.sh -A -K RPI5-NODEBUG -k ~/.ssh/id_ed25519.pub
 ```
+
+寫入 SD 卡、之後的更新和其他選項見 [docs/RPI5.md](docs/RPI5.md)。Pi 4 / CM4 見 [docs/RPI4.md](docs/RPI4.md)。
 
 需要 Xcode 的命令列工具、Python 3,以及 `ld.lld`(Homebrew 的 `lld` 或 Rust 附的都可以)。
 
@@ -41,19 +43,18 @@ cd src/tools/rpi
 | 路徑 | 用途 |
 |---|---|
 | `build-world.sh`、`build-kernel.sh`、`build-image.sh` | 編譯使用者空間、核心,產生 SD 卡映像 |
-| `build-update.sh`、`rpi5-update.sh`、`rpi5_update` | 不換 SD 卡更新核心與模組:產生更新包、在板子上安裝與退回、開機失敗時自動退回,見 [docs/RPI5.md](docs/RPI5.md) |
-| `board-files.sh` | 映像和更新包共用的檔案清單 |
+| `board-files.sh` | 映像在 FreeBSD 之外另外加上的檔案,由 `build-image.sh` 讀取 |
 | `build-arch.sh` | 確認其他平台的核心仍可編譯 |
 | [docs/RPI5.md](docs/RPI5.md)、[docs/RPI4.md](docs/RPI4.md) | 使用說明與實機測試結果 |
 | [docs/specs/](docs/specs/README.md) | 設計文件 |
-| `rpi5-ab/` | 兩份唯讀系統、資料分割區與線上更新 `rpi5-ab`(`build-image.sh -A`),見 [docs/specs/ab-update.md](docs/specs/ab-update.md) |
+| `rpi5-ab/` | 兩份唯讀系統、資料分割區與線上更新 `rpi5-ab`(`build-image.sh -A`)。用法見 [docs/RPI5.md](docs/RPI5.md),設計見 [docs/specs/ab-update.md](docs/specs/ab-update.md) |
 | `rpi5-tryboot/` | 測試韌體的一次性旗標 `tryboot`,見 [docs/specs/ab-update.md](docs/specs/ab-update.md) |
 | `rpi5-check.sh` | 在板子上檢查每個驅動 |
 | `rpi5-wifi-*`、`rpi5-gpu-boot/` | 映像裡的開機服務,以及 Wi-Fi 測試 |
 | `rpi5-stress.sh`、`rpi5-io-test.sh`、`rpi5-nvme-root.sh` | 負載測試、GPIO 等測試、把系統移到 NVMe |
 | `mesa-rpi5/`、`libdrm-rpi5/` | 交叉編譯 Mesa、給 libdrm 的修補檔、GPU 測試程式,以及啟動 Wayland 桌面的 `desktop.sh` |
 | `rpi5-ab/packages.py`、`packages.list` | 把官方套件放進 A/B 映像:列出、下載、核對(`build-image.sh -A -P`,需要 QEMU) |
-| `update-board.sh`、`sign-update.sh` | 在 Mac 上用一個指令更新板子、替更新檔簽章,見 [docs/specs/ab-update.md](docs/specs/ab-update.md) |
+| `update-board.sh`、`sign-update.sh` | 在 Mac 上用一個指令更新板子、替更新檔簽章,見 [docs/RPI5.md](docs/RPI5.md) |
 | `irqtest/` | `bhyve` 虛擬 GIC 的中斷測試 |
 | `rpi5-u-boot-fix/` | 修改 `u-boot.bin` 的內建環境變數,由 `build-image.sh` 呼叫 |
 | `rpi5-i2s.dtso` | I2S 輸出的裝置樹 overlay |

@@ -62,7 +62,7 @@ system() {
 	elif [ -w /boot ]; then
 		note "RPI5 is slow, for speed: nextboot -k kernel.RPI5-NODEBUG"
 	else
-		note "RPI5 is slow, for speed: build the image with -K RPI5-NODEBUG"
+		note "RPI5 is slow, for speed use RPI5-NODEBUG, see RPI5.md"
 	fi
 	if [ "$(date +%Y)" -ge 2026 ]; then
 		ok "clock: $(date)"

@@ -51,6 +51,8 @@ on_disk() {
 	return 1
 }
 
+[ ! -e /usr/local/share/rpi5-ab/VERSION ] ||
+    die "not for an image of build-image.sh -A, see RPI5.md"
 root=$(mount -p | awk '$2 == "/" { print $1 }')
 [ "$root" = /dev/ufs/rootfs ] ||
     die "the root is $root, boot from the SD card first (see -u)"

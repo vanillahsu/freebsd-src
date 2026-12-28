@@ -1,5 +1,5 @@
-# Functions for build-image.sh and build-update.sh, which read this file.  They set
-# HERE SRC ROOT board doc obj work log dest meta, and die().
+# Functions for build-image.sh, which reads this file.  It sets HERE SRC ROOT
+# board doc obj work log dest meta, and die().
 
 mk() {
 	(cd "$SRC" && MAKEOBJDIRPREFIX="$ROOT/obj" python3 \
