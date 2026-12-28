@@ -71,6 +71,16 @@ make_partitions() {
 	umount /data && gpart modify -i 5 -t freebsd-ufs "$slice" > /dev/null
 }
 
+# After a power cut without a battery for the clock, the kernel takes the time of
+# the root file system: when the image was made.  The files of the data partition
+# are newer, save-entropy writes one every 11 minutes.  ntpd does the rest.
+set_clock() {
+	last=$(stat -f %m /data/etc /data/etc/cur /data/rpi5-ab /data/rpi5-ab/log \
+	    /data/var/db/entropy /data/var/log/* 2> /dev/null | sort -n | tail -1)
+	[ "${last:-0}" -gt "$(date +%s)" ] || return 0
+	date -f %s "$last" > /dev/null && say "the clock was wrong, now it is $(date)"
+}
+
 have=no
 if make_partitions; then
 	# Not again by rc.d/fsck: that would stop the boot when it fails.  A
@@ -79,6 +89,7 @@ if make_partitions; then
 	    say "the data partition has errors, run: fsck /dev/$data"
 	if mount -o ro "/dev/$data" /data; then
 		have=yes
+		set_clock
 	else
 		say "cannot read the data partition"
 	fi
