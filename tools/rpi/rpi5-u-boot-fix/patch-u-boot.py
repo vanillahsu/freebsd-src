@@ -2,7 +2,11 @@
 # Changes the built-in environment of the packaged u-boot.bin, without
 # touching any code.
 #
-# usage: patch-u-boot.py original.bin patched.bin
+# usage: patch-u-boot.py original.bin patched.bin [partition]
+#
+# With a partition of the SD card, U-Boot starts EFI/BOOT/bootaa64.efi of that
+# one only and searches nowhere else.  When this fails, it resets the board, so
+# that the firmware can go back to the other system (docs/specs/ab-update.md).
 #
 # bootdelay=-2: noise on the open receive line of the debug UART counts as
 # "any key" and stops the boot, so do not look at the input at all.
@@ -11,7 +15,10 @@
 # bootcmd: when nothing boots, show why on the screen and try once directly.
 import sys
 
-src, dst = sys.argv[1:]
+if len(sys.argv) not in (3, 4):
+    sys.exit('usage: patch-u-boot.py original.bin patched.bin [partition]')
+src, dst = sys.argv[1:3]
+part = int(sys.argv[3]) if len(sys.argv) == 4 else 0
 data = open(src, 'rb').read()
 start = data.find(b'bootcmd=bootflow scan\0')
 end = data.find(b'\0\0', start) + 1
@@ -31,6 +38,14 @@ new = {
     'boot_targets': 'mmc',
     'stdin': 'nulldev',
 }
+if part:
+    new['bootcmd'] = ('mmc dev 0;'
+        'load mmc 0:%x $kernel_addr_r EFI/BOOT/bootaa64.efi&&'
+        'bootefi $kernel_addr_r $fdt_addr;'
+        'echo No system on partition %d, restart;mmc part;sleep 10;reset'
+        % (part, part))
+    # Without USB disks, the SD card is always the first disk of the loader.
+    new['preboot'] = 'pci enum;'
 for i, v in enumerate(env):
     name = v.split('=', 1)[0]
     if name in new:

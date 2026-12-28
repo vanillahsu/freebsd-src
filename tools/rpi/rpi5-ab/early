@@ -1,0 +1,110 @@
+#!/bin/sh
+# Installed as /conf/default/etc/extract: rc.initdiskless(8) runs it at the very
+# start of the boot, when the root file system is read-only and /etc is a new
+# memory file system with the settings of this system (/conf/base/etc).
+#
+# It makes the partitions on the first boot, writes the fstab of this slot, and
+# puts the settings of the user into /etc.  Whatever fails here, the boot goes
+# on with the settings of the system.  See docs/specs/ab-update.md.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+umask 022
+say() { echo "rpi5-ab: $*"; }
+
+root=$(mount -p | awk '$2 == "/" { print $1 }')
+root=${root#/dev/}
+case $root in
+*s4a) fat=2 ;;
+*s4d) fat=3 ;;
+*) say "the root is $root, neither system A nor B"; exit 0 ;;
+esac
+slice=${root%?}
+disk=${slice%s4}
+data=${slice}e
+
+# A trial that hangs somewhere must end, too: before anything that writes.
+. /usr/local/libexec/rpi5-ab.subr
+! fw_trial || daemon -f /usr/local/sbin/rpi5-ab deadline
+
+# part INDEX COLUMN: 1 start, 2 size (sectors) or 4 type
+part() {
+	gpart show "$slice" 2> /dev/null |
+	    awk -v i="$1" -v c="$2" '$3 == i && $1 != "=>" { print $c }'
+}
+
+# Each step can be repeated after a power cut.  The data partition has another
+# type until it is complete, and only then newfs runs.
+make_partitions() {
+	[ "$(part 5 4)" != freebsd-ufs ] || return 0
+	say "making the partitions, this happens once"
+	gpart resize -i 4 -a 1m "$disk" > /dev/null
+	total=$(diskinfo "$slice" | awk '{ print $4 }')
+	first=$(part 1 1) used=$(part 1 2)
+	[ -n "$total" ] && [ -n "$first" ] && [ -n "$used" ] || return 1
+	m=2048
+	sys=$((6 * 1024 * m))
+	max=$((total * 2 / 5 / m * m))
+	[ $sys -le $max ] || sys=$max
+	swap=$((total / 10 / m * m))
+	[ $swap -le $((4 * 1024 * m)) ] || swap=$((4 * 1024 * m))
+	d=$(part 4 1)
+	if [ -n "$d" ]; then
+		sys=$((d - first))
+	elif [ $used -gt $sys ] ||
+	    [ $((first + 2 * sys + swap + 512 * m)) -gt "$total" ]; then
+		say "the disk is too small"
+		return 1
+	fi
+	[ "$used" -ge $sys ] || gpart resize -i 1 -s $sys "$slice" || return 1
+	[ -n "$d" ] || gpart add -t freebsd-ufs -i 4 -b $((first + sys)) \
+	    -s $sys "$slice" || return 1
+	[ -n "$(part 2 1)" ] || gpart add -t freebsd-swap -i 2 \
+	    -b $((first + 2 * sys)) -s $swap "$slice" || return 1
+	[ -n "$(part 5 1)" ] || gpart add -t freebsd-vinum -i 5 \
+	    -b $((first + 2 * sys + swap)) "$slice" || return 1
+	say "making the data file system"
+	newfs -U -j "/dev/$data" > /dev/null || return 1
+	mount "/dev/$data" /data || return 1
+	mkdir -m 700 /data/etc && cp -Rp /conf/data/ /data/ || {
+		umount /data
+		return 1
+	}
+	umount /data && gpart modify -i 5 -t freebsd-ufs "$slice" > /dev/null
+}
+
+have=no
+if make_partitions; then
+	# Not again by rc.d/fsck: that would stop the boot when it fails.  A
+	# damaged file system can only be mounted read-only after this.
+	fsck_ffs -p "/dev/$data" > /dev/null 2>&1 ||
+	    say "the data partition has errors, run: fsck /dev/$data"
+	if mount -o ro "/dev/$data" /data; then
+		have=yes
+	else
+		say "cannot read the data partition"
+	fi
+fi
+
+{
+	echo "# Written at each boot.  Own lines go into /etc/fstab.local"
+	echo "/dev/${disk}s$fat /boot/efi msdosfs rw,noatime,failok 0 0"
+	if [ $have = yes ]; then
+		echo "/dev/$data /data ufs rw,failok 0 0"
+		for d in var home root; do
+			echo "/data/$d /$d nullfs rw,failok 0 0"
+		done
+	else
+		echo "/conf/data/home /home nullfs ro,failok 0 0"
+		echo "/conf/data/root /root nullfs ro,failok 0 0"
+	fi
+	[ -z "$(part 2 1)" ] || echo "/dev/${slice}b none swap sw 0 0"
+	echo "tmpfs /tmp tmpfs rw,mode=1777 0 0"
+} > /etc/fstab
+
+if [ $have = yes ]; then
+	/usr/local/sbin/rpi5-etc restore ||
+	    say "the settings are not restored, and changes will not be saved"
+	umount /data
+else
+	say "NO DATA PARTITION: default settings, and nothing will be kept"
+fi
+exit 0

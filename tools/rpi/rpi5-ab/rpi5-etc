@@ -1,0 +1,300 @@
+#!/bin/sh
+# Keeps the settings of the user when /etc is a memory file system.
+#
+# usage: rpi5-etc save | status
+#   save     write the changed files of /etc to the data partition now
+#   status   which files are kept, and which have changed
+# (restore: only at boot, by /conf/default/etc/extract)
+#
+# This happens also every five minutes and at shutdown.  Kept are the files below,
+# the accounts, and what /etc/keep.list names: one file or directory in /etc per
+# line, without spaces.  Own file systems belong into /etc/fstab.local.
+set -u
+umask 077
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+. /usr/local/libexec/rpi5-ab.subr
+FILES="rc.conf rc.conf.local fstab.local keep.list wpa_supplicant.conf hosts
+    resolvconf.conf resolv.conf hostid machine-id localtime sysctl.conf.local
+    master.passwd group"
+D=/data/etc		# D/cur: the files, D/prev: the version before
+# Made at each boot or from the kept files
+MADE='^(fstab|passwd|pwd\.db|spwd\.db|\.restored|\.confirmed|\.hold)$'
+OK=/etc/.restored	# /etc has everything that is in D
+say() { echo "rpi5-etc: $*"; }
+usage() { sed -n '/^# usage/,/^#   status/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+
+# The kept paths, relative to /etc
+paths() {
+	(
+		cd /etc && for f in $FILES ssh/ssh_host_*; do echo "$f"; done
+		cd $D/cur 2> /dev/null && for f in ssh/ssh_host_*; do echo "$f"; done
+		for l in /etc/keep.list $D/cur/keep.list; do
+			[ ! -f $l ] || sed -e 's/#.*//' -e 's/[[:space:]]*$//' \
+			    -e 's,^/etc/,,' $l
+		done
+	) | grep -vE '[*[:space:]]|^$|^/|(^|/)\.\.(/|$)' | while read -r l; do
+		if [ -d "/etc/$l" ] || [ -d "$D/cur/$l" ]; then
+			for b in /etc $D/cur; do
+				(cd $b && find "$l" \( -type f -o -type l \) \
+				    ! -name '*[[:space:]]*' 2> /dev/null)
+			done
+		else
+			echo "$l"
+		fi
+	done | grep -vE "$MADE" | sort -u
+}
+
+# Files in the kept directories that are not kept
+odd() {
+	[ ! -f /etc/keep.list ] || (cd /etc && sed -e 's/#.*//' -e 's,^/etc/,,' \
+	    keep.list | while read -r l; do
+		[ ! -d "$l" ] || find "$l" -name '*[[:space:]]*'
+	done) | sed 's/^/NOT KEPT, it has a space in its name: /'
+}
+
+exists() { [ -f "$1" ] || [ -L "$1" ]; }
+# A link stays a link, except where the contents matter at boot.
+link() {
+	[ -L "$2" ] || return 1
+	case $1 in
+	rc.conf|rc.conf.local|fstab.local|keep.list|master.passwd|group|ssh/ssh_host_*)
+		return 1 ;;
+	esac
+}
+# same PATH FILE FILE
+same() {
+	if link "$1" "$2" || [ -L "$3" ]; then
+		[ -L "$2" ] && [ -L "$3" ] &&
+		    [ "$(readlink "$2")" = "$(readlink "$3")" ]
+		return
+	fi
+	cmp -s "$2" "$3"
+}
+copy() {	# PATH FROM TO
+	rm -f "$3"
+	if link "$1" "$2"; then ln -s "$(readlink "$2")" "$3"; else cp -p "$2" "$3"; fi &&
+	    same "$1" "$2" "$3"
+}
+
+# valid PATH FILE: would the system start with it?
+valid() {
+	case $1 in
+	rc.conf) [ -s "$2" ] && sh -n "$2" 2> /dev/null ;;
+	rc.conf.local) sh -n "$2" 2> /dev/null ;;
+	master.passwd) grep -q '^root:[^:]*:0:0:' "$2" ;;
+	group) grep -q '^wheel:[^:]*:0:' "$2" ;;
+	ssh/ssh_host_*) [ -s "$2" ] ;;
+	esac
+}
+
+# The system accounts are those of this system.  From the saved files come the
+# password of root, the users and groups from 1000 on, and the membership of
+# these users in the groups of the system.
+accounts() {
+	local s t rc
+	s=$1
+	t=$(mktemp -d /etc/.accounts.XXXXXX) || return 1
+	awk -F: -v OFS=: '
+	FNR == 1 { file++ }
+	/^#/ || NF < 10 { if (file == 2) print; next }
+	file == 1 {
+		if ($1 == "root" && $3 == 0) root = $2
+		if ($3 >= 1000 && $3 <= 65532) user[++n] = $0
+		next
+	}
+	$1 == "root" && $3 == 0 && root != "" { $2 = root }
+	$3 >= 1000 && $3 <= 65532 { next }
+	{ print; seen[$1] = 1 }
+	END {
+		for (i = 1; i <= n; i++) {
+			split(user[i], f, ":")
+			if (!(f[1] in seen)) print user[i]
+		}
+	}' "$s/master.passwd" /etc/master.passwd > "$t/master.passwd" &&
+	awk -F: -v OFS=: '
+	FNR == 1 { file++ }
+	file == 1 { if ($3 >= 1000 && $3 <= 65532) user[$1] = 1; next }
+	/^#/ || NF < 3 { if (file == 3) print; next }
+	file == 2 {
+		if ($3 >= 1000 && $3 <= 65532) group[++n] = $0
+		else member[$1] = $4
+		next
+	}
+	$3 >= 1000 && $3 <= 65532 { next }
+	{
+		# Members that are users of the image only are gone.
+		k = split($4, m, ","); $4 = ""; split("", in4)
+		for (i = 1; i <= k; i++)
+			if (!(m[i] in image)) add(m[i])
+		k = split(member[$1], m, ",")
+		for (i = 1; i <= k; i++)
+			if (m[i] in user) add(m[i])
+		print; seen[$1] = 1
+	}
+	function add(u) {
+		if (u in in4) return
+		in4[u] = 1; $4 = $4 ($4 == "" ? "" : ",") u
+	}
+	BEGIN {
+		while ((getline l < "/etc/master.passwd") > 0) {
+			split(l, f, ":")
+			if (f[3] >= 1000 && f[3] <= 65532) image[f[1]] = 1
+		}
+	}
+	END {
+		for (i = 1; i <= n; i++) {
+			split(group[i], f, ":")
+			if (!(f[1] in seen)) print group[i]
+		}
+	}' "$t/master.passwd" "$s/group" /etc/group > "$t/group" &&
+	valid master.passwd "$t/master.passwd" && valid group "$t/group" &&
+	chmod 644 "$t/group" && pwd_mkdb -p -d "$t" "$t/master.passwd" &&
+	(cd "$t" && mv -f group passwd pwd.db spwd.db master.passwd /etc/)
+	rc=$?
+	rm -rf "$t"
+	return $rc
+}
+
+restore() {
+	local rc acc p f v t
+	rc=0
+	# Did rc.initdiskless copy everything?
+	if diff -rq /conf/base/etc /etc 2> /dev/null |
+	    grep -vE '^Only in /etc|^Files /conf/base/etc/fstab '; then
+		say "/etc is not complete"
+		rc=1
+	fi
+	[ -d $D/cur ] || { [ $rc = 0 ] && : > $OK; return $rc; }
+	acc=$(mktemp -d /etc/.saved.XXXXXX) || return 1
+	for p in $(paths); do
+		f=
+		for v in cur prev; do
+			exists "$D/$v/$p" && valid "$p" "$D/$v/$p" || continue
+			f=$D/$v/$p
+			break
+		done
+		if [ -z "$f" ]; then
+			[ ! -e "$D/cur/$p" ] || {
+				say "the kept $p is not usable"
+				rc=1
+			}
+			continue
+		fi
+		[ $v = cur ] || say "$p: the last version is not usable, using the one before"
+		case $p in
+		master.passwd|group) t=$acc/$p ;;
+		*) t=/etc/$p; (umask 022; mkdir -p "$(dirname "$t")") ;;
+		esac
+		copy "$p" "$f" "$t" || {
+			say "cannot restore $p"
+			rc=1
+		}
+	done
+	if [ -f "$acc/master.passwd" ] && [ -f "$acc/group" ]; then
+		accounts "$acc" || {
+			say "cannot restore the accounts"
+			rc=1
+		}
+	fi
+	rm -rf "$acc"
+	# A disk that is not there must not stop the boot.
+	[ ! -f /etc/fstab.local ] || awk '/^[[:space:]]*#/ || NF < 3 { next }
+	    $3 == "swap" { print; next }
+	    { o = NF < 4 ? "rw" : $4
+	      if (o !~ /(^|,)failok(,|$)/) o = o ",failok"
+	      print $1, $2, $3, o, 0, 0 }' /etc/fstab.local >> /etc/fstab
+	# rc.d/fsck would stop the boot when it fails.
+	[ ! -f /etc/fstab.local ] || awk '!/^[[:space:]]*#/ && $3 == "ufs" &&
+	    $6 > 0 { print $1 }' /etc/fstab.local | while read -r f; do
+		[ ! -e "$f" ] || fsck_ffs -p "$f" > /dev/null 2>&1 < /dev/null ||
+		    say "$f has errors, run: fsck $f"
+	done
+	[ $rc != 0 ] || : > $OK
+	return $rc
+}
+
+ready() {
+	[ -e $OK ] || { say "the settings were not restored at boot, nothing is saved"; return 1; }
+	mount -p | awk '$2 == "/data" && $4 !~ /(^|,)ro(,|$)/ { f = 1 }
+	    END { exit !f }' || { say "/data is not there, nothing is saved"; return 1; }
+	! in_trial || { say "this start is a trial, nothing is saved"; return 1; }
+}
+
+# keep PATH: copies one file.  A file that somebody is writing now waits for
+# the next time, except with "now".
+keep() {
+	local src dst old m n
+	src=/etc/$1; dst=$D/cur/$1; old=$D/prev/$1
+	if ! exists "$src"; then
+		exists "$dst" || return 0
+		case $1 in
+		rc.conf|master.passwd|group)
+			say "$1 is missing in /etc, the kept one stays"
+			return 1 ;;
+		esac
+		rm -f "$dst" "$old" && fsync "${dst%/*}"
+		return
+	fi
+	# With DHCP, resolv.conf is made again each time.
+	[ "$1" != resolv.conf ] || ! grep -q '^# Generated by resolvconf' "$src" ||
+	    return 0
+	if exists "$dst" && same "$1" "$src" "$dst" && { [ -L "$dst" ] ||
+	    [ "$(stat -L -f %p:%u:%g "$src")" = "$(stat -f %p:%u:%g "$dst")" ]; }; then
+		return 0
+	fi
+	m=$(stat -f %m "$src")
+	n=$(date +%s)
+	[ $now = yes ] || [ $((n - m)) -ge 10 ] || [ "$m" -gt "$n" ] || return 0
+	mkdir -p "${dst%/*}" "${old%/*}"
+	copy "$1" "$src" "$D/.new" || {
+		rm -f "$D/.new"
+		say "$1 changes just now, it is not saved yet"
+		return 1
+	}
+	valid "$1" "$D/.new" || {
+		rm -f "$D/.new"
+		say "$1 has an error, the kept one stays"
+		return 1
+	}
+	[ -L "$D/.new" ] || fsync "$D/.new" || return 1
+	! exists "$dst" || ln -fhP "$dst" "$old" || return 1
+	mv -fh "$D/.new" "$dst" && fsync "${dst%/*}" "${old%/*}" "$D/cur" "$D" ||
+	    return 1
+	[ $quiet = yes ] || echo "saved $1"
+}
+
+save() {
+	local rc p
+	ready || return 1
+	rc=0
+	mkdir -p $D/cur $D/prev || return 1
+	for p in $(paths); do keep "$p" || rc=1; done
+	odd
+	return $rc
+}
+
+status() {
+	ready
+	odd
+	for p in $(paths); do
+		if ! exists "/etc/$p"; then
+			! exists "$D/cur/$p" || echo "deleted    $p"
+		elif ! exists "$D/cur/$p"; then echo "not saved  $p"
+		elif same "$p" "/etc/$p" "$D/cur/$p"; then echo "kept       $p"
+		else echo "changed    $p"
+		fi
+	done
+}
+
+quiet=no now=yes
+[ "$(id -u)" = 0 ] || { say "run this as root"; exit 1; }
+# With valid() as the last command of a list, no case matched is success.
+case ${1-} in
+restore) restore ;;
+save) exec lockf -s -t 60 /var/run/rpi5-etc.lock "$0" locked ;;
+cron) exec lockf -s -t 0 /var/run/rpi5-etc.lock "$0" quiet ;;
+locked) save ;;
+quiet) quiet=yes now=no; save > /dev/null ;;
+status) status ;;
+*) usage ;;
+esac

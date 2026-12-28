@@ -1,0 +1,19 @@
+#!/bin/sh
+#
+# Saves the settings when the boot is complete and at shutdown, see rpi5-etc.
+
+# PROVIDE: rpi5_etc
+# REQUIRE: LOGIN sshd cron
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=rpi5_etc
+desc="Keep the settings of a read-only system"
+start_cmd="/usr/local/sbin/rpi5-etc save"
+stop_cmd="/usr/local/sbin/rpi5-etc save; sync"
+extra_commands="status"
+status_cmd="/usr/local/sbin/rpi5-etc status"
+
+load_rc_config $name
+run_rc_command "$1"

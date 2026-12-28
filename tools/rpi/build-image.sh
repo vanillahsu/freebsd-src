@@ -7,7 +7,7 @@
 # The image for the Raspberry Pi 5 also gets OpenGL ES and the tests of the GPU
 # from rpi5-test-kernel/rpi5-kms-test.txz, if it exists (mesa-rpi5/build.sh).
 #
-# usage: build-image.sh [-B board] [-b bootdir] [-k key.pub] [-K conf]
+# usage: build-image.sh [-A] [-B board] [-b bootdir] [-k key.pub] [-K conf]
 #                       [-o image] [-s size]
 #   -B  rpi5 (default) or rpi4, which is also for the CM4
 #   -b  files for the FAT partition: u-boot.bin, *.dtb, overlays/ ...
@@ -15,7 +15,9 @@
 #   -k  SSH public key.  Creates the user "freebsd" and enables sshd.  Without
 #       it nothing can log in over the network.
 #   -K  the default kernel, for example RPI5-NODEBUG (default: RPI5 or RPI4)
-#   -o  the image (default: <board>.img)
+#   -A  room for two read-only systems and a data partition, for the Raspberry
+#       Pi 5 only.  In development, see docs/specs/ab-update.md.
+#   -o  the image (default: <board>.img, with -A <board>-ab.img)
 #   -s  size of the root file system (default: 3g), it grows on the first boot
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -23,10 +25,11 @@ SRC=$(cd "$HERE/../.." && pwd)
 # Next to the source tree: obj/, tools-xbin/, logs, images and the files that
 # are not in the repository, see README.md
 ROOT=$(cd "${RPI_WORK:-$SRC/..}" && pwd)
-board=rpi5 bootdir= key= conf= out= size=3g
+board=rpi5 bootdir= key= conf= out= size=3g ab=no
 usage() { sed -n '/^# usage/,/^#   -s/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
-while getopts B:b:k:K:o:s: opt; do
+while getopts AB:b:k:K:o:s: opt; do
 	case $opt in
+	A) ab=yes ;;
 	B) board=$OPTARG ;;
 	b) bootdir=$OPTARG ;;
 	k) key=$OPTARG ;;
@@ -44,7 +47,12 @@ rpi5) kern=RPI5 title="Raspberry Pi 5" dtbs='bcm2712*.dtb' doc=RPI5.md ;;
 rpi4) kern=RPI4 title="Raspberry Pi 4 / CM4" dtbs='bcm2711*.dtb' doc=RPI4.md ;;
 *) die "unknown board $board" ;;
 esac
-: "${bootdir:=$ROOT/boot-$board}" "${conf:=$kern}" "${out:=$ROOT/$board.img}"
+[ $ab = no ] || [ $board = rpi5 ] || die "-A is for the Raspberry Pi 5 only"
+: "${bootdir:=$ROOT/boot-$board}" "${conf:=$kern}"
+if [ -z "$out" ]; then
+	out=$ROOT/$board.img
+	[ $ab = no ] || out=$ROOT/$board-ab.img
+fi
 case $conf in
 $kern) other=$kern-NODEBUG ;;
 $kern-NODEBUG) other=$kern ;;
@@ -211,11 +219,19 @@ if [ -n "$key" ]; then
 	sed -i.bak -e '/^\.\/home\/freebsd/s/uname=1001 gname=1001/uid=1001 gid=1001/' "$meta"
 fi
 
+if [ $ab = yes ]; then
+	. "$HERE/rpi5-ab/image.sh"
+	ab_root
+fi
+
 echo "making the file systems"
 # Sorted, because a directory must come before its contents.
 LC_ALL=C sort -u "$meta" | sed -E 's/ (size|time)=[^ ]*//g' > "$dest/METALOG"
-(cd "$dest" && "$makefs" -t ffs -D -N "$dest/etc" -B little -s "$size" -f 100000 \
-    -o version=2,softupdates=1,label=rootfs,bsize=32768,fsize=4096 \
+ufs="-s $size -f 100000 -o softupdates=1,label=rootfs"
+# Nothing is written to a read-only system, so it needs no free space.
+[ $ab = no ] || ufs="-b 1%"
+(cd "$dest" && "$makefs" -t ffs -D -N "$dest/etc" -B little $ufs \
+    -o version=2,bsize=32768,fsize=4096 \
     "$work/ufs.img" METALOG) >> "$log" 2>&1 || die "makefs failed, see $log"
 
 fat=$work/fat
@@ -288,7 +304,7 @@ if [ -d "$bootdir" ]; then cp -R "$bootdir/" "$fat/"; fi
 # Without this, noise on the debug UART of the Raspberry Pi 5 stops U-Boot at its
 # prompt.  The Raspberry Pi 4 keeps the original: it can boot from USB, and the
 # keyboard works in the boot menu.
-if [ $board = rpi5 ] && [ -s "$fat/u-boot.bin" ]; then
+if [ $board = rpi5 ] && [ $ab = no ] && [ -s "$fat/u-boot.bin" ]; then
 	python3 -I "$HERE/rpi5-u-boot-fix/patch-u-boot.py" "$fat/u-boot.bin" \
 	    "$work/u-boot.bin" || die "cannot patch u-boot.bin"
 	cp "$work/u-boot.bin" "$fat/u-boot.bin"
@@ -304,6 +320,10 @@ if [ $board = rpi4 ]; then
 	done
 fi
 (cd "$fat" && find . -name .DS_Store -delete)
+if [ $ab = yes ]; then
+	ab_image
+	exit
+fi
 "$makefs" -t msdos -s 128m \
     -o fat_type=32,sectors_per_cluster=1,volume_label=EFI \
     "$work/fat.img" "$fat" >> "$log" 2>&1 || die "makefs (FAT) failed, see $log"

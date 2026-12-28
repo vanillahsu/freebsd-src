@@ -1,0 +1,393 @@
+#!/bin/sh
+# Updates a board with two read-only systems: writes the one that is not in use,
+# starts it once to try it, and keeps it when it works.
+#
+# usage: rpi5-ab install package | try | status | rollback | confirm | hold
+#   install   write the package to the system that is not in use
+#   try       restart with the new system, once.  It checks itself then: when
+#             everything works it becomes the default, otherwise the board
+#             restarts with the old one.
+#   status    which systems there are, and how the last update ended
+#   rollback  make the other system the default again, then restart
+#   confirm   keep the running system without waiting for the checks
+#   hold      no automatic decision during this trial; a restart still goes back
+#
+# Your settings stay: /etc (see rpi5-etc), /boot/loader.conf.local and
+# config.user.txt on /boot/efi are copied to the new system.
+set -u
+umask 022
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+. /usr/local/libexec/rpi5-ab.subr
+M=/var/run/rpi5-ab.$$	# mount point
+DB=/data/rpi5-ab	# a, b: what is in each system, complete only
+			# pending: "id system ready" or "... tried"
+SHARE=/usr/local/share/rpi5-ab
+VERSION=$SHARE/VERSION
+LIMIT=300		# seconds for the checks after the start
+DEADLINE=900		# seconds until a start that hangs somewhere ends
+say() { echo "rpi5-ab: $*"; }
+die() { say "ERROR: $*" >&2; exit 1; }
+usage() { sed -n '/^# usage/,/^#   hold/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+
+note() { echo "$(date -u '+%Y-%m-%d %H:%M:%S') $*" >> $DB/log; }
+# put FILE TEXT: complete or not at all, also after a power cut
+put() {
+	echo "$2" > "$DB/.new" && fsync "$DB/.new" &&
+	    mv -f "$DB/.new" "$DB/$1" && fsync $DB
+}
+gone() { rm -f "$DB/$1" && fsync $DB; }
+get() { cat "$DB/$1" 2> /dev/null; }
+value() { sed -n "s/^$1=//p" "$2" 2> /dev/null; }
+
+data() {
+	mount -p | awk '$2 == "/data" && $4 !~ /(^|,)ro(,|$)/ { f = 1 }
+	    END { exit !f }'
+}
+lock() {
+	[ "${RPI5_AB_LOCK-}" != yes ] || return 0
+	RPI5_AB_LOCK=yes lockf -s -t 10 /var/run/rpi5-ab.lock "$0" "$@"
+	r=$?
+	[ $r != 75 ] || die "rpi5-ab runs already"
+	exit $r
+}
+unmount() {
+	[ ! -d $M ] || { umount $M 2> /dev/null; rmdir $M; }
+}
+# select_mount OPTIONS: partition 1.  "status" may have it for a moment.
+select_mount() {
+	unmount; mkdir -p $M
+	for i in 1 2 3 4 5; do
+		mount -t msdosfs -o "$1" "/dev/${disk}s1" $M 2> /dev/null && return
+		sleep 1
+	done
+	say "cannot mount ${disk}s1"
+	return 1
+}
+cleanup() {
+	cd /
+	unmount
+	[ "${new-}" != $DB/new ] || rm -rf /data/rpi5-ab/new
+}
+
+# The default system is in autoboot.txt on partition 1.  Both versions of the
+# file have the same length and fit into one sector, which is written in place:
+# a rename on FAT removes the old file first.
+autoboot() {	# PARTITION-DEFAULT PARTITION-TRY
+	printf '[all]\ntryboot_a_b=1\nboot_partition=%d\n[tryboot]\nboot_partition=%d\n' \
+	    "$1" "$2"
+}
+default_now() {
+	select_mount ro >&2 || return 1
+	d=
+	for p in "2 3 a" "3 2 b"; do
+		set -- $p
+		autoboot "$1" "$2" | cmp -s - $M/autoboot.txt && d=$3
+	done
+	unmount
+	[ -n "$d" ] && echo "$d"
+}
+set_default() {	# a or b
+	want=$1
+	if [ "$(default_now)" = $want ]; then
+		[ ! -x $FW ] || $FW default $want
+		return
+	fi
+	[ -n "$(default_now)" ] || { say "autoboot.txt is not as expected"; return 1; }
+	select_mount sync || return 1
+	if [ "$1" = a ]; then set -- a 2 3; else set -- b 3 2; fi
+	autoboot "$2" "$3" | dd of=$M/autoboot.txt bs=512 conv=notrunc 2> /dev/null &&
+	    fsync $M/autoboot.txt
+	unmount
+	[ ! -x $FW ] || $FW default $want
+	[ "$(default_now)" = $want ]
+}
+
+# Everything must name the same system, before one becomes the default.
+agree() {
+	[ "$(kenv -q rpi_slot)" = $me ] || { say "loader.env names another system"; return 1; }
+	[ "$(fw_partition)" = $my_fat ] || { say "the firmware used another partition"; return 1; }
+}
+
+pending() { set -- $(get pending); id=${1-} slot=${2-} state=${3-}; }
+
+confirm() {
+	agree && set_default $me || return 1
+	: > $CONFIRMED
+	put $me "$(value id $VERSION)" && put result "$(value id $VERSION) works"
+	gone pending
+	note "system $me is the default"
+	/usr/local/sbin/rpi5-etc save > /dev/null
+	return 0
+}
+
+changed() {	# FILE ORIGINAL OWN
+	[ -f "$2" ] && ! cmp -s "$1" "$2" || return 1
+	say "ERROR: $1 was changed, an update would lose that." >&2
+	say "Move your lines to ${1%/*}/$3 and restore it from $2" >&2
+}
+
+install() {
+	pkg=$1
+	[ -f "$pkg" ] || die "there is no $pkg"
+	data || die "/data is not there"
+	in_trial && die "this start is a trial, confirm it first"
+	[ "$(default_now)" = $me ] || die "the running system is not the default, restart first"
+	[ -e /etc/.restored ] || die "the settings were not restored at boot"
+	mount -p | grep -qE "^/dev/${disk}s${my_fat}[[:space:]]+/boot/efi[[:space:]]" ||
+	    die "/boot/efi is not mounted"
+	# The new system has its own versions of these two.
+	! changed /boot/efi/config.txt /boot/efi/config.orig config.user.txt &&
+	! changed /boot/loader.conf $SHARE/loader.conf loader.conf.local || exit 1
+	mkdir -p $DB
+	new=$DB/new
+	rm -rf /data/rpi5-ab/new && mkdir $new || die "cannot write to $DB"
+	say "reading the package"
+	tar xf "$pkg" -C $new --no-same-owner || die "cannot read $pkg, is /data full?"
+	cd $new/rpi5-ab-update 2> /dev/null || die "this is not a package for rpi5-ab"
+	[ "$(value layout VERSION)" = 1 ] || die "this package needs another version"
+	[ -z "$(find . ! -type f ! -type d)" ] || die "the package has special files"
+	(find . -type f ! -name SUMS | sort; echo) > ../have
+	(sed 's/^[0-9a-f]*  //' SUMS | sort; echo) | cmp -s - ../have ||
+	    die "the package is not complete"
+	sha256sum -c --quiet SUMS || die "the package is damaged"
+	id=$(value id VERSION) size=$(value size VERSION) sum=$(value sha256 VERSION)
+	case $id$size$sum in *[!0-9A-Za-z.-]*|"") die "the package has a bad VERSION" ;; esac
+	case $size in *[!0-9]*|"") die "the package has a bad size" ;; esac
+	[ $((size % 512)) = 0 ] || die "the package has a bad size"
+	have=$(diskinfo /dev/$sys | awk '{ print $3 }')
+	[ "$size" -le "$have" ] || die "the system does not fit into $sys"
+	! mount -p | grep -qE "^/dev/(${sys}|${disk}s$fat)[[:space:]]" ||
+	    die "$sys or ${disk}s$fat is mounted"
+
+	# From here on, the other system is not complete.
+	gone pending && gone $other || die "cannot write to $DB"
+	say "writing system $other to $sys"
+	case $(echo system.ufs.*) in
+	system.ufs.zst) zstd -dcq system.ufs.zst ;;
+	system.ufs.gz) gzip -dc system.ufs.gz ;;
+	esac | dd of=/dev/$sys bs=1m iflag=fullblock conv=fsync status=none ||
+	    die "cannot write to $sys"
+	say "reading it back"
+	[ "$(dd if=/dev/$sys bs=1m count=$(((size + 1048575) / 1048576)) \
+	    status=none | head -c "$size" | sha256 -q)" = "$sum" ] ||
+	    die "$sys does not have what was written, is the SD card bad?"
+	if [ -f /boot/loader.conf.local ]; then
+		unmount; mkdir -p $M
+		mount /dev/$sys $M || die "cannot mount $sys"
+		cp -p /boot/loader.conf.local $M/boot/ &&
+		    fsync $M/boot/loader.conf.local
+		umount $M || die "cannot unmount $sys"
+		mount -o ro /dev/$sys $M &&
+		    cmp /boot/loader.conf.local $M/boot/loader.conf.local ||
+		    die "cannot copy loader.conf.local"
+		unmount
+	fi
+
+	say "writing the boot files to ${disk}s$fat"
+	newfs_msdos -F 32 -c 1 -L BOOT$(echo $other | tr ab AB) /dev/${disk}s$fat \
+	    > /dev/null 2>&1 || die "cannot format ${disk}s$fat"
+	b=$new/boot
+	cp -R boot $b && cp config-$other.txt $b/config.txt &&
+	    cp config-$other.txt $b/config.orig &&
+	    mkdir -p $b/EFI/FREEBSD &&
+	    sed "s,/dev/mmcsd0s4,/dev/${disk}s4," loader-$other.env \
+	    > $b/EFI/FREEBSD/LOADER.ENV || die "cannot prepare the boot files"
+	[ ! -f /boot/efi/config.user.txt ] ||
+	    cp /boot/efi/config.user.txt $b/ || die "cannot copy config.user.txt"
+	unmount; mkdir -p $M
+	mount -t msdosfs /dev/${disk}s$fat $M && cp -R $b/ $M/ ||
+	    die "cannot write the boot files"
+	umount $M || die "cannot unmount ${disk}s$fat"
+	mount -t msdosfs -o ro /dev/${disk}s$fat $M && diff -r $b $M ||
+	    die "the boot files are not as written"
+	unmount
+	put $other "$id" && put pending "$id $other ready" || die "cannot write to $DB"
+	gone result
+	note "installed $id as system $other"
+	say "installed $id.  To start it: rpi5-ab try"
+}
+
+try() {
+	pending
+	[ -n "$id" ] || die "nothing is installed to try"
+	in_trial && die "this start is a trial already"
+	[ "$slot" = $other ] && [ "$(get $other)" = "$id" ] ||
+	    die "the other system is not complete, install it again"
+	[ "$(default_now)" = $me ] || die "the running system is not the default"
+	/usr/local/sbin/rpi5-etc save || die "cannot save the settings"
+	n=$(network_now)
+	[ "$n" != none ] || say "WARNING: there is no network, the trial will not check it"
+	gone result
+	put network "$n" && put pending "$id $slot tried" || die "cannot write to $DB"
+	fw_once $other || {
+		put pending "$id $slot ready"
+		die "the firmware does not take the flag"
+	}
+	note "trying $id"
+	say "restarting with $id, once"
+	shutdown -r now
+}
+
+rollback() {
+	in_trial && die "a trial goes back by itself, just restart"
+	o=$(get $other)
+	[ -n "$o" ] || die "the other system is not complete"
+	pending
+	[ "$slot" != $other ] || die "$o was never confirmed, use: rpi5-ab try"
+	/usr/local/sbin/rpi5-etc save || say "WARNING: the settings are not saved"
+	set_default $other || die "cannot change the default"
+	note "back to $o, system $other"
+	say "$o is the default now.  Restart: shutdown -r now"
+}
+
+# How this system is connected: the router, or an interface with an address
+network_now() {
+	gw=$(route -n get default 2> /dev/null | awk '/gateway:/ { print $2 }')
+	[ -z "$gw" ] || { echo "$gw"; return; }
+	for i in $(ifconfig -lu); do
+		case $i in lo*) continue ;; esac
+		! connected $i || { echo "if:$i"; return; }
+	done
+	echo none
+}
+connected() {
+	ifconfig "$1" 2> /dev/null | awk '
+	    $1 == "inet" || ($1 == "inet6" && $2 !~ /^fe80/) { a = 1 }
+	    /status: no (carrier|network)/ { down = 1 }
+	    END { exit !(a && !down) }'
+}
+
+# What a system must have to become the default.  Prints the first problem.
+problem() {
+	data || { echo "the data partition is not there"; return; }
+	[ -e /etc/.restored ] || { echo "the settings were not restored"; return; }
+	net=$(get network)
+	case $net in
+	none) ;;
+	if:*) connected ${net#if:} || { echo "${net#if:} is not connected"; return; } ;;
+	*)
+		gw=$(route -n get default 2> /dev/null | awk '/gateway:/ { print $2 }')
+		[ -n "$gw" ] || { echo "there is no network"; return; }
+		ping -c 1 -t 3 "$gw" > /dev/null 2>&1 ||
+		    arp -n "$gw" 2> /dev/null | grep -q ' at [0-9a-f][0-9a-f]:' ||
+		    { echo "the router does not answer"; return; } ;;
+	esac
+	if service sshd enabled 2> /dev/null; then
+		service sshd status > /dev/null 2>&1 || { echo "sshd does not run"; return; }
+	fi
+}
+back() {
+	in_trial && [ ! -e $HOLD ] || return
+	put result "$1 FAILED: $2"
+	note "$1 failed: $2"
+	echo "rpi5-ab: $1 failed: $2.  Restarting with the old system." | wall
+	shutdown -r now
+}
+check() {
+	t=0 good=0
+	while [ $t -lt $LIMIT ]; do
+		p=$(problem)
+		if [ -z "$p" ]; then good=$((good + 1)); else good=0; fi
+		in_trial || return
+		[ ! -e $HOLD ] || return
+		# Good for some time, not only once
+		if [ $good -ge 4 ]; then
+			if "$0" confirm; then
+				echo "rpi5-ab: $id works and is the default now." | wall
+				return
+			fi
+			in_trial || return
+			p="cannot change the default"
+			break
+		fi
+		sleep 10
+		t=$((t + 10))
+	done
+	back "$id" "${p:-it was not stable}"
+}
+
+# At each start, by rc.d/rpi5_ab
+booted() {
+	if data; then
+		mkdir -p $DB
+	elif in_trial; then
+		say "/data is not there, this trial will fail"
+		daemon -f "$0" check
+		return
+	else
+		say "/data is not there"
+		return 1
+	fi
+	pending
+	if in_trial; then
+		if [ "$id" = "$(value id $VERSION)" ] && [ "$slot" = $me ]; then
+			say "trying $id, the checks run in the background"
+			daemon -f "$0" check
+		else
+			say "this start is a trial that nobody asked for, it ends in $((DEADLINE / 60)) minutes"
+		fi
+		return
+	fi
+	[ "$(get $me)" = "$(value id $VERSION)" ] || put $me "$(value id $VERSION)"
+	[ -n "$id" ] || return 0
+	if [ "$slot" = $me ]; then
+		# The power was cut while it was confirmed.
+		put result "$id works"
+		gone pending
+		note "system $me is the default"
+	elif [ "$state" = tried ]; then
+		[ -n "$(get result)" ] ||
+		    put result "$id FAILED: it did not start completely"
+		put pending "$id $slot ready"
+		say "$(get result)"
+		note "$(get result)"
+	fi
+}
+
+# A start that hangs before the checks, see "early"
+deadline() {
+	sleep $DEADLINE
+	in_trial && [ ! -e $HOLD ] || return
+	# In the background: it must not wait for a disk that does not answer.
+	back "$(value id $VERSION)" "the start took too long" &
+	sleep 120
+	reboot -q -n
+}
+
+status() {
+	echo "running:  system $me, $(value id $VERSION) ($(uname -v | cut -d: -f1))"
+	d=$(default_now)
+	echo "default:  system ${d:-unknown, autoboot.txt is not as expected}"
+	o=$(get $other)
+	echo "other:    system $other, ${o:-not complete}"
+	pending
+	[ -z "$id" ] || case $state in
+	ready) echo "waiting:  $id.  To start it: rpi5-ab try" ;;
+	*) in_trial && echo "trial:    $id is not confirmed yet" ;;
+	esac
+	r=$(get result)
+	[ -z "$r" ] || echo "last:     $r"
+	data || echo "WARNING:  /data is not there"
+	[ -e /etc/.restored ] || echo "WARNING:  the settings were not restored at boot"
+}
+
+[ "$(id -u)" = 0 ] || die "run this as root"
+systems || die "this board does not have two systems"
+# Without this, sh skips the trap EXIT after ^C or a lost connection.
+trap 'exit 1' HUP INT TERM
+case ${1-} in
+install) [ $# = 2 ] || usage; lock "$@"; trap cleanup EXIT; install "$2" ;;
+try) lock "$@"; trap cleanup EXIT; try ;;
+rollback) lock "$@"; trap cleanup EXIT; rollback ;;
+confirm)
+	lock "$@"; trap cleanup EXIT
+	in_trial || die "this start is not a trial"
+	confirm || die "cannot confirm it"
+	say "$(value id $VERSION) is the default now" ;;
+hold) in_trial || die "this start is not a trial"; : > $HOLD; say "no automatic decision" ;;
+status) trap cleanup EXIT; status ;;
+check) id=$(value id $VERSION); check ;;
+booted) booted ;;
+deadline) deadline ;;
+*) usage ;;
+esac

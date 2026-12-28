@@ -1,0 +1,42 @@
+# Functions of rpi5-ab, rpi5-etc and early.  See docs/specs/ab-update.md.
+
+# On the board, /chosen/bootloader and the flag "tryboot" of the firmware are
+# used.  Images have no $FW: tests in a virtual machine put a program there that
+# takes the place of the firmware.
+FW=/usr/local/libexec/rpi5-ab.firmware
+# In /etc, which is new at each start, before anything runs
+CONFIRMED=/etc/.confirmed
+HOLD=/etc/.hold
+
+# Did this start happen with the one-time flag?
+fw_trial() {
+	if [ -x $FW ]; then $FW trial; return; fi
+	[ "$(ofwdump -R -P tryboot /chosen/bootloader 2> /dev/null |
+	    od -An -tx1 | tr -d ' \n')" = 00000001 ]
+}
+in_trial() { [ ! -e $CONFIRMED ] && fw_trial; }
+
+# The partition that the firmware started from
+fw_partition() {
+	if [ -x $FW ]; then $FW partition; return; fi
+	echo $((0x$(ofwdump -R -P partition /chosen/bootloader 2> /dev/null |
+	    od -An -tx1 | tr -d ' \n')))
+}
+
+# Start the system that is not the default, once
+fw_once() {
+	if [ -x $FW ]; then $FW once "$1"; return; fi
+	/usr/local/libexec/rpi5-tryboot set
+}
+
+# Which system runs: sets disk, me, other and the partitions
+systems() {
+	root=$(mount -p | awk '$2 == "/" { print $1 }')
+	root=${root#/dev/}
+	disk=${root%s4?}
+	case $root in
+	*s4a) me=a my_fat=2 other=b fat=3 sys=${disk}s4d ;;
+	*s4d) me=b my_fat=3 other=a fat=2 sys=${disk}s4a ;;
+	*) return 1 ;;
+	esac
+}

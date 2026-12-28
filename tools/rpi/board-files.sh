@@ -25,6 +25,18 @@ wifi() {
 	put "$2" 0555
 }
 
+# tool DIRECTORY PROGRAM PATH: build and install a program of the source tree
+tool() {
+	echo "building $2"
+	(cd "$SRC" && MAKEOBJDIRPREFIX="$ROOT/obj" python3 tools/build/make.py \
+	    --cross-bindir="$ROOT/tools-xbin" TARGET=arm64 TARGET_ARCH=aarch64 \
+	    buildenv BUILDENV_SHELL="make -C $1 obj all" \
+	    $(cat "$ROOT/obj/world.opts")) >> "$log" 2>&1 ||
+	    die "building $2 failed, see $log"
+	cp "$obj/$1/$2" "$dest/$3"
+	put "$3" 0555
+}
+
 # Everything that the image has in addition to FreeBSD, except settings
 board_files() {
 	# Radio firmware and its licences
@@ -95,13 +107,6 @@ board_files() {
 		else
 			echo "without OpenGL ES, there is no $gpu"
 		fi
-		echo "building rp1cam"
-		(cd "$SRC" && MAKEOBJDIRPREFIX="$ROOT/obj" python3 tools/build/make.py \
-		    --cross-bindir="$ROOT/tools-xbin" TARGET=arm64 TARGET_ARCH=aarch64 \
-		    buildenv BUILDENV_SHELL='make -C tools/tools/rp1cam obj all' \
-		    $(cat "$ROOT/obj/world.opts")) >> "$log" 2>&1 ||
-		    die "building rp1cam failed, see $log"
-		cp "$obj/tools/tools/rp1cam/rp1cam" "$dest/usr/local/bin/"
-		put usr/local/bin/rp1cam 0555
+		tool tools/tools/rp1cam rp1cam usr/local/bin/rp1cam
 	fi
 }

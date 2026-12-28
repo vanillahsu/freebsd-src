@@ -1,0 +1,34 @@
+#!/bin/sh
+#
+# /var is on the data partition, but some of it belongs to the system.
+
+# PROVIDE: rpi5_sys
+# REQUIRE: mountcritlocal
+# BEFORE: var
+
+. /etc/rc.subr
+
+name=rpi5_sys
+desc="Refresh the files of the system in /var"
+start_cmd="rpi5_sys_start"
+stop_cmd=":"
+
+rpi5_sys_start()
+{
+	local f=var/db/services.db
+
+	mkdir -p /var/db
+	cmp -s /conf/data/$f /$f || cp -p /conf/data/$f /$f
+	# A trial that crashed while it joined Wi-Fi must not keep the old system
+	# from doing so, see rpi5-wifi-boot.
+	case $(cat /data/rpi5-ab/pending 2> /dev/null) in
+	*tried) rm -f /var/db/rpi5-wifi.trying ;;
+	esac
+	if [ -d /usr/local/share/pkgdb ]; then
+		mkdir -p /var/db/pkg
+		mount -t nullfs -o ro /usr/local/share/pkgdb /var/db/pkg
+	fi
+}
+
+load_rc_config $name
+run_rc_command "$1"

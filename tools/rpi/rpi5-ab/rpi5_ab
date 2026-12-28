@@ -1,0 +1,18 @@
+#!/bin/sh
+#
+# Checks a system that is started for the first time, see rpi5-ab.
+
+# PROVIDE: rpi5_ab
+# REQUIRE: LOGIN sshd rpi5_etc
+
+. /etc/rc.subr
+
+name=rpi5_ab
+desc="Two systems"
+start_cmd="/usr/local/sbin/rpi5-ab booted"
+stop_cmd=":"
+extra_commands="status"
+status_cmd="/usr/local/sbin/rpi5-ab status"
+
+load_rc_config $name
+run_rc_command "$1"
