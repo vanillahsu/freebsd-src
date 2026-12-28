@@ -43,6 +43,32 @@
 const char * volatile	interp_identifier;
 
 /*
+ * Nothing was booted.  A board that starts a system once to try it, and that
+ * nobody can type on, must restart to get back to its other system.
+ * boot_fail_reset is the number of seconds to wait for a key before that.
+ */
+static void
+boot_fail_reset(void)
+{
+	const char *s;
+	time_t end;
+	int wait;
+
+	s = getenv("boot_fail_reset");
+	if (s == NULL || (wait = strtol(s, NULL, 10)) <= 0)
+		return;
+	printf("\nNothing was booted, restart in %d seconds."
+	    "  Press a key to stay here.\n", wait);
+	for (end = time(NULL) + wait; time(NULL) < end; ) {
+		if (ischar()) {
+			(void)getchar();
+			return;
+		}
+	}
+	interp_run("reboot");
+}
+
+/*
  * Interactive mode
  */
 void
@@ -69,6 +95,7 @@ interact(void)
 	 * Before interacting, we might want to autoboot.
 	 */
 	autoboot_maybe();
+	boot_fail_reset();
 
 	/*
 	 * Not autobooting, go manual

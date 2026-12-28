@@ -132,6 +132,10 @@ static int root_mount_complete;
 static int root_mount_timeout = 3;
 TUNABLE_INT("vfs.mountroot.timeout", &root_mount_timeout);
 
+/* Do not ask for the root file system when none can be mounted. */
+static int root_mount_noask = 0;
+TUNABLE_INT("vfs.mountroot.noask", &root_mount_noask);
+
 static int root_mount_always_wait = 0;
 SYSCTL_INT(_vfs, OID_AUTO, root_mount_always_wait, CTLFLAG_RDTUN,
     &root_mount_always_wait, 0,
@@ -936,7 +940,11 @@ vfs_mountroot_conf0(struct sbuf *sb)
 	if (!(boothowto & RB_DFLTROOT))
 		sbuf_printf(sb, "%s\n", ROOTDEVNAME);
 #endif
-	if (!(boothowto & RB_ASKNAME))
+	/*
+	 * Without the question, the panic of ".onfail" restarts a machine that
+	 * nobody can type on.
+	 */
+	if (!(boothowto & RB_ASKNAME) && !root_mount_noask)
 		sbuf_cat(sb, ".ask\n");
 }
 
