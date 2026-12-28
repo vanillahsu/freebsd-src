@@ -381,11 +381,16 @@ booted() {
 
 # A start that hangs before the checks, see "early"
 deadline() {
+	# For a card that no longer answers: /etc is in memory.  This only runs in
+	# a trial, so nothing has to be asked again.
+	cp /sbin/reboot /etc/.reboot
+	cp /bin/sleep /etc/.sleep
 	sleep $DEADLINE
-	in_trial && [ ! -e $HOLD ] || return
+	[ ! -e $CONFIRMED ] && [ ! -e $HOLD ] || return
 	# In the background: it must not wait for a disk that does not answer.
 	back "$(value id $VERSION)" "the start took too long" &
-	sleep 120
+	/etc/.sleep 120
+	/etc/.reboot -f -q -n
 	reboot -q -n
 }
 

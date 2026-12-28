@@ -157,6 +157,7 @@ SYSCTL_INT(_hw_mmcsd, OID_AUTO, cache, CTLFLAG_RDTUN, &mmcsd_cache, 0,
     "Device R/W cache enabled if present");
 
 #define	LOG_PPS		5 /* Log no more than 5 errors per second. */
+#define	MMCSD_RETRIES		3 /* After an error of a transfer */
 
 /* bus entry points */
 static int mmcsd_attach(device_t dev);
@@ -188,6 +189,7 @@ static int mmcsd_ioctl(struct mmcsd_part *part, u_long cmd, void *data,
 static int mmcsd_ioctl_cmd(struct mmcsd_part *part, struct mmc_ioc_cmd *mic,
     int fflag);
 static uintmax_t mmcsd_pretty_size(off_t size, char *unit);
+static int mmcsd_ready(struct mmcsd_softc *sc);
 static daddr_t mmcsd_rw(struct mmcsd_part *part, struct bio *bp);
 static int mmcsd_set_blockcount(struct mmcsd_softc *sc, u_int count, bool rel);
 static int mmcsd_slicer(device_t dev, const char *provider,
@@ -1170,6 +1172,7 @@ mmcsd_rw(struct mmcsd_part *part, struct bio *bp)
 	struct mmcsd_softc *sc;
 	device_t dev, mmcbus;
 	u_int numblocks, sz;
+	int retries;
 	char *vaddr;
 
 	sc = part->sc;
@@ -1179,6 +1182,7 @@ mmcsd_rw(struct mmcsd_part *part, struct bio *bp)
 	block = bp->bio_pblkno;
 	sz = part->disk->d_sectorsize;
 	end = bp->bio_pblkno + (bp->bio_bcount / sz);
+	retries = 0;
 	while (block < end) {
 		vaddr = bp->bio_data + (block - bp->bio_pblkno) * sz;
 		numblocks = min(end - block, sc->max_data);
@@ -1220,15 +1224,31 @@ mmcsd_rw(struct mmcsd_part *part, struct bio *bp)
 			stop.mrq = &req;
 			req.stop = &stop;
 		}
-		MMCBUS_WAIT_FOR_REQUEST(mmcbus, dev, &req);
+		/* This can fail without sending the request. */
+		if (MMCBUS_WAIT_FOR_REQUEST(mmcbus, dev, &req) != 0 &&
+		    cmd.error == MMC_ERR_NONE)
+			cmd.error = MMC_ERR_FAILED;
 		if (req.cmd->error != MMC_ERR_NONE) {
 			if (ppsratecheck(&sc->log_time, &sc->log_count,
 			    LOG_PPS))
 				device_printf(dev, "Error indicated: %d %s\n",
 				    req.cmd->error,
 				    mmcsd_errmsg(req.cmd->error));
-			break;
+			/*
+			 * Without CMD12, all requests after this one fail.
+			 * mmcsd_dump() does this itself, the status is another
+			 * one in SPI mode, and only the first access to an RPMB
+			 * partition counts.
+			 */
+			if (SCHEDULER_STOPPED() ||
+			    mmcbr_get_bus_type(mmcbus) == bus_type_spi ||
+			    part->type == EXT_CSD_PART_CONFIG_ACC_RPMB ||
+			    mmcsd_ready(sc) != 0 ||
+			    ++retries > MMCSD_RETRIES)
+				break;
+			continue;
 		}
+		retries = 0;
 		block += numblocks;
 	}
 	return (block);
@@ -1369,16 +1389,31 @@ unpause:
 	return (block);
 }
 
+static void
+mmcsd_ready_delay(void)
+{
+
+	if (SCHEDULER_STOPPED()) {
+		wdog_kern_pat(WD_LASTVAL);
+		DELAY(1000);
+	} else
+		pause_sbt("mmcrdy", SBT_1MS, 0, 0);
+}
+
 /*
- * A panic can interrupt a transfer, and an error leaves the card anywhere.
- * Wait until it accepts the next one, for up to about five seconds.
+ * An error leaves the card anywhere, and a panic can interrupt a transfer: the
+ * card then still waits for the rest of it or for CMD12, and does not take the
+ * next one.  Wait until it does, for up to about five seconds.
  */
 static int
-mmcsd_dump_ready(struct mmcsd_softc *sc)
+mmcsd_ready(struct mmcsd_softc *sc)
 {
 	struct mmc_command cmd;
-	int errors, i, repairs;
+	int err, errors, i, repairs;
 
+	/* The tuning command is illegal in these states, too. */
+	MMCBUS_RETUNE_PAUSE(sc->mmcbus, sc->dev, false);
+	err = EIO;
 	errors = repairs = 0;
 	for (i = 0; i < 5000 && errors < 5 && repairs < 5; i++) {
 		memset(&cmd, 0, sizeof(cmd));
@@ -1387,15 +1422,26 @@ mmcsd_dump_ready(struct mmcsd_softc *sc)
 		cmd.flags = MMC_RSP_R1 | MMC_CMD_AC;
 		if (mmc_wait_for_cmd(sc->mmcbus, sc->dev, &cmd, 0) !=
 		    MMC_ERR_NONE) {
-			errors++;
-			wdog_kern_pat(WD_LASTVAL);
-			DELAY(1000);
+			/*
+			 * The answer can be unreadable because of bad tuning,
+			 * which can only be repeated in the transfer state.  So
+			 * stop whatever it does; if nothing, this does no harm.
+			 */
+			if (++errors == 2) {
+				memset(&cmd, 0, sizeof(cmd));
+				cmd.opcode = MMC_STOP_TRANSMISSION;
+				cmd.flags = MMC_RSP_R1B | MMC_CMD_AC;
+				(void)mmc_wait_for_cmd(sc->mmcbus, sc->dev,
+				    &cmd, 0);
+			}
+			mmcsd_ready_delay();
 			continue;
 		}
 		errors = 0;
 		switch (R1_CURRENT_STATE(cmd.resp[0])) {
 		case R1_STATE_TRAN:
-			return (0);
+			err = 0;
+			goto out;
 		case R1_STATE_STBY:
 			memset(&cmd, 0, sizeof(cmd));
 			cmd.opcode = MMC_SELECT_CARD;
@@ -1409,15 +1455,19 @@ mmcsd_dump_ready(struct mmcsd_softc *sc)
 			cmd.flags = MMC_RSP_R1B | MMC_CMD_AC;
 			break;
 		default:
-			DELAY(1000);
+			mmcsd_ready_delay();
 			continue;
 		}
 		repairs++;
 		(void)mmc_wait_for_cmd(sc->mmcbus, sc->dev, &cmd, 0);
-		wdog_kern_pat(WD_LASTVAL);
+		mmcsd_ready_delay();
 	}
-	device_printf(sc->dev, "The card is not ready for the dump\n");
-	return (EIO);
+	if (SCHEDULER_STOPPED() ||
+	    ppsratecheck(&sc->log_time, &sc->log_count, LOG_PPS))
+		device_printf(sc->dev, "The card is not ready\n");
+out:
+	MMCBUS_RETUNE_UNPAUSE(sc->mmcbus, sc->dev);
+	return (err);
 }
 
 static int
@@ -1456,7 +1506,7 @@ mmcsd_dump(void *arg, void *virtual, off_t offset, size_t length)
 	MMCBUS_ACQUIRE_BUS(mmcbus, dev);
 	/* The switch needs a card that is ready, too. */
 	if (SCHEDULER_STOPPED() && part->type != sc->part_curr)
-		(void)mmcsd_dump_ready(sc);
+		(void)mmcsd_ready(sc);
 	err = mmcsd_switch_part(mmcbus, dev, sc->rca, part->type);
 	if (err != MMC_ERR_NONE) {
 		if (ppsratecheck(&sc->log_time, &sc->log_count, LOG_PPS))
@@ -1470,7 +1520,7 @@ mmcsd_dump(void *arg, void *virtual, off_t offset, size_t length)
 	    tries--) {
 		if (SCHEDULER_STOPPED()) {
 			wdog_kern_pat(WD_LASTVAL);
-			if (mmcsd_dump_ready(sc) != 0)
+			if (mmcsd_ready(sc) != 0)
 				continue;
 		}
 		bp.bio_data = (char *)virtual +

@@ -1641,8 +1641,11 @@ sdhci_exec_tuning(struct sdhci_slot *slot, bool reset)
 		sdhci_start(slot);
 		while (!(tune_req->flags & MMC_REQ_DONE))
 			msleep(tune_req, &slot->mtx, 0, "sdhciet", 0);
-		if (!(tune_req->flags & MMC_TUNE_DONE))
+		if (!(tune_req->flags & MMC_TUNE_DONE)) {
+			/* No answer.  Without a reset, this is a failure, too. */
+			hostctrl2 |= SDHCI_CTRL2_EXEC_TUNING;
 			break;
+		}
 		hostctrl2 = RD2(slot, SDHCI_HOST_CONTROL2);
 		if (!(hostctrl2 & SDHCI_CTRL2_EXEC_TUNING))
 			break;

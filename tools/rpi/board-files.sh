@@ -69,6 +69,9 @@ board_files() {
 		put root/rpi5-wifi-join-test.sh 0755
 		put root/rpi5-wifi-speed.sh 0755
 		put root/rpi5-check.sh 0755
+		# Not in /root, which updates of an A/B system leave as it is
+		cp "$HERE/rpi5-sd-uhs-test.sh" "$dest/usr/local/sbin/rpi5-sd-uhs-test"
+		put usr/local/sbin/rpi5-sd-uhs-test 0555
 		put root/rpi5-nvme-root.sh 0755
 		cp "$HERE/rpi5-gpu-boot/rpi5_gpu" "$dest/usr/local/etc/rc.d/"
 		put usr/local/etc/rc.d/rpi5_gpu 0555

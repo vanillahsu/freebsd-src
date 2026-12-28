@@ -33,12 +33,14 @@
  * A card that has been switched to 1.8 V signaling can only return to 3.3 V
  * when its power is cycled.  Neither the drivers nor the boot firmware are able
  * to talk to it otherwise, so the supplies must be available and the card is
- * power cycled before it is identified and when the system goes down.
+ * power cycled before it is identified and when the system goes down, also after
+ * a panic.  Only a reset by the watchdog leaves it as it is.
  */
 
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
+#include <sys/eventhandler.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/module.h>
@@ -87,6 +89,7 @@ struct bcm2712_sdhci_softc {
 	struct sdhci_fdt_softc	base;	/* Must be first */
 	regulator_t		vmmc;
 	regulator_t		vqmmc;
+	eventhandler_tag	shutdown_tag;
 	uint32_t		caps2_mask;	/* UHS-I modes to hide */
 	bool			card_on;
 	bool			io_180;
@@ -370,6 +373,51 @@ bcm2712_sdhci_probe(device_t dev)
 	return (BUS_PROBE_VENDOR);
 }
 
+/*
+ * The firmware has to be able to boot from the card again.  This is not a device
+ * method, because these are not called after a panic or for "reboot -n".  Those
+ * are the ways in which a system ends that has a problem with the card.
+ */
+static void
+bcm2712_sdhci_shutdown(void *arg, int howto __unused)
+{
+	struct bcm2712_sdhci_softc *sc;
+	struct sdhci_slot *slot;
+	device_t dev;
+	int i;
+
+	sc = arg;
+	dev = sc->base.dev;
+	if (!sc->io_180)
+		return;
+
+	if (sc->base.num_slots > 0) {
+		slot = &sc->base.slots[0];
+		/*
+		 * With "reboot -n" others may still use the card.  Let the
+		 * current transfer end and allow no new one, but do not wait
+		 * for ever: the card may be the reason for the restart.
+		 */
+		for (i = 0; i < 100 && !SCHEDULER_STOPPED(); i++) {
+			mtx_lock(&slot->mtx);
+			if (slot->bus_busy == 0) {
+				slot->bus_busy++;
+				mtx_unlock(&slot->mtx);
+				break;
+			}
+			mtx_unlock(&slot->mtx);
+			bcm2712_sdhci_delay(10);
+		}
+		/* The card may still write what it got. */
+		for (i = 0; i < 1000 && (SDHCI_READ_4(dev, slot,
+		    SDHCI_PRESENT_STATE) & SDHCI_STATE_DAT0) == 0; i++)
+			DELAY(1000);
+		bcm2712_sdhci_gate_clock(dev, slot);
+	}
+	bcm2712_sdhci_card_off(sc);
+	bcm2712_sdhci_card_on(sc);
+}
+
 static int
 bcm2712_sdhci_attach(device_t dev)
 {
@@ -406,31 +454,32 @@ bcm2712_sdhci_attach(device_t dev)
 		    "; is hw.bcm2712_gpio.aon=1 set?");
 	}
 
-	return (sdhci_fdt_attach(dev));
+	error = sdhci_fdt_attach(dev);
+	/* After the dump and all other drivers, but before the reset or kexec. */
+	if (error == 0 && sc->base.own_supplies)
+		sc->shutdown_tag = EVENTHANDLER_REGISTER(shutdown_final,
+		    bcm2712_sdhci_shutdown, sc, SHUTDOWN_PRI_LAST - 200);
+	return (error);
 }
 
 static int
-bcm2712_sdhci_shutdown(device_t dev)
+bcm2712_sdhci_detach(device_t dev)
 {
 	struct bcm2712_sdhci_softc *sc;
 
 	sc = device_get_softc(dev);
-	if (!sc->base.own_supplies || !sc->io_180)
-		return (0);
-
-	/* The firmware has to be able to boot from the card again. */
-	if (sc->base.num_slots > 0)
-		bcm2712_sdhci_gate_clock(dev, &sc->base.slots[0]);
-	bcm2712_sdhci_card_off(sc);
-	bcm2712_sdhci_card_on(sc);
-	return (0);
+	if (sc->shutdown_tag != NULL) {
+		EVENTHANDLER_DEREGISTER(shutdown_final, sc->shutdown_tag);
+		sc->shutdown_tag = NULL;
+	}
+	return (sdhci_fdt_detach(dev));
 }
 
 static device_method_t bcm2712_sdhci_methods[] = {
 	/* Device interface */
 	DEVMETHOD(device_probe,		bcm2712_sdhci_probe),
 	DEVMETHOD(device_attach,	bcm2712_sdhci_attach),
-	DEVMETHOD(device_shutdown,	bcm2712_sdhci_shutdown),
+	DEVMETHOD(device_detach,	bcm2712_sdhci_detach),
 
 	/* MMC bridge interface */
 	DEVMETHOD(mmcbr_update_ios,	bcm2712_sdhci_update_ios),
