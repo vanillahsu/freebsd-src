@@ -82,6 +82,7 @@
 | `bcm2712-rpi-5-b.dtb`、`bcm2712d0-rpi-5-b.dtb` | 裝置樹 |
 | `overlays/bcm2712d0.dtbo` | 較新的 D0 板子需要,否則除錯序列埠等設定不正確 |
 | `overlays/imx219.dtbo` | Camera Module 2,在設定裡啟用後才會用到 |
+| `overlays/imx519.dtbo` | IMX519 相機模組,在設定裡啟用後才會用到(原始檔 `imx519.dtso`) |
 
 缺少這些檔案時腳本會警告,做出來的映像只能在 QEMU 開機。
 
@@ -240,7 +241,7 @@ mount -ur /
 - 這個檔案只屬於正在執行的這份系統,`rpi5-ab install` 時會複製到新的那份。改錯而不能開機時不會自動退回,所以一次只改一項,**重開確認正常後才安裝更新**,否則錯誤會一起複製到另一份;救回的方法見「改錯設定而不能開機」。
 - **換核心:** 加上 `kernel="kernel.RPI5"`(除錯核心),刪掉這行就回到預設。`/boot/kernel` 是做映像時用 `-K` 選的核心,另一個在 `/boot/kernel.<名稱>`。更新後這行會保留,所以下次做映像時 `-K` 要相同;否則新版找不到這個核心,試用會失敗並回到舊版。
 - `nextboot` 要寫入 `/boot`,在 A/B 系統上要先 `mount -uw /`,完成後再 `mount -ur /`。
-- 韌體的設定(下文的 `dtparam=`、`dtoverlay=`)寫在 `/boot/efi/config.user.txt`;只有一份系統的映像寫在 `/boot/efi/config.txt`。韌體會不會讀取 `config.user.txt` 還沒有在實機確認過。
+- 韌體的設定(下文的 `dtparam=`、`dtoverlay=`)寫在 `/boot/efi/config.user.txt`;只有一份系統的映像寫在 `/boot/efi/config.txt`。
 
 | 名稱 | 預設 | 作用 |
 |---|---|---|
@@ -503,30 +504,40 @@ hw.cywfm.poll_ms="1"
 - 開機後才接上的螢幕,或之後改變解析度,都不支援。
 - 不要使用 `vc4-kms-v3d-pi5` 覆蓋檔,它會關掉韌體提供的畫面。
 
-## 相機(Camera Module 2)
+## 相機(Camera Module 2、IMX519)
 
-**從未在實機上執行。** 只支援 IMX219(Camera Module 2),不支援 Camera Module 3、HQ 或其他相機。
+支援 IMX219(Camera Module 2)與 IMX519(例如 Arducam 的 1600 萬像素模組)。IMX519 已在實機拍到正確的彩條與實景(2026-12-29,`RPI5-NODEBUG`,CAM/DISP 1,兩種解析度,各連續 300 張都維持每秒 30 張);**IMX219 從未在實機上執行。** 不支援 Camera Module 3、HQ 或其他相機。
 
 1. 關機並拔掉電源後接上相機,在 `/boot/efi/config.user.txt`(只有一份系統的映像是 `config.txt`)取消其中一行的註解:
 
    ```
-   dtoverlay=imx219          # CAM/DISP 1
-   dtoverlay=imx219,cam0     # CAM/DISP 0
+   # Camera Module 2,接在 CAM/DISP 1 或 CAM/DISP 0
+   dtoverlay=imx219
+   dtoverlay=imx219,cam0
+   # IMX519,接在 CAM/DISP 1 或 CAM/DISP 0
+   dtoverlay=imx519
+   dtoverlay=imx519,cam0
    ```
 
 2. 開機後,先拍感光元件自己產生的彩條,再拍真正的畫面:
 
    ```sh
-   dmesg | grep -E 'rp1_csi|imx219'
+   dmesg | grep -E 'rp1_csi|imx[25]19'
    rp1cam -l                      # 列出格式
    rp1cam -t 2 -o bars.ppm        # 彩條
    rp1cam -o picture.ppm          # 照片
    ```
 
-- 解析度為 1920x1080(8 或 10 位元)與 1640x1232(10 位元),都是每秒 30 張。
+- IMX219 的解析度為 1920x1080(8 或 10 位元)與 1640x1232(10 位元),IMX519 為 1920x1080 與 2328x1748(都是 10 位元),全部是每秒 30 張。用 `rp1cam -s 2328x1748` 選擇。
 - 輸出是感光元件的原始資料(Bayer)。沒有使用 ISP,所以沒有自動曝光與白平衡;`rp1cam` 用軟體做簡單的亮度調整、白平衡與轉換,輸出的長寬是一半。
 - 一般的 webcam 程式多半不認得這種格式,不能直接使用。
 - 相機必須在開機時就接好。
+
+IMX519 的限制:
+
+- 驅動只設定有公開標準意義的暫存器。Linux 的驅動另外寫入兩百多個沒有說明的原廠暫存器,這裡沒有。沒有它們也有正常的畫面,但沒有和 Linux 比較過畫質。
+- 沒有鏡頭的驅動,不能對焦,鏡頭停在沒有通電的位置。
+- 不支援完整的 4656x3496。
 
 ## GPU 啟動測試(`v3d`)
 

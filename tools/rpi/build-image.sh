@@ -292,6 +292,9 @@ disable_overscan=1
 # Camera Module 2 on the connector CAM/DISP 1 or CAM/DISP 0
 #dtoverlay=imx219
 #dtoverlay=imx219,cam0
+# IMX519 module (16 megapixels) on the same connectors
+#dtoverlay=imx519
+#dtoverlay=imx519,cam0
 EOF
 else
 cat > "$fat/config.txt" <<'EOF'

@@ -14,5 +14,9 @@ rpi-firmware-1.20260521.g20260521_2.pkg
 build-image.sh changes the built-in environment (no code) of the copy of
 u-boot.bin in the image, see rpi5-u-boot-fix/patch-u-boot.py.
 
-overlays/rpi5-i2s.dtbo is not from these packages, it is built from
-../rpi5-i2s.dtso.
+overlays/rpi5-i2s.dtbo and overlays/imx519.dtbo are not from these packages, they
+are built from ../rpi5-i2s.dtso and ../imx519.dtso:
+  dtc -@ -I dts -O dtb -o imx519.dtbo imx519.dtso
+Use the dtc of the Linux people (dtc in Homebrew and in the packages).  The one in
+the base system of FreeBSD writes a label that is used twice as two properties of
+the same name in __fixups__, and the firmware would only see the first.

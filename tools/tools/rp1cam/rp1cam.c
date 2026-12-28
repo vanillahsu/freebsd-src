@@ -178,8 +178,9 @@ list_modes(int fd)
 	}
 }
 
-static void
-set_format(int fd, unsigned int width, unsigned int height, unsigned int bits,
+/* Returns whether the camera has it. */
+static bool
+try_format(int fd, unsigned int width, unsigned int height, unsigned int bits,
     struct bayer_image *img, size_t *size)
 {
 	struct v4l2_format fmt;
@@ -196,8 +197,7 @@ set_format(int fd, unsigned int width, unsigned int height, unsigned int bits,
 		err(1, "cannot set the format");
 	if (fmt.fmt.pix.pixelformat != pixelformat ||
 	    fmt.fmt.pix.width != width || fmt.fmt.pix.height != height)
-		errx(1, "%ux%u with %u bits is not supported, see -l", width,
-		    height, bits);
+		return (false);
 
 	img->width = width;
 	img->height = height;
@@ -206,6 +206,21 @@ set_format(int fd, unsigned int width, unsigned int height, unsigned int bits,
 	*size = (size_t)img->stride * height;
 	if (bayer_check(img) != 0 || fmt.fmt.pix.sizeimage < *size)
 		errx(1, "the driver gave a strange format");
+	return (true);
+}
+
+/* Without a choice of the user take 8 bits if the sensor has them, or 10. */
+static void
+set_format(int fd, unsigned int width, unsigned int height, unsigned int bits,
+    struct bayer_image *img, size_t *size)
+{
+	if (bits != 0) {
+		if (!try_format(fd, width, height, bits, img, size))
+			errx(1, "%ux%u with %u bits is not supported, see -l",
+			    width, height, bits);
+	} else if (!try_format(fd, width, height, 8, img, size) &&
+	    !try_format(fd, width, height, 10, img, size))
+		errx(1, "%ux%u is not supported, see -l", width, height);
 }
 
 static void
@@ -350,7 +365,7 @@ main(int argc, char **argv)
 	int ch, exposure, fd, frames, gain, i, pattern, type;
 	bool auto_wb, list, raw;
 
-	bits = 8;
+	bits = 0;
 	width = 1920;
 	height = 1080;
 	exposure = gain = -1;
@@ -499,6 +514,6 @@ main(int argc, char **argv)
 		warn("cannot stop the camera");
 	if (raw && !quiet)
 		fprintf(stderr, "%ux%u, %u bits, %u bytes per line\n", width,
-		    height, bits, img.stride);
+		    height, img.bits, img.stride);
 	return (0);
 }

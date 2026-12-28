@@ -59,7 +59,7 @@ cd src/tools/rpi
 | `update-board.sh`、`sign-update.sh` | 在 Mac 上用一個指令更新板子、替更新檔簽章,見 [docs/RPI5.md](docs/RPI5.md) |
 | `irqtest/` | `bhyve` 虛擬 GIC 的中斷測試 |
 | `rpi5-u-boot-fix/` | 修改 `u-boot.bin` 的內建環境變數,由 `build-image.sh` 呼叫 |
-| `rpi5-i2s.dtso` | I2S 輸出的裝置樹 overlay |
+| `rpi5-i2s.dtso`、`imx519.dtso` | I2S 輸出與 IMX519 相機的裝置樹 overlay |
 
 其他測試程式在 `tools/tools/v3dtest` 與 `tools/tools/rp1cam`。
 

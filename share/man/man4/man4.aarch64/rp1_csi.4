@@ -36,6 +36,7 @@ kernel configuration file:
 .Cd "device video"
 .Cd "device rp1_csi"
 .Cd "device imx219"
+.Cd "device imx519"
 .Ed
 .Sh DESCRIPTION
 The
@@ -43,7 +44,9 @@ The
 driver supports the MIPI CSI-2 receivers in the RP1 chip of the Raspberry Pi 5.
 There is one for each of the two connectors CAM/DISP 0 and CAM/DISP 1.
 It receives frames from an image sensor, see
-.Xr imx219 4 ,
+.Xr imx219 4
+and
+.Xr imx519 4 ,
 and passes them on through
 .Xr video 4 .
 .Pp
@@ -67,6 +70,12 @@ dtoverlay=imx219,cam0
 .Ed
 .Pp
 The first one is for connector CAM/DISP 1, the second one for CAM/DISP 0.
+Modules with an IMX519 need
+.Pa imx519.dtbo ,
+which is built from
+.Pa /usr/src/tools/rpi/imx519.dtso ,
+and
+.Ql dtoverlay=imx519 .
 .Pp
 .Pa /dev/video%d
 appears only if the sensor answered during boot.
@@ -98,7 +107,7 @@ capture device
 .Sh EXAMPLES
 Look for the camera, capture the color bars of the sensor and then a picture:
 .Bd -literal -offset indent
-dmesg | grep -E 'rp1_csi|imx219'
+dmesg | grep -E 'rp1_csi|imx[25]19'
 rp1cam -l
 rp1cam -t 2 -o bars.ppm
 rp1cam -o picture.ppm
@@ -121,6 +130,7 @@ The device tree describes a sensor with another number of data lanes.
 .Sh SEE ALSO
 .Xr iicbus 4 ,
 .Xr imx219 4 ,
+.Xr imx519 4 ,
 .Xr video 4
 .Sh HISTORY
 The

@@ -244,9 +244,9 @@ else
 fi
 u=$(unit "RP1 camera receiver")
 if [ -z "$u" ]; then
-	info camera "not attached (needs dtoverlay=imx219)"
+	info camera "not attached (needs dtoverlay=imx219 or imx519)"
 elif ls /dev/video[0-9]* > /dev/null 2>&1; then
-	pass camera "$u, $(unit 'Sony IMX219')"
+	pass camera "$u, $(unit 'Sony IMX[0-9]*')"
 else
 	fail camera "$u, but the sensor did not answer"
 fi

@@ -1898,9 +1898,10 @@ dev/iicbus/rtc/rtc8583.c	optional rtc8583
 dev/iicbus/rtc/rv3032.c		optional rv3032 iicbus fdt
 dev/iicbus/rtc/rx8803.c		optional rx8803 iicbus fdt
 dev/iicbus/rtc/s35390a.c	optional s35390a
-dev/iicbus/sensor/camsensor_if.m	optional imx219 | rp1_csi
+dev/iicbus/sensor/camsensor_if.m	optional imx219 | imx519 | rp1_csi
 dev/iicbus/sensor/htu21.c	optional htu21
 dev/iicbus/sensor/imx219.c	optional imx219 iicbus fdt regulator
+dev/iicbus/sensor/imx519.c	optional imx519 iicbus fdt regulator
 dev/iicbus/sensor/lm75.c	optional lm75
 dev/iicbus/sensor/max44009.c	optional max44009
 dev/iicbus/sensor/w83793g.c	optional w83793g

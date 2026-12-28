@@ -6,6 +6,7 @@ MAN=	\
 	enetc.4 \
 	felix.4 \
 	imx219.4 \
+	imx519.4 \
 	rk_gpio.4 \
 	rk_grf.4 \
 	rk_grf_gpio.4 \
