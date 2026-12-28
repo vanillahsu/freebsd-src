@@ -2,8 +2,10 @@
 # Updates a board with two read-only systems: writes the one that is not in use,
 # starts it once to try it, and keeps it when it works.
 #
-# usage: rpi5-ab install package | try | status | rollback | confirm | hold
-#   install   write the package to the system that is not in use
+# usage: rpi5-ab install [-u] package | try | status | rollback | confirm | hold
+#   install   write the package to the system that is not in use.  When this
+#             system has keys for updates, one of them must have signed it;
+#             -u: also without a valid signature
 #   try       restart with the new system, once.  It checks itself then: when
 #             everything works it becomes the default, otherwise the board
 #             restarts with the old one.
@@ -23,6 +25,7 @@ DB=/data/rpi5-ab	# a, b: what is in each system, complete only
 			# pending: "id system ready" or "... tried"
 SHARE=/usr/local/share/rpi5-ab
 VERSION=$SHARE/VERSION
+SIGNERS=$SHARE/allowed_signers	# see ssh-keygen(1), from build-image.sh -S
 LIMIT=300		# seconds for the checks after the start
 DEADLINE=900		# seconds until a start that hangs somewhere ends
 say() { echo "rpi5-ab: $*"; }
@@ -126,6 +129,26 @@ changed() {	# FILE ORIGINAL OWN
 	say "Move your lines to ${1%/*}/$3 and restore it from $2" >&2
 }
 
+# signed FILE SIGNATURE: is FILE, the list with the checksums of the package,
+# signed by a key of this system?
+signed() {
+	if [ ! -e $SIGNERS ]; then
+		say "this system has no keys, the signature is not checked"
+	elif [ $unsigned = yes ]; then
+		say "WARNING: the signature is not checked"
+	else
+		[ -f "$2" ] || die "the package is not signed"
+		ssh-keygen -Y verify -f $SIGNERS -I rpi5-ab -n rpi5-ab-update \
+		    -s "$2" < "$1" > /dev/null 2>&1 ||
+		    die "the package is not signed by a key of this system"
+	fi
+}
+# unpack DIR MEMBER: without flags such as schg, which rm would not remove
+unpack() {
+	mkdir -p "$1" && tar xf "$pkg" -C "$1" --no-same-owner \
+	    --no-same-permissions --no-fflags --no-acls --no-xattrs "$2"
+}
+
 install() {
 	pkg=$1
 	[ -f "$pkg" ] || die "there is no $pkg"
@@ -141,15 +164,25 @@ install() {
 	mkdir -p $DB
 	new=$DB/new
 	rm -rf /data/rpi5-ab/new && mkdir $new || die "cannot write to $DB"
+	# First the list and its signature alone.  The list that was checked stays
+	# outside of the directory for the rest, which cannot replace it there.
+	unpack $new/first rpi5-ab-update/SUMS &&
+	    [ -z "$(find $new/first ! -type f ! -type d)" ] &&
+	    mv $new/first/rpi5-ab-update/SUMS $new/SUMS ||
+	    die "this is not a package for rpi5-ab"
+	unpack $new/sig rpi5-ab-update.sig 2> /dev/null
+	[ -z "$(find $new/sig ! -type f ! -type d)" ] || die "the package has special files"
+	signed $new/SUMS $new/sig/rpi5-ab-update.sig
 	say "reading the package"
-	tar xf "$pkg" -C $new --no-same-owner || die "cannot read $pkg, is /data full?"
-	cd $new/rpi5-ab-update 2> /dev/null || die "this is not a package for rpi5-ab"
-	[ "$(value layout VERSION)" = 1 ] || die "this package needs another version"
-	[ -z "$(find . ! -type f ! -type d)" ] || die "the package has special files"
-	(find . -type f ! -name SUMS | sort; echo) > ../have
-	(sed 's/^[0-9a-f]*  //' SUMS | sort; echo) | cmp -s - ../have ||
+	unpack $new/all rpi5-ab-update || die "cannot read $pkg, is /data full?"
+	[ -z "$(find $new/all ! -type f ! -type d)" ] || die "the package has special files"
+	cd $new/all/rpi5-ab-update 2> /dev/null || die "this is not a package for rpi5-ab"
+	(find . -type f ! -path ./SUMS | sort; echo) > $new/have
+	(sed 's/^[0-9a-f]*  //' $new/SUMS | sort; echo) | cmp -s - $new/have &&
+	    [ -z "$(find . -type d -empty)" ] && [ -f "$(echo system.ufs.*)" ] ||
 	    die "the package is not complete"
-	sha256sum -c --quiet SUMS || die "the package is damaged"
+	sha256sum -c --quiet $new/SUMS || die "the package is damaged"
+	[ "$(value layout VERSION)" = 1 ] || die "this package needs another version"
 	id=$(value id VERSION) size=$(value size VERSION) sum=$(value sha256 VERSION)
 	case $id$size$sum in *[!0-9A-Za-z.-]*|"") die "the package has a bad VERSION" ;; esac
 	case $size in *[!0-9]*|"") die "the package has a bad size" ;; esac
@@ -310,6 +343,8 @@ check() {
 booted() {
 	if data; then
 		mkdir -p $DB
+		# The rest of an install that a power cut ended
+		lockf -s -t 0 /var/run/rpi5-ab.lock rm -rf /data/rpi5-ab/new
 	elif in_trial; then
 		say "/data is not there, this trial will fail"
 		daemon -f "$0" check
@@ -367,6 +402,11 @@ status() {
 	esac
 	r=$(get result)
 	[ -z "$r" ] || echo "last:     $r"
+	if [ -e $SIGNERS ]; then
+		echo "updates:  signed by $(value signer $VERSION | paste -sd ' ' -)"
+	else
+		echo "updates:  any, this system has no keys"
+	fi
 	data || echo "WARNING:  /data is not there"
 	[ -e /etc/.restored ] || echo "WARNING:  the settings were not restored at boot"
 }
@@ -376,7 +416,13 @@ systems || die "this board does not have two systems"
 # Without this, sh skips the trap EXIT after ^C or a lost connection.
 trap 'exit 1' HUP INT TERM
 case ${1-} in
-install) [ $# = 2 ] || usage; lock "$@"; trap cleanup EXIT; install "$2" ;;
+install)
+	unsigned=no
+	[ "${2-}" != -u ] || [ $# != 3 ] || unsigned=yes
+	[ $# = 2 ] || [ $unsigned = yes ] || usage
+	lock "$@"; trap cleanup EXIT
+	[ $unsigned = no ] || shift
+	install "$2" ;;
 try) lock "$@"; trap cleanup EXIT; try ;;
 rollback) lock "$@"; trap cleanup EXIT; rollback ;;
 confirm)

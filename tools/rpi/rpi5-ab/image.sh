@@ -50,6 +50,18 @@ ab_root() {
 	} > "$dest/usr/local/share/rpi5-ab/loader.conf.sample"
 	put usr/local/share/rpi5-ab/loader.conf.sample 0444
 	echo "id=$id" > "$dest/usr/local/share/rpi5-ab/VERSION"
+	: > "$work/signers"
+	if [ -n "$sign" ]; then
+		grep -vE '^[[:space:]]*(#|$)' "$sign" | while read -r t k _; do
+			echo "rpi5-ab namespaces=\"rpi5-ab-update\" $t $k"
+		done > "$dest/usr/local/share/rpi5-ab/allowed_signers"
+		put usr/local/share/rpi5-ab/allowed_signers 0444
+		ssh-keygen -lf "$sign" | awk '{ print "signer=" $2 }' > "$work/signers"
+		[ "$(grep -c '^signer=SHA256:' "$work/signers")" = \
+		    "$(grep -c . "$dest/usr/local/share/rpi5-ab/allowed_signers")" ] ||
+		    die "cannot read the keys in $sign"
+		cat "$work/signers" >> "$dest/usr/local/share/rpi5-ab/VERSION"
+	fi
 	put usr/local/share/rpi5-ab/VERSION 0444
 	echo '*/5 * * * * root /usr/local/sbin/rpi5-etc cron' \
 	    > "$dest/etc/cron.d/rpi5-etc"
@@ -153,6 +165,7 @@ id=$id
 size=$(wc -c < "$work/ufs.img" | tr -d ' ')
 sha256=$(shasum -a 256 "$work/ufs.img" | cut -d' ' -f1)
 EOF
+	cat "$work/signers" >> "$p/VERSION"
 	gzip -6 -n -c "$work/ufs.img" > "$p/system.ufs.gz"
 	(cd "$p" && find . -type f ! -name SUMS | LC_ALL=C sort |
 	    while read -r f; do shasum -a 256 "$f"; done) > "$work/SUMS"

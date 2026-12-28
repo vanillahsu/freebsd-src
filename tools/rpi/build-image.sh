@@ -8,7 +8,7 @@
 # from rpi5-test-kernel/rpi5-kms-test.txz, if it exists (mesa-rpi5/build.sh).
 #
 # usage: build-image.sh [-A] [-B board] [-b bootdir] [-k key.pub] [-K conf]
-#                       [-o image] [-P packages] [-s size]
+#                       [-o image] [-P packages] [-s size] [-S keys.pub]
 #   -B  rpi5 (default) or rpi4, which is also for the CM4
 #   -b  files for the FAT partition: u-boot.bin, *.dtb, overlays/ ...
 #       (default: boot-<board>).  Without u-boot.bin the image boots in QEMU only.
@@ -21,15 +21,17 @@
 #       this directory (rpi5-ab/packages.py fetch DIR).  Needs QEMU.
 #   -o  the image (default: <board>.img, with -A <board>-ab.img)
 #   -s  size of the root file system (default: 3g), it grows on the first boot
+#   -S  only with -A: the system takes only updates that one of these public keys
+#       has signed, see sign-update.sh.  Without it, it takes any.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(cd "$HERE/../.." && pwd)
 # Next to the source tree: obj/, tools-xbin/, logs, images and the files that
 # are not in the repository, see README.md
 ROOT=$(cd "${RPI_WORK:-$SRC/..}" && pwd)
-board=rpi5 bootdir= key= conf= out= size=3g ab=no pkgs=
-usage() { sed -n '/^# usage/,/^#   -s/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
-while getopts AB:b:k:K:o:P:s: opt; do
+board=rpi5 bootdir= key= conf= out= size=3g ab=no pkgs= sign=
+usage() { sed -n '/^# usage/,/^#       has signed/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+while getopts AB:b:k:K:o:P:s:S: opt; do
 	case $opt in
 	A) ab=yes ;;
 	B) board=$OPTARG ;;
@@ -39,6 +41,7 @@ while getopts AB:b:k:K:o:P:s: opt; do
 	o) out=$OPTARG ;;
 	P) pkgs=$OPTARG ;;
 	s) size=$OPTARG ;;
+	S) sign=$OPTARG; [ -n "$sign" ] || usage ;;
 	*) usage ;;
 	esac
 done
@@ -52,6 +55,15 @@ rpi4) kern=RPI4 title="Raspberry Pi 4 / CM4" dtbs='bcm2711*.dtb' doc=RPI4.md ;;
 esac
 [ $ab = no ] || [ $board = rpi5 ] || die "-A is for the Raspberry Pi 5 only"
 [ -z "$pkgs" ] || [ $ab = yes ] || die "-P is for images with -A only"
+if [ -n "$sign" ]; then
+	[ $ab = yes ] || die "-S is for images with -A only"
+	[ -r "$sign" ] || die "cannot read $sign"
+	grep -q 'PRIVATE KEY' "$sign" && die "$sign is a private key, use the .pub"
+	grep -vE '^[[:space:]]*(#|$)' "$sign" > /dev/null || die "no key in $sign"
+	! grep -vE '^[[:space:]]*(#|$)' "$sign" |
+	    grep -qvE '^(ssh-ed25519|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]+( |$)' ||
+	    die "$sign must have public keys of the type ed25519 only"
+fi
 : "${bootdir:=$ROOT/boot-$board}" "${conf:=$kern}"
 if [ -z "$out" ]; then
 	out=$ROOT/$board.img
