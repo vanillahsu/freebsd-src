@@ -338,6 +338,9 @@ dev/gpio/pl061_acpi.c				optional pl061 gpio acpi
 dev/gpio/pl061_fdt.c				optional pl061 gpio fdt
 dev/gpio/qoriq_gpio.c				optional soc_nxp_ls gpio fdt
 
+dev/hailo/hailo.c				optional hailo pci
+dev/hailo/hailo_dma.c				optional hailo pci
+
 dev/hwpmc/hwpmc_arm64.c				optional hwpmc
 dev/hwpmc/hwpmc_arm64_md.c			optional hwpmc
 dev/hwpmc/hwpmc_cmn600.c			optional hwpmc acpi

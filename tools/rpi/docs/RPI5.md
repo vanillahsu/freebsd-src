@@ -10,7 +10,7 @@
 |---|---|
 | 從 SD 卡開機、HDMI 主控台、USB 鍵盤 | 可用 |
 | SD 卡讀取 | 22.4 MB/s(50 MHz、4 位元) |
-| 外接 PCIe | 以 Gen 3 x1 列舉出 Hailo-8;沒有它的驅動,資料傳輸未測 |
+| 外接 PCIe | 以 Gen 3 x1 列舉出 Hailo-8。驅動(`hailo`,2026-12-28)可載入韌體 4.24.0,讀到晶片型號、版本與溫度(約 39 °C),MSI 中斷正常;重新載入韌體(含軟重設)、卸載再載入驅動也正常(`RPI5-NODEBUG`,各一次)。DMA 可用:測試模型的輸入與輸出共 2,101 張影格逐位元組相同,傳輸中強制結束程式 11 次後都能繼續使用;影像辨識模型 `resnet_v1_18` 對 4 張答案明確的動物照片全部辨識正確,重複 200 輪結果完全相同。兩個模型交替執行 60 分鐘,同時反覆讀取 400 個檔案:影格全部正確,檔案內容不變,溫度最高約 48 °C,沒有漏掉中斷或強制重設,記憶體沒有持續減少 |
 | 板載 Wi-Fi(`cywfm`) | 可連上基地台與 SSH;傳送 50 MB 為 5.5 MB/s(匯流排 25 MHz);5 GHz 調整設定後接收 14.0、傳送 13.1 MB/s,兩個方向各傳 4 GB 內容正確(見「傳輸速度」) |
 | 板載藍牙(`rpibt`) | 韌體可載入,BLE 掃描 20 筆結果、12 個不同位址;一般搜尋 13 秒找到手機(預設的 6 秒三次都沒找到);連線與配對未測 |
 | GPU 啟動測試(`v3d`) | V3D 7.1.10 可啟動,自我測試 6 次全部通過(MMU、hub 中斷、重設與恢復);GPU 核心執行運算小程式並讀寫記憶體,3 輪共 9 個工作全部正確;繪圖部分以顏色填滿影像,3 輪共 9 張全部正確;用 shader 畫三角形,3 輪共 30 張全部正確。給程式用的 `/dev/v3d0` 通過全部測試(隔離、逾時、14 次 MMU 錯誤與 15 次重設後仍正常) |
@@ -673,6 +673,80 @@ sh desktop.sh stop
 - 桌面在 `ttyv8` 執行,執行期間主控台不繪圖。核心 panic 或進入除錯器(DDB)時,螢幕會改為顯示文字(2026-12-27 加入;panic 已在實機的桌面執行中確認,DDB 只在 VM 測過)。
 - 記錄在腳本旁的 `desktop-log/`;唯讀的 A/B 系統則在 `/var/log/rpi5-desktop/`。
 
+## Hailo-8 AI 加速卡(`hailo`)
+
+驅動可以載入韌體、讀取晶片資訊與溫度,並提供 `/dev/hailo0` 給 Hailo 的工具 `hailortcli` 與函式庫 HailoRT 查詢晶片和執行模型(DMA)。載入、重新載入韌體、卸載驅動與 sysctl 已在實機測過。`hailortcli` 在實機能找到卡片,並透過 `/dev/hailo0` 與韌體來回通訊(2026-12-28,`measure-power`);其他子命令與錯誤處理只在 QEMU 用模擬的裝置測過。
+
+韌體不是自由軟體,授權限制再散布,所以映像和原始碼都不包含,也**不要放進公開的映像或 repo**。請先看過[授權](https://hailo-hailort.s3.eu-west-2.amazonaws.com/Hailo8/4.24.0/FW/LICENSE),再自行下載 [`hailo8_fw.4.24.0.bin`](https://hailo-hailort.s3.eu-west-2.amazonaws.com/Hailo8/4.24.0/FW/hailo8_fw.4.24.0.bin)(156,080 位元組)。驅動依 4.24.0 版的 Linux 驅動寫成;更舊的韌體訊息格式不同,會被拒絕,更新的版本未確認。
+
+以 root 在板子上安裝並載入(韌體檔已在目前的目錄):
+
+```sh
+mount -uw /                        # 只有 A/B 系統需要
+mkdir -p /boot/firmware
+cp hailo8_fw.4.24.0.bin /boot/firmware/hailo8_fw.bin
+mount -ur /                        # 只有 A/B 系統需要
+kldload hailo
+sysctl dev.hailo.0
+```
+
+- 不會自動載入,開機後要自己執行 `kldload hailo`。等實機確認穩定後再改。
+- A/B 系統更新後,新的那份系統沒有這個韌體檔,要再放一次。
+- 沒有韌體或載入失敗時驅動仍會留著,訊息在 `dmesg | grep hailo`。放好檔案後用 `sysctl dev.hailo.0.load=1` 重試。
+- 核心會把讀過的韌體檔留在記憶體,所以**換掉已讀過的檔案後要重新開機**才會用新的。
+- 韌體載入中不能卸載驅動(`Device busy`),等它完成再試。
+- `kldunload hailo` 之後韌體仍在晶片裡執行;再次載入時會先重設晶片。
+- 驅動會開啟這張卡的 bus mastering(MSI 中斷需要)。Pi 5 沒有給它用的 IOMMU,所以卡上的韌體理論上能存取全部記憶體。
+
+| sysctl(`dev.hailo.0.`) | 說明 |
+|---|---|
+| `chip`、`firmware`、`firmware_core` | 晶片型號、兩顆 CPU 的韌體版本。韌體沒有執行時是空的 |
+| `board`、`product`、`part_number`、`serial_number` | 卡片資訊,有些卡片的欄位是空的。公開輸出前請移除序號 |
+| `temperature`、`temperature1` | 兩個溫度感測器 |
+| `load` | 寫入 1 重新載入韌體 |
+| `interrupts`、`lost_msi` | 中斷次數;`lost_msi` 不是 0 表示晶片有回應但 MSI 沒送到,是 PCIe 中斷的問題 |
+| `notifications` | 韌體送出的通知數。驅動保留最後一則,給開啟 `/dev/hailo0` 的程式讀取 |
+| `channels` | 晶片上正在執行的 DMA 通道,每個位元代表一個;沒有模型在執行時應為 0 |
+| `transfers` | 程式啟動過的 DMA 傳輸數 |
+| `pinned`、`buffers`、`lists` | 目前借給卡片使用的記憶體分頁數、緩衝區數與描述子清單數。沒有程式使用時應為 0 |
+| `forced_stops` | 程式結束後 DMA 沒有正常停止、驅動只好重設晶片的次數 |
+
+`/boot/loader.conf.local` 的 `hw.hailo.load=0` 會讓驅動載入時不碰韌體。
+
+### `/dev/hailo0` 與 `hailortcli`
+
+`/dev/hailo0` 只有 `root` 能開啟,ioctl 介面和 HailoRT 4.24.0 相同,定義在 `sys/dev/hailo/hailo_ioctl.h`。HailoRT(MIT,部分標頭檔是 GPL-2.0)不在這個 repo 裡,`hailortcli` 與 `libhailort` 要另外修改與編譯。函式庫要求驅動版本和自己完全相同。
+
+```sh
+hailortcli scan
+hailortcli fw-control identify             # 加上 --extended 顯示更多
+hailortcli measure-power                   # 單次量測,卡片要有電流感測器,否則顯示 UNSUPPORTED_DEVICE
+hailortcli fw-logger /tmp/hailo.log.bin    # 韌體的記錄檔,是二進位格式
+```
+
+- 驅動只放行查詢與執行模型需要的請求。更新韌體、寫入快閃記憶體、直接存取晶片的記憶體與重設都會得到 `HAILO_NOT_SUPPORTED`。要重設請用 `sysctl dev.hailo.0.load=1`。
+- 連續功耗量測(`measure-power --duration`)也不放行:依 Hailo 的說明,量測期間會關閉卡片的過電流保護,程式若中途被結束就不會恢復。
+- 有程式開啟 `/dev/hailo0` 時不能卸載驅動(`Device busy`)。
+- `hailortcli` 會在目前的目錄寫 `hailort.log`;設定環境變數 `HAILORT_LOGGER_PATH=NONE` 可關閉。
+
+### 執行模型(DMA)
+
+2026-12-28 在實機(`RPI5-NODEBUG`)測過 `shortcut_net`(輸出等於輸入,逐位元組比對)與 `resnet_v1_18`(影像辨識,答案正確)。錯誤處理(韌體不回應、強制重設、記憶體上限等)只在 QEMU 用模擬的裝置測過。兩個模型交替執行 60 分鐘也通過,期間讀取的檔案內容不變;更長的時間、兩個以上的模型未測。
+
+**第一次執行前請先備份。** 這張卡能以 DMA 存取全部記憶體,而 Pi 5 沒有給它用的 IOMMU:驅動有錯、韌體有錯或模型有惡意時,都可能寫壞別的程式或檔案系統的資料。只執行信任來源的模型檔(HEF)。
+
+```sh
+hailortcli run model.hef --frames-count 100   # 送出亂數資料,不檢查結果是否正確
+```
+
+- 一次只有一個程式能使用 DMA;第二個會得到「裝置使用中」的錯誤。查詢類的命令仍可同時使用。
+- 有程式使用 DMA 時,不能用 `sysctl dev.hailo.0.load=1` 重新載入韌體(`Device busy`)。
+- 程式結束(包括被 `kill -9`)時,驅動先通知韌體停止,確認後才把記憶體還給系統。韌體沒有回應時會重設晶片,`forced_stops` 加 1,之後要執行 `sysctl dev.hailo.0.load=1` 才能再用。
+- 連重設也無法確認停止時,驅動會保留那些記憶體、關閉卡片的 bus mastering,並拒絕再使用這張卡,直到重新開機。
+- 借給卡片的記憶體上限是全部記憶體的一半,用 `sysctl hw.hailo.max_pinned`(單位是分頁,0 為預設)調整。
+- 還沒有:時間戳記(延遲量測)、dma-buf、程式由驅動配置的連續記憶體。
+- 卡片輸出期間,它寫入的每個記憶體分頁整頁都屬於卡片;程式同時在同一頁寫別的資料可能會遺失。
+
 ## 監控
 
 ```sh
@@ -721,5 +795,6 @@ sysctl dev.pcib | grep link  # PCIe 連線速度與寬度
 
 - **顯示與 3D 加速的其他部分:** 改解析度、熱插拔、硬體游標、atomic、Vulkan,以及 X11(GLX)程式的 OpenGL。
 - **相機的其他部分:** ISP、其他型號的感光元件。
+- **Hailo-8 的運算:** 尚未在實機測過錯誤處理(韌體不回應、強制重設)、超過 60 分鐘的執行。
 - **USB-C 裝置模式(gadget)。** 尚未確認硬體路徑可行。
 - **CM5 的 eMMC HS200、RP1 PIO。** 需要實機才能開發。

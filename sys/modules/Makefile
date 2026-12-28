@@ -163,6 +163,7 @@ SUBDIR=	\
 	${_if_enc} \
 	if_epair \
 	${_genet} \
+	${_hailo} \
 	${_if_gif} \
 	${_if_gre} \
 	${_if_me} \
@@ -706,6 +707,7 @@ _mpi3mr=mpi3mr
 # Specific to the Raspberry Pi.
 .if ${MACHINE_CPUARCH} == "aarch64"
 _genet=		genet
+_hailo=		hailo
 .if !empty(OPT_FDT)
 _cywfm=		cywfm
 _rpi_kms=	rpi_kms
