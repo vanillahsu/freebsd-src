@@ -175,7 +175,7 @@ def unpack(archive, out, dest):
         die('cannot read ' + str(archive))
     if new is None or new:
         die('not in the archive: ' + ' '.join(sorted(new or ['NEW'])[:5]))
-    if set(accounts) != {'master.passwd', 'group'}:
+    if set(accounts) != {'master.passwd', 'group', 'members'}:
         die('the accounts are missing')
     entries.sort()	# a directory comes before its contents
     (out / 'METALOG').write_text(''.join(
@@ -193,6 +193,13 @@ def unpack(archive, out, dest):
             above.pop()
     (out / 'var.mtree').write_text('#mtree\n' + ''.join(
         l + '\n' for l in sorted(var, key=lambda l: l.split()[0].split('/'))))
+    # New members of the groups of the system, one "group user" per line
+    users = {l.split(':')[0] for l in accounts['master.passwd'].splitlines()}
+    for l in accounts['members'].splitlines():
+        if len(l.split(' ')) != 2 or l.split(' ')[1] not in users or \
+            l.split(' ')[0] in ('wheel', 'operator'):
+            die('a strange member of a group: ' + l)
+    (out / 'members').write_text(accounts['members'])
     for n, columns in ('master.passwd', 10), ('group', 4):
         for l in accounts[n].splitlines():
             c = l.split(':')

@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<!-- For the login screen.  labwc loads its default keys, one of which opens a
+     terminal, and its default mouse actions when there is none here. -->
+<labwc_config>
+  <keyboard>
+    <keybind key="W-F12"><action name="None"/></keybind>
+  </keyboard>
+  <mouse>
+    <context name="Root">
+      <mousebind button="Middle" action="Press"><action name="None"/></mousebind>
+    </context>
+  </mouse>
+</labwc_config>

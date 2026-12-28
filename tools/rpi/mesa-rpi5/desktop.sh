@@ -93,7 +93,9 @@ system() {
 	    note "no USB keyboard was recognised; see the list above"
 	[ $mouse = 1 ] && ok "mouse" ||
 	    note "no USB mouse was recognised; see the list above"
-	if pgrep -xq seatd; then
+	if [ -s /var/run/rpi5-login.pid ]; then
+		bad "a free display: the login screen runs (rpi5-desktop stop)"
+	elif pgrep -xq seatd; then
 		bad "a free seat: seatd already runs (service seatd stop)"
 	fi
 }

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Desktop (labwc)
+Comment=Wayland desktop with the GPU of the Raspberry Pi 5
+Exec=/usr/local/libexec/rpi5-desktop-session
+Type=Application
+DesktopNames=labwc;wlroots

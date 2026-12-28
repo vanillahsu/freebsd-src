@@ -1,0 +1,302 @@
+#!/bin/sh
+# Login screen (SDDM) and Wayland desktop (labwc) of the Raspberry Pi 5.
+#
+# usage: rpi5-desktop enable USER ... | disable | try | stop | status
+#   enable    start the login screen at each boot; USER may log in there
+#   disable   not at boot any more; what runs now goes on
+#   try       start it now, once
+#   stop      end it, and all programs of the desktop
+#   status    what runs, and the last messages
+#
+# rc.conf: rpi5_desktop_enable="YES"
+#	rpi5_desktop_greeter="software"	draw the login screen without the GPU
+# Users need the group "video", which gives access to the display and the GPU,
+# and through seatd to the keyboard: also over ssh, so only for trusted users.
+# The text consoles stay: Ctrl+Alt+F1, back with Ctrl+Alt+F9.
+#
+# SDDM does not start the login screen again when it ends.  So "run" watches it,
+# restarts it, and goes back to the text console after three failures.  Two
+# boots that crash before the login screen is stable switch it off, see TRYING.
+set -u
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+GPU=/usr/local/rpi5-gpu
+SHARE=/usr/local/share/rpi5-desktop
+CONF=/usr/local/etc/sddm.conf.d/50-rpi5.conf	# for changes: ../sddm.conf
+PID=/var/run/rpi5-login.pid	# desktop.sh looks at this, too
+LOG=/var/log/rpi5-login.log
+TRYING=/var/db/rpi5-desktop.trying	# number of starts that did not get stable
+STABLE=30	# seconds
+WAIT=45		# until there is a login screen
+GONE=20		# until it is back, for example after a logout
+DEVS="/dev/dri/card1 /dev/dri/renderD128"
+
+say() { echo "rpi5-desktop: $*"; }
+log() { echo "$(date '+%F %T') $*" >> $LOG; logger -t rpi5-desktop "$*"; }
+die() { say "$*" >&2; exit 1; }
+usage() { sed -n '/^# usage/,/^#   status/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+
+running() {
+	[ -s $PID ] && [ "$(ps -o comm= -p "$(cat $PID)" 2> /dev/null)" = sh ]
+}
+
+# The names of all users that could log in, one per line
+people() {
+	pw usershow -a | awk -F: '$3 >= 1000 && $3 <= 65000 &&
+	    $10 !~ /nologin$|false$/ { print $1 }'
+}
+# Can the user log in with a password?
+password() {
+	case $(pw usershow "$1" | cut -d : -f 2) in
+	'') say "WARNING: $1 has an empty password, anybody can log in" ;;
+	\**) say "$1 has no password and cannot log in, first: passwd $1" ;;
+	esac
+}
+may() { id -Gn "$1" | tr ' ' '\n' | grep -qx video; }
+
+devices() {
+	for d in $DEVS; do
+		[ ! -c $d ] || { chown "root:$1" $d && chmod "$2" $d; } || return 1
+	done
+}
+
+missing() {
+	[ -x /usr/local/bin/sddm ] ||
+	    { echo "the package sddm (build-image.sh -A -P)"; return 0; }
+	for p in labwc seatd foot dbus-run-session; do
+		[ -x /usr/local/bin/$p ] || { echo "the program $p"; return 0; }
+	done
+	[ -d $GPU/lib ] || { echo $GPU; return 0; }
+	return 1
+}
+
+# The display, also when the GPU does not start: then the CPU draws.
+display() {
+	[ -c /dev/dri/card1 ] && return
+	service rpi5_gpu onestart >> $LOG 2>&1
+	[ -c /dev/dri/card1 ] && return
+	kenv hw.rpi_kms.enable=1 > /dev/null
+	kldload -n rpi_kms >> $LOG 2>&1
+	[ -c /dev/dri/card1 ]
+}
+
+config() {
+	hide=
+	for u in $(people); do
+		may "$u" || hide=$hide${hide:+,}$u
+	done
+	greeter=$(sysrc -niq rpi5_desktop_greeter)
+	# Perhaps it was the GPU
+	[ $failed = 0 ] || greeter=software
+	env=LIBSEAT_BACKEND=seatd
+	if [ "$greeter" = software ] || [ ! -c /dev/dri/renderD128 ]; then
+		env=$env,WLR_RENDERER=pixman,QT_QUICK_BACKEND=software
+	else
+		env=$env,WLR_RENDERER=gles2,LD_LIBRARY_PATH=$GPU/lib/glvnd
+		env=$env,GBM_BACKENDS_PATH=$GPU/lib/gbm
+		env=$env,__EGL_VENDOR_LIBRARY_FILENAMES=$GPU/lib/glvnd/50_mesa.json
+	fi
+	mkdir -p ${CONF%/*} && cat > $CONF <<EOF
+# Written by rpi5-desktop at each start.  Own settings: /usr/local/etc/sddm.conf
+[General]
+DisplayServer=wayland
+InputMethod=
+GreeterEnvironment=$env
+[Theme]
+Current=
+[Users]
+HideUsers=$hide
+[Wayland]
+CompositorCommand=/usr/local/libexec/rpi5-desktop-greeter
+SessionDir=$SHARE/sessions
+[X11]
+SessionDir=/var/empty
+EOF
+}
+
+# Is there a login screen or somebody logged in?
+healthy() {
+	# Without seatd, the login screen gets no keys.  The desktop of a user has
+	# its devices already, so it may go on.
+	{ pgrep -u sddm -xq sddm-greeter-qt6 && pgrep -u root -xq seatd; } ||
+	    pgrep -u root -f '^/usr/local/libexec/sddm-helper ' | while read -r p; do
+		case $(ps -ww -o args= -p "$p") in
+		*"--user sddm"*) ;;
+		*) echo yes ;;
+		esac
+	done | grep -q yes
+}
+
+leftover() { pgrep -u root,sddm -q '^sddm'; }
+
+# The processes that have a file open, except seatd.  Not with fstat(1): users
+# choose the names of their programs, also ones that move its columns.
+users_of() {
+	for p in $(fuser -f "$1" 2> /dev/null); do
+		[ "$p" -gt 1 ] 2> /dev/null &&
+		    [ "$(ps -o user= -p "$p"):$(ps -o comm= -p "$p")" != root:seatd ] &&
+		    echo "$p"
+	done
+	:
+}
+
+end_sddm() {
+	pkill -u root -x sddm
+	i=0
+	while leftover && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+	pkill -KILL -u root,sddm '^sddm'
+	# The compositor of a user does not always end with SDDM.
+	i=0
+	while p=$(users_of /dev/dri/card1) && [ -n "$p" ] && [ $i -lt 10 ]; do
+		[ $i -lt 7 ] && kill $p 2> /dev/null || kill -KILL $p 2> /dev/null
+		sleep 1; i=$((i + 1))
+	done
+	[ -z "$sddm" ] || wait "$sddm" 2> /dev/null
+	sddm=
+}
+
+finish() {
+	trap '' INT TERM HUP
+	end_sddm
+	[ $our_seatd = no ] || service seatd onestop > /dev/null 2>&1
+	devices wheel 600
+	vidcontrol -s 1 < /dev/ttyv0
+	rm -f $PID
+}
+
+seat() {
+	pgrep -u root -xq seatd && [ -S /var/run/seatd.sock ] && return
+	rm -f /var/run/seatd.sock
+	our_seatd=yes
+	service seatd onestart >> $LOG 2>&1
+	i=0
+	while [ ! -S /var/run/seatd.sock ] && [ $i -lt 10 ]; do
+		sleep 1; i=$((i + 1))
+	done
+	[ -S /var/run/seatd.sock ]
+}
+
+run() {
+	our_seatd=no sddm= failed=0
+	trap 'log stopped; finish; exit 0' INT TERM HUP
+	while :; do
+		if display && devices video 660 && config && seat &&
+		    { service dbus onestatus > /dev/null 2>&1 ||
+		    service dbus onestart >> $LOG 2>&1; }; then
+			log "starting sddm"
+			LANG=C.UTF-8 /usr/local/bin/sddm < /dev/null >> $LOG 2>&1 &
+			sddm=$!
+			good=0 bad=0 wait=$WAIT
+			while kill -0 "$sddm" 2> /dev/null && [ $bad -lt $wait ]; do
+				sleep 3 & wait $!
+				if healthy; then
+					bad=0 good=$((good + 3)) wait=$GONE
+				else
+					bad=$((bad + 3))
+				fi
+				if [ $good -ge $STABLE ] && [ -e $TRYING ]; then
+					log "the login screen is stable"
+					rm -f $TRYING; fsync /var/db
+				fi
+				[ $good -lt 600 ] || failed=0
+			done
+			log "the login screen has ended"
+		else
+			log "the display, seatd or dbus does not start"
+		fi
+		end_sddm
+		failed=$((failed + 1))
+		if [ $failed -ge 3 ]; then
+			log "given up after $failed failures, see $LOG"
+			rm -f $TRYING
+			finish
+			exit 1
+		fi
+		sleep 2
+	done
+}
+
+start() {
+	! running || die "it runs already"
+	! pgrep -u root -xq sddm || die "sddm runs already, first: rpi5-desktop stop"
+	! service sddm enabled > /dev/null 2>&1 ||
+	    die "the service sddm would start a second one, first: sysrc sddm_enable=NO"
+	m=$(missing) && die "not possible without $m"
+	[ ! -e /var/run/rpi5-desktop.state ] ||
+	    die "desktop.sh is in use, first: sh $GPU/desktop.sh stop"
+	n=$(cat $TRYING 2> /dev/null)
+	case $n in ''|*[!0-9]*) n=0 ;; esac
+	if [ "$1" = boot ] && [ "$n" -ge 2 ]; then
+		log "not started: the last $n starts did not end well"
+		say "not started, the last $n starts crashed; try: rpi5-desktop try"
+		return 1
+	fi
+	[ "$1" = boot ] || n=0
+	echo $((n + 1)) > $TRYING && fsync $TRYING /var/db || return 1
+	[ ! -f $LOG ] || [ "$(stat -f %z $LOG)" -lt 1000000 ] || mv $LOG $LOG.0
+	touch $LOG && chmod 600 $LOG
+	daemon -f sh -c 'echo $$ > "$1"; exec sh "$2" run' sh $PID "$0"
+}
+
+stop() {
+	if ! running; then
+		[ -e $PID ] || leftover || { say "it does not run"; return 0; }
+		# "run" was killed
+		sddm= our_seatd=yes
+		! service seatd enabled > /dev/null 2>&1 || our_seatd=no
+		finish
+		return
+	fi
+	p=$(cat $PID)
+	kill "$p"
+	i=0
+	while kill -0 "$p" 2> /dev/null && [ $i -lt 25 ]; do
+		sleep 1; i=$((i + 1))
+	done
+	! kill -0 "$p" 2> /dev/null || { say "it does not end"; return 1; }
+	# The end was wanted.
+	rm -f $TRYING
+}
+
+[ "$(id -u)" = 0 ] || die "run this as root"
+case ${1-} in
+enable)
+	shift
+	[ $# -gt 0 ] || usage
+	m=$(missing) && die "not possible without $m"
+	for u; do
+		people | grep -qx -- "$u" || die "$u is not a user that can log in"
+	done
+	for u; do
+		may "$u" || pw groupmod video -m "$u" || exit 1
+		password "$u"
+	done
+	sysrc rpi5_desktop_enable=YES > /dev/null || exit 1
+	rm -f $TRYING
+	[ ! -x /usr/local/sbin/rpi5-etc ] || /usr/local/sbin/rpi5-etc save
+	say "the login screen starts at the next boot"
+	if running; then
+		say "it shows new users after a restart, which ends all desktops:" \
+		    "rpi5-desktop stop; rpi5-desktop try"
+	else
+		say "to start it now: rpi5-desktop try"
+	fi ;;
+disable)
+	sysrc rpi5_desktop_enable=NO > /dev/null || exit 1
+	[ ! -x /usr/local/sbin/rpi5-etc ] || /usr/local/sbin/rpi5-etc save
+	say "the login screen no longer starts at boot" ;;
+try|boot)
+	[ "$1" = boot ] || [ -n "$(for u in $(people); do may "$u" && echo "$u"; done)" ] ||
+	    die "nobody is in the group video, first: pw groupmod video -m USER"
+	start "$1" ;;
+stop) stop ;;
+run) run ;;
+status)
+	if running; then say "running"; else say "not running"; fi
+	echo "at boot: $(sysrc -niq rpi5_desktop_enable || echo NO)"
+	[ ! -e $TRYING ] || echo "starts that are not stable yet: $(cat $TRYING)"
+	echo "users: $(for u in $(people); do ! may "$u" || printf '%s ' "$u"; done)"
+	if [ -c /dev/dri/renderD128 ]; then echo "GPU: used"; else echo "GPU: no"; fi
+	[ ! -f $LOG ] || tail -${LINES_LOG:-15} $LOG
+	running ;;
+*) usage ;;
+esac

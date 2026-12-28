@@ -1,0 +1,20 @@
+#!/bin/sh
+# The desktop of a user, started by SDDM after the login.  The compositor and
+# its programs find our Mesa by their environment, see mesa-rpi5/desktop.sh.
+D=/usr/local/rpi5-gpu
+export PATH="$PATH:$D/bin" LANG="${LANG:-C.UTF-8}"
+export LIBSEAT_BACKEND=seatd WLR_BACKENDS=libinput,drm
+export WLR_DRM_DEVICES=/dev/dri/card1
+case $LANG in C|POSIX) LANG=C.UTF-8 ;; esac
+if [ -w /dev/dri/renderD128 ]; then
+	export WLR_RENDERER=gles2 LD_LIBRARY_PATH="$D/lib/glvnd"
+	export GBM_BACKENDS_PATH="$D/lib/gbm"
+	export __EGL_VENDOR_LIBRARY_FILENAMES="$D/lib/glvnd/50_mesa.json"
+else
+	export WLR_RENDERER=pixman
+fi
+# A terminal to begin with, until the user has an own configuration.
+set --
+[ -e "${XDG_CONFIG_HOME:-$HOME/.config}/labwc/autostart" ] ||
+    set -- -s "foot -t xterm-256color -f monospace:size=14"
+exec dbus-run-session -- /usr/local/bin/labwc "$@"

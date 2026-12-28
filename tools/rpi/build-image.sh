@@ -55,6 +55,8 @@ rpi4) kern=RPI4 title="Raspberry Pi 4 / CM4" dtbs='bcm2711*.dtb' doc=RPI4.md ;;
 esac
 [ $ab = no ] || [ $board = rpi5 ] || die "-A is for the Raspberry Pi 5 only"
 [ -z "$pkgs" ] || [ $ab = yes ] || die "-P is for images with -A only"
+[ -z "$pkgs" ] || [ -f "$ROOT/rpi5-test-kernel/rpi5-kms-test.txz" ] ||
+    die "-P needs $ROOT/rpi5-test-kernel/rpi5-kms-test.txz, see mesa-rpi5/build.sh"
 if [ -n "$sign" ]; then
 	[ $ab = yes ] || die "-S is for images with -A only"
 	[ -r "$sign" ] || die "cannot read $sign"
@@ -219,6 +221,12 @@ board_files
 if [ -n "$pkgs" ]; then
 	. "$HERE/rpi5-ab/packages.sh"
 	packages "$pkgs"
+	desktop_files
+	cat >> "$dest/etc/rc.conf" <<'EOF'
+
+# Login screen and desktop on the monitor, see RPI5.md: rpi5-desktop enable USER
+#rpi5_desktop_enable="YES"
+EOF
 fi
 
 if [ -n "$key" ]; then

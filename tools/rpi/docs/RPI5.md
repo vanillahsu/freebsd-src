@@ -27,7 +27,8 @@
 | 新映像 `rpi5.img`(2026-12-27) | 兩個核心都能開機,`rpi5-check.sh -t` 沒有 FAIL,Wi-Fi 可連線,GPU 與螢幕輸出測試 0 個失敗。以下在 `RPI5-NODEBUG` 測得:GPU 畫的方塊 1200 張、每秒 60 張,複製一張 1920×1080 影像 5.1 ms;自動升頻(ARM 1500 MHz)使 shader 從 50.1 降到 26.2 ms、copy 從 12.4 降到 7.1 ms,約高 3 °C;載入、畫圖、卸載 5 輪正常;HDMI 音訊乾淨;`bhyve` 3 輪通過(1 和 4 個 vCPU);Wi-Fi 上 1000 個 ping 掉 5 個 |
 | GPU 長時間滿載(`rpi5-gpu-temp.sh`,2026-12-27) | `RPI5-NODEBUG`,約 30 分鐘,0 個失敗,沒有降頻或欠壓。只有 GPU 滿載 16 分鐘:最高 57.6 °C,風扇第 1 級;GPU 加 4 顆 CPU 滿載 10 分鐘:最高 75.6 °C,風扇第 4 級約 9500 rpm,之後穩定在 71 到 74 °C;停止後 3 分鐘降到約 49 °C。GPU 全程 960 MHz,繪圖速度不變。室溫與外殼未記錄 |
 | 用 DMA 複製影像(`hw.rpi_kms.dma`,2026-12-27) | `RPI5-NODEBUG`,1920×1080、每秒 60 張:CPU 用量從約 33% 降到約 5%(一顆核心為 100%),複製一張仍是 5.1 ms,像素正確,DMA 錯誤 0 次;同時播放 HDMI 音訊聲音乾淨、畫面順暢;載入、畫圖、卸載 10 輪正常。`rpi5.img`(2026-12-27)還沒有這個功能 |
-| A/B 系統與更新(2026-12-28) | 第一次開機、更新、退回、試用中當住或斷電、安裝中斷電都正確;有桌面套件的版本桌面正常;從 Mac 用一個指令更新成功。板子上還沒有實際檢查過簽章。詳細見 [specs/ab-update.md](specs/ab-update.md) |
+| A/B 系統與更新(2026-12-28) | 第一次開機、更新、退回、試用中當住或斷電、安裝中斷電都正確;有桌面套件的版本桌面正常;從 Mac 用一個指令更新成功。之後的更新檔都由板子檢查簽章後才安裝。詳細見 [specs/ab-update.md](specs/ab-update.md) |
+| 登入畫面與桌面(`rpi5-desktop`,2026-12-28) | `RPI5-NODEBUG`,1920×1080,A/B 系統。登入畫面由 GPU 繪圖(`gles2`),開機後自己出現;登入後 `wlgl` 的方塊順暢,從選單選 Exit 回到登入畫面,切換正常。GPU 沒有失敗的工作或重置。還沒有測:用 CPU 繪製登入畫面、連續當機後停止啟動、多個帳號 |
 | Wayland 桌面(`desktop.sh`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),1920×1080,官方套件加上我們的 Mesa 與 libdrm。`cage` 由 V3D 7.1.10.2 繪圖,沒有錯誤訊息;終端機、鍵盤與滑鼠正常。`labwc` 視窗操作順暢。兩者結束後文字畫面都恢復。`labwc` 以一般使用者 `freebsd` 執行也正常,結束後文字畫面恢復 |
 | Wayland 視窗裡的 OpenGL ES(`gpu-run wlgles`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),`labwc`,一般使用者。V3D 7.1.10.2 在 800×600 視窗、1920×1080 全螢幕與 10-bit 顏色都是每秒 60 張,最長間隔 18 ms,像素檢查全部通過,GPU 沒有失敗的工作或重置。執行中改變視窗大小見下一列 |
 | 桌面版 OpenGL(`gpu-run wlgl`,2026-12-27) | 同上,經由官方套件 `libglvnd` 1.7.0。V3D 7.1.10.2 回報 OpenGL 3.1,包含固定管線與 `glBegin`:800×600 視窗、1920×1080 全螢幕與 10-bit 顏色都是每秒 60 張(第一次執行有一次停頓 332 ms,原因不明,重測時沒有再出現),像素檢查全部通過,GPU 沒有失敗的工作或重置。30 秒內改變視窗大小 250 次,仍是每秒 60 張,最長間隔 18 ms |
@@ -69,7 +70,7 @@
 | `-k 公鑰` | 建立使用者 `freebsd` 並啟用 SSH。沒有它就不能從網路登入,也不能用 `update-board.sh` 更新 |
 | `-K RPI5-NODEBUG` | 預設用沒有除錯檢查的核心,速度較快。兩個核心都會裝進去 |
 | `-S 公鑰` | 系統只接受用這把金鑰簽過的更新檔,見「簽章」 |
-| `-P 目錄` | 加入 Wayland 桌面的官方套件,見「Wayland 桌面」 |
+| `-P 目錄` | 加入登入畫面與 Wayland 桌面的官方套件,見「登入畫面與桌面」 |
 
 (Pi 4 與 CM4 用 `./build-image.sh -B rpi4`,見 [RPI4.md](RPI4.md)。不加 `-A` 的映像見「只有一份系統的映像」。)
 
@@ -86,7 +87,7 @@
 
 - **卡的大小:** 沒有套件時至少 8 GB,有桌面套件時至少 16 GB。
 - **登入:** 主控台用 `root`,沒有密碼。第一次登入後請用 `passwd` 設定。
-- **SSH:** 使用者是 `freebsd`,只能用金鑰登入,再用 `su` 取得 root。
+- **SSH:** 使用者是 `freebsd`,沒有密碼,所以只能用金鑰登入,再用 `su` 取得 root。用 `passwd freebsd` 設定密碼後,SSH 也接受密碼,見「登入畫面與桌面」。
 - **第一次開機**會把其餘的空間分給第二份系統、swap 和資料。
 - 映像不含編譯器與測試程式。需要編譯器時用 `FULL=1 ./build-world.sh` 重建,時間會長很多(未測試)。
 
@@ -123,7 +124,7 @@ sudo dd if=../../../rpi5-ab.img of=/dev/rdiskN bs=4m
 
 - 安裝前,板子的 `su` 會問 root 的密碼。
 - 途中斷線或按了 Ctrl-C,再執行一次同一個指令就會接著做。
-- 板子需要約兩倍更新檔大小的空間(沒有套件約 450 MB,有桌面套件約 1.8 GB)。
+- 板子需要約兩倍更新檔大小的空間(沒有套件約 450 MB,有桌面套件約 2 GB)。
 
 ### 在板子上操作
 
@@ -162,7 +163,7 @@ ssh-keygen -t ed25519 -f ~/.ssh/rpi5-update
 | `/boot/loader.conf.local` | 保留。要改時見「可調項目」 |
 | `/boot/efi/config.user.txt` | 保留。取代 `config.txt` 的使用者部分 |
 
-`rpi5-etc status` 會列出保留的檔案。不要直接改 `loader.conf` 和 `config.txt`,否則 `rpi5-ab install` 會停下來說明。`pkg install` 不能用。要增減套件,就改 `rpi5-ab/packages.list`,刪掉套件目錄裡的 `packagesite.pkg`(舊的套件目錄清單),再執行一次 `packages.py fetch`,然後用 `-P` 做新的更新檔,見「Wayland 桌面」;沒有 `-P` 的更新檔不含任何套件。
+`rpi5-etc status` 會列出保留的檔案。不要直接改 `loader.conf` 和 `config.txt`,否則 `rpi5-ab install` 會停下來說明。`pkg install` 不能用。要增減套件,就改 `rpi5-ab/packages.list`,刪掉套件目錄裡的 `packagesite.pkg`(舊的套件目錄清單),再執行一次 `packages.py fetch`,然後用 `-P` 做新的更新檔,見「登入畫面與桌面」;沒有 `-P` 的更新檔不含任何套件。
 
 ## 只有一份系統的映像
 
@@ -570,7 +571,7 @@ dmesg | grep v3d
 
 ### DRM render node(`/dev/dri/renderD128`)
 
-給 Mesa 使用的介面:版本、功能與參數查詢,緩衝區,繪圖工作(`SUBMIT_CL`),以及 syncobj 與 sync file。呼叫的號碼與資料格式和 Linux 的 `v3d` 驅動相同。Mesa 26.3.3(`mesa-rpi5/build.sh`)於 2026-12-27 在實機用 GPU 畫出 OpenGL ES 測試的全部 11 個場景,修正測試後 11 個都和軟體繪圖相符。**同一天有四次在畫圖、卸載後重新載入驅動時整台卡死(停在 GPU 重新上電;已改成卸載時不斷電,實機連續 70 輪通過,見規格第 12 節)。第一次在載入驅動前後整台卡死,必須拔電源,原因還不明;之後兩種核心合計載入 49 次沒有再發生,重做當時的順序也沒有。找到原因前,不要設定開機自動載入 `v3d.ko`。**
+給 Mesa 使用的介面:版本、功能與參數查詢,緩衝區,繪圖工作(`SUBMIT_CL`),以及 syncobj 與 sync file。呼叫的號碼與資料格式和 Linux 的 `v3d` 驅動相同。Mesa 26.3.3(`mesa-rpi5/build.sh`)於 2026-12-27 在實機用 GPU 畫出 OpenGL ES 測試的全部 11 個場景,修正測試後 11 個都和軟體繪圖相符。**同一天有四次在畫圖、卸載後重新載入驅動時整台卡死(停在 GPU 重新上電;已改成卸載時不斷電,實機連續 70 輪通過,見規格第 12 節)。第一次在載入驅動前後整台卡死,必須拔電源,原因還不明;之後兩種核心合計載入 49 次沒有再發生,重做當時的順序也沒有。原因仍然不明。登入畫面(`rpi5-desktop enable`)與 `rpi5_gpu_enable` 會在每次開機載入 `v3d.ko`,萬一再卡死要拔電源;登入畫面連續兩次開機沒有成功後就不再載入,`rpi5_gpu_enable` 沒有這個保護。**
 
 預設關閉。載入前設定 `hw.v3d.render_node=1`(同時需要 `hw.v3d.enable=1`)才會建立,權限是只有 root 可讀寫。
 
@@ -600,24 +601,52 @@ rpi5-gpu-run /usr/local/rpi5-gpu/kmsgles -r V3D -s 10    # 在螢幕上畫 10 �
 sh /usr/local/rpi5-gpu/test.sh                           # 完整測試
 ```
 
-也可以在 `rc.conf` 設定 `rpi5_gpu_enable="YES"` 每次開機載入,但在「DRM render node」一節說的當機原因查明之前不建議。`rc.conf` 是兩份系統共用的,萬一因此開不了機,換到另一份系統也沒有用。
+也可以在 `rc.conf` 設定 `rpi5_gpu_enable="YES"` 每次開機載入。`rc.conf` 是兩份系統共用的,萬一因此開不了機,換到另一份系統也沒有用。要用桌面時不必設定,登入畫面會自己載入,而且連續兩次開機失敗後就不再啟動,見「登入畫面與桌面」。
 
 - 解析度固定為開機時的設定,最多每秒 60 張,可能有撕裂。沒有硬體游標、熱插拔與 atomic。
 - 程式使用螢幕時,console 不會更新,請用 SSH 登入操作;程式結束後 console 會自動重畫。核心 panic 或進入除錯器(DDB)時,螢幕會改為顯示文字(2026-12-27 加入;panic 已在實機的桌面執行中確認,DDB 只在 VM 測過)。
 - 測試程式:`src/tools/tools/v3dtest/kmstest.c`,以及 `mesa-rpi5/` 的 `kmsgles.c`(Mesa)與 `kms-test.sh`。說明:`man 4 rpi_kms`。
 
-### Wayland 桌面(`mesa-rpi5/desktop.sh`)
+### 登入畫面與桌面(`rpi5-desktop`)
 
-合成器用官方套件(`cage` 0.3.1 是一個全螢幕終端機,`labwc` 0.20.3 是有視窗的桌面),但用環境變數換成我們的 Mesa 與 libdrm,因為官方的 Mesa 沒有 `v3d` 驅動。不取代任何檔案,也不啟用服務。需要螢幕與 USB 鍵盤。
+用 `-P` 做的映像有圖形登入畫面(官方套件 `sddm`)。選帳號、輸入密碼後進入 `labwc` 桌面,登出後回到登入畫面。2026-12-28 在板子上用 GPU 測過,正常(見「實機測試結果」);失敗時的處理只在虛擬機測過。預設不啟動。
 
-A/B 系統在做映像時加入套件(需要 QEMU,見 [specs/ab-update.md](specs/ab-update.md) 的「官方套件」):
+套件在做映像時加入(需要 QEMU,見 [specs/ab-update.md](specs/ab-update.md) 的「官方套件」):
 
 ```sh
-rpi5-ab/packages.py fetch ../../../packages-desktop     # 約 420 MB;改過 packages.list 要再執行
+rpi5-ab/packages.py fetch ../../../packages-desktop     # 約 470 MB;改過 packages.list 要再執行
 ./build-image.sh -A -P ../../../packages-desktop -K RPI5-NODEBUG -k ~/.ssh/id_ed25519.pub
 ```
 
-只有一份系統的映像則在板子上安裝:
+在板子上以 root 執行(`freebsd` 換成你的帳號):
+
+```sh
+passwd freebsd                  # 用金鑰登入的帳號沒有密碼,要先設定
+rpi5-desktop enable freebsd     # 允許這個帳號,並在每次開機時啟動
+rpi5-desktop try                # 現在就啟動一次
+rpi5-desktop status             # 狀態與最後的訊息,記錄在 /var/log/rpi5-login.log
+rpi5-desktop stop               # 結束登入畫面和桌面裡的所有程式
+rpi5-desktop disable            # 開機時不再啟動
+```
+
+第一次請從 SSH 操作,先只用 `try`,正常後再重新開機。只想試一次而不在開機時啟動,用 `pw groupmod video -m freebsd` 代替 `enable`。
+
+- **帳號:** 登入畫面只列出 `video` 群組裡的一般使用者,沒有 root。這個群組可以使用螢幕與 GPU,也能經由 `seatd` 使用鍵盤,從 SSH 登入時也一樣,所以可能讀到別人在螢幕前輸入的內容,只加入信任的帳號。空密碼的帳號任何人都能登入,`enable` 會提出警告。顯示的名稱用 `pw usermod 帳號 -c "名稱"` 修改。
+- **SSH 也會接受這個密碼。** 請設定不容易猜的密碼。要維持只能用金鑰,在 `/etc/ssh/sshd_config` 加一行 `KbdInteractiveAuthentication no`,在 `/etc/keep.list` 加一行 `/etc/ssh/sshd_config`,再執行 `rpi5-etc save` 與 `service sshd restart`。之後更新系統時會一直沿用這份檔案。
+- **GPU:** 啟動時會載入 `v3d` 與 `rpi_kms`(載入時曾經卡死過,見「DRM render node」)。登入畫面用 GPU 失敗一次後改用 CPU 繪圖;要一開始就用 CPU,在 `rc.conf` 加上 `rpi5_desktop_greeter="software"`。登入後的桌面仍然用 GPU,沒有 GPU 時才用 CPU。
+- **失敗時:** 登入畫面消失 20 秒後會重新啟動,失敗三次就停止並回到文字畫面。開機後畫面維持 30 秒才算成功;連續兩次開機沒有成功(例如當機),第三次就不再啟動,用 `rpi5-desktop try` 可以重試。
+- **文字畫面:** 仍然可以使用,`Ctrl+Alt+F1` 切換過去,`Ctrl+Alt+F9` 回到登入畫面,`Ctrl+Alt+F10` 回到桌面。SSH 不受影響。
+- **電源:** 登入畫面右上角可以重開機和關機,不需要密碼。
+- **桌面設定:** `labwc` 用使用者自己的 `~/.config/labwc/`。沒有 `autostart` 時會開一個終端機。在桌面按滑鼠右鍵開啟選單,選 Exit 登出。
+- 啟動後才用 `enable` 加入的帳號,要 `stop` 再 `try`,或重新開機後才會列出。
+- 登入畫面不能和下面的 `desktop.sh` 同時使用,也不要設定 `sddm_enable`。
+- 其他 SDDM 設定寫在 `/usr/local/etc/sddm.conf`。`/usr/local/etc` 在記憶體裡,要保留的檔案請加到 `/etc/keep.list`。
+
+### 手動啟動桌面(`mesa-rpi5/desktop.sh`)
+
+合成器用官方套件(`cage` 0.3.1 是一個全螢幕終端機,`labwc` 0.20.3 是有視窗的桌面),但用環境變數換成我們的 Mesa 與 libdrm,因為官方的 Mesa 沒有 `v3d` 驅動。不取代任何檔案,也不啟用服務。需要螢幕與 USB 鍵盤。
+
+A/B 系統的映像已經有這些套件。只有一份系統的映像則在板子上安裝:
 
 ```sh
 sh /usr/local/rpi5-gpu/desktop.sh list    # 只列出要安裝的套件(145 個,下載 411 MiB,安裝後約 3 GiB)

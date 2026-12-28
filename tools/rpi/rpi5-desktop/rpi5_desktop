@@ -1,0 +1,21 @@
+#!/bin/sh
+
+# Login screen and desktop of the Raspberry Pi 5, see rpi5-desktop.
+
+# PROVIDE: rpi5_desktop
+# REQUIRE: LOGIN rpi5_gpu dbus seatd
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=rpi5_desktop
+rcvar=rpi5_desktop_enable
+desc="Login screen and desktop"
+start_cmd="/usr/local/sbin/rpi5-desktop boot"
+stop_cmd="/usr/local/sbin/rpi5-desktop stop"
+status_cmd="/usr/local/sbin/rpi5-desktop status"
+extra_commands=status
+
+load_rc_config $name
+: ${rpi5_desktop_enable:=NO}
+run_rc_command "$1"

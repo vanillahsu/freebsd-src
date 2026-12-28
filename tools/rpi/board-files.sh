@@ -37,6 +37,22 @@ tool() {
 	put "$3" 0555
 }
 
+# The login screen, for an image with its packages
+desktop_files() {
+	d=$HERE/rpi5-desktop s=usr/local/share/rpi5-desktop
+	for f in etc/rc.d/rpi5_desktop sbin/rpi5-desktop \
+	    libexec/rpi5-desktop-greeter libexec/rpi5-desktop-session; do
+		cp "$d/${f##*/}" "$dest/usr/local/$f"
+		put usr/local/$f 0555
+	done
+	for f in $s $s/greeter $s/sessions; do dir $f 0755; done
+	cp "$d/rpi5-labwc.desktop" "$dest/$s/sessions/"
+	cp "$d/greeter/rc.xml" "$d/greeter/menu.xml" "$dest/$s/greeter/"
+	for f in sessions/rpi5-labwc.desktop greeter/rc.xml greeter/menu.xml; do
+		put $s/$f 0444
+	done
+}
+
 # Everything that the image has in addition to FreeBSD, except settings
 board_files() {
 	# Radio firmware and its licences

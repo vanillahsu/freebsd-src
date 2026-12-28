@@ -18,6 +18,11 @@ packages() {	# DIR
 	for f in master.passwd group; do
 		cat "$pk/out/$f" >> "$dest/etc/$f"
 	done
+	while read -r g u; do
+		awk -F: -v OFS=: -v g="$g" -v u="$u" \
+		    '$1 == g { $4 = $4 ($4 == "" ? "" : ",") u } { print }' \
+		    "$dest/etc/group" > "$work/t" && cat "$work/t" > "$dest/etc/group"
+	done < "$pk/out/members"
 	"$tools/pwd_mkdb" -i -p -d "$dest/etc" "$dest/etc/master.passwd"
 	dir usr/local/share 0755
 	dir usr/local/share/rpi5-ab 0755

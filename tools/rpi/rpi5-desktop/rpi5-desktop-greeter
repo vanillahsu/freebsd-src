@@ -1,0 +1,7 @@
+#!/bin/sh
+# The compositor of the login screen, started by SDDM as the user sddm.  Its
+# environment is in sddm.conf.d/50-rpi5.conf, except what has a comma.
+export WLR_BACKENDS=libinput,drm WLR_DRM_DEVICES=/dev/dri/card1
+# This directory has no menu and no key that starts a program: nobody has
+# logged in yet.
+exec /usr/local/bin/labwc -C /usr/local/share/rpi5-desktop/greeter

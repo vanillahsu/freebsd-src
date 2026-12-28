@@ -34,7 +34,7 @@ cd src/tools/rpi
 | `firmware-rpi5-wifi/` | Wi-Fi 晶片韌體(Pi 4 也用這份) | [firmware-rpi5-wifi/README.md](firmware-rpi5-wifi/README.md) |
 | `firmware-rpi5-bluetooth/` | 藍牙晶片韌體 | [firmware-rpi5-bluetooth/README.md](firmware-rpi5-bluetooth/README.md) |
 | `mesa-rpi5/distfiles/` | Mesa、libdrm、bison 與 Python 套件的原始檔,以及連結用的五個 FreeBSD 套件(`wayland`、`wayland-protocols`、`libffi`、`libepoll-shim`、`libglvnd`) | 各專案的官方發行檔,PyPI,`pkg.freebsd.org`(`FreeBSD:16:aarch64`) |
-| `rpi5-test-kernel/rpi5-kms-test.txz` | 編譯好的 Mesa 與 GPU 測試,由 `mesa-rpi5/build.sh` 產生;沒有它也能做映像,只是沒有 OpenGL ES | 自己編譯 |
+| `rpi5-test-kernel/rpi5-kms-test.txz` | 編譯好的 Mesa 與 GPU 測試,由 `mesa-rpi5/build.sh` 產生;沒有它也能做映像,只是沒有 OpenGL ES;有登入畫面與桌面的映像(`-P`)一定要有 | 自己編譯 |
 
 只做 Pi 5 映像時執行 `./setup.sh`;其他情況用 `./setup.sh rpi4` 或 `./setup.sh mesa`。
 
@@ -53,6 +53,7 @@ cd src/tools/rpi
 | `rpi5-wifi-*`、`rpi5-gpu-boot/` | 映像裡的開機服務,以及 Wi-Fi 測試 |
 | `rpi5-stress.sh`、`rpi5-io-test.sh`、`rpi5-nvme-root.sh` | 負載測試、GPIO 等測試、把系統移到 NVMe |
 | `rpi5-sd-uhs-test.sh` | 只用一次開機測試 SD 卡高速模式(UHS-I) |
+| `rpi5-desktop/` | 開機後的圖形登入畫面(SDDM)與桌面 |
 | `mesa-rpi5/`、`libdrm-rpi5/` | 交叉編譯 Mesa、給 libdrm 的修補檔、GPU 測試程式,以及啟動 Wayland 桌面的 `desktop.sh` |
 | `rpi5-ab/packages.py`、`packages.list` | 把官方套件放進 A/B 映像:列出、下載、核對(`build-image.sh -A -P`,需要 QEMU) |
 | `update-board.sh`、`sign-update.sh` | 在 Mac 上用一個指令更新板子、替更新檔簽章,見 [docs/RPI5.md](docs/RPI5.md) |

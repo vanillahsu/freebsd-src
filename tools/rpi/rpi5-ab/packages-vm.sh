@@ -50,9 +50,29 @@ mkdir /out /out/ACCOUNTS || end "FAILED: /out"
 LC_ALL=C comm -13 /tmp/before /tmp/after | cut -d' ' -f1 |
     grep -vE '^etc/(master\.passwd|passwd|group|pwd\.db|spwd\.db)$' > /out/NEW
 LC_ALL=C comm -23 /tmp/before /tmp/after | cut -d' ' -f1 | sort > /tmp/gone
+# New accounts, and new members of the groups that are there: "group user"
+awk -F: 'FNR == NR { old[$1] = $0; next } old[$1] != $0' \
+    /tmp/master.passwd /etc/master.passwd > /out/ACCOUNTS/master.passwd
+: > /out/ACCOUNTS/members
+awk -F: 'FNR == NR { if (/^[^#]/) old[$1] = $0; next }
+    /^#/ { next }
+    !($1 in old) { print; next }
+    old[$1] == $0 { next }
+    index($0, old[$1]) == 1 {
+	n = split(substr($0, length(old[$1]) + 1), m, ",")
+	for (i = 1; i <= n; i++)
+		if (m[i] != "") print $1, m[i] > "/out/ACCOUNTS/members"
+	next
+    }
+    { print $1 ": changed" > "/dev/stderr"; exit 1 }' \
+    /tmp/group /etc/group > /out/ACCOUNTS/group || end "FAILED: a changed group"
 for f in master.passwd group; do
-	diff /tmp/$f /etc/$f | sed -n 's/^> //p' > /out/ACCOUNTS/$f
-	diff /tmp/$f /etc/$f | grep '^<' && end "FAILED: a changed account"
+	cut -d: -f1-3 /tmp/$f | grep -v '^#' | while read -r l; do
+		cut -d: -f1-3 /etc/$f | grep -qxF -- "$l" || echo "$l"
+	done | grep . && end "FAILED: a changed account"
+	cut -d: -f1 /out/ACCOUNTS/$f | while read -r l; do
+		! grep "^$l:" /tmp/$f || echo
+	done | grep . && end "FAILED: a changed account"
 done
 tar --format pax -cf - -C /out NEW ACCOUNTS -C / usr/local var |
     zstd -q -3 -T0 > /out/tar || end "FAILED: tar"
