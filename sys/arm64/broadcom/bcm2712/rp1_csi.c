@@ -60,6 +60,7 @@
 #include <dev/ofw/openfirm.h>
 #include <dev/video/video.h>
 
+#include "camlens_if.h"
 #include "camsensor_if.h"
 #include "video_if.h"
 
@@ -152,6 +153,7 @@ struct rp1_csi_softc {
 	clk_t			clk;
 	uint32_t		version;
 	device_t		sensor;
+	device_t		lens;		/* May be NULL */
 	struct video_device	*vd;
 	u_int			mode;
 	struct video_format	format;		/* While streaming */
@@ -478,6 +480,8 @@ rp1_csi_shutdown(struct rp1_csi_softc *sc, bool sensor)
 
 	if (sensor)
 		CAMSENSOR_STOP(sc->sensor);
+	if (sc->lens != NULL)
+		CAMLENS_STOP(sc->lens);
 
 	mtx_lock(&sc->mtx);
 	rp1_csi_read_discards(sc);
@@ -560,6 +564,9 @@ rp1_csi_start_stream(device_t dev)
 	    rp1_csi_no_frame, sc);
 	mtx_unlock(&sc->mtx);
 
+	/* A picture that is out of focus is better than none. */
+	if (sc->lens != NULL)
+		(void)CAMLENS_START(sc->lens);
 	error = CAMSENSOR_START(sc->sensor, sc->mode);
 	if (error != 0)
 		rp1_csi_shutdown(sc, false);
@@ -659,27 +666,39 @@ static int
 rp1_csi_query_control(device_t dev, struct video_control_desc *desc)
 {
 	struct rp1_csi_softc *sc;
+	int error;
 
 	sc = device_get_softc(dev);
-	return (CAMSENSOR_QUERY_CONTROL(sc->sensor, desc));
+	error = CAMSENSOR_QUERY_CONTROL(sc->sensor, desc);
+	if (error == EINVAL && sc->lens != NULL)
+		error = CAMLENS_QUERY_CONTROL(sc->lens, desc);
+	return (error);
 }
 
 static int
 rp1_csi_get_control(device_t dev, struct video_control *control)
 {
 	struct rp1_csi_softc *sc;
+	int error;
 
 	sc = device_get_softc(dev);
-	return (CAMSENSOR_GET_CONTROL(sc->sensor, control));
+	error = CAMSENSOR_GET_CONTROL(sc->sensor, control);
+	if (error == EINVAL && sc->lens != NULL)
+		error = CAMLENS_GET_CONTROL(sc->lens, control);
+	return (error);
 }
 
 static int
 rp1_csi_set_control(device_t dev, const struct video_control *control)
 {
 	struct rp1_csi_softc *sc;
+	int error;
 
 	sc = device_get_softc(dev);
-	return (CAMSENSOR_SET_CONTROL(sc->sensor, control));
+	error = CAMSENSOR_SET_CONTROL(sc->sensor, control);
+	if (error == EINVAL && sc->lens != NULL)
+		error = CAMLENS_SET_CONTROL(sc->lens, control);
+	return (error);
 }
 
 /*
@@ -804,6 +823,25 @@ rp1_csi_alloc_bufs(struct rp1_csi_softc *sc)
 	return (error);
 }
 
+/* The camera works without it, but cannot focus. */
+static void
+rp1_csi_find_lens(struct rp1_csi_softc *sc)
+{
+	device_t lens;
+	pcell_t xref;
+
+	if (OF_getencprop(ofw_bus_get_node(sc->sensor), "lens-focus", &xref,
+	    sizeof(xref)) != sizeof(xref))
+		return;
+	lens = OF_device_from_xref(xref);
+	if (lens == NULL) {
+		device_printf(sc->dev, "no driver for the lens\n");
+		return;
+	}
+	if (CAMLENS_PROBE_HW(lens) == 0)
+		sc->lens = lens;
+}
+
 /* Regulators and I2C controllers work here, but not while attaching. */
 static void
 rp1_csi_find_sensor(void *arg)
@@ -824,6 +862,7 @@ rp1_csi_find_sensor(void *arg)
 		    device_get_nameunit(sc->sensor));
 		return;
 	}
+	rp1_csi_find_lens(sc);
 	error = rp1_csi_alloc_bufs(sc);
 	if (error != 0) {
 		device_printf(sc->dev, "cannot allocate buffers: %d\n", error);

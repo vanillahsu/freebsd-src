@@ -73,10 +73,10 @@ static void
 usage(void)
 {
 	fprintf(stderr, "usage: rp1cam [-lqr] [-B black] [-b bits] [-d device] "
-	    "[-e lines] [-G gamma]\n"
-	    "              [-g gain] [-n frames] [-o file] [-s widthxheight] "
-	    "[-t pattern]\n"
-	    "              [-w red,blue]\n");
+	    "[-e lines] [-f focus]\n"
+	    "              [-G gamma] [-g gain] [-n frames] [-o file] "
+	    "[-s widthxheight]\n"
+	    "              [-t pattern] [-w red,blue]\n");
 	exit(1);
 }
 
@@ -358,17 +358,17 @@ main(int argc, char **argv)
 	struct v4l2_capability cap;
 	FILE *out;
 	const char *outname;
-	uint8_t *rgb;
+	uint8_t *copy, *rgb;
 	char *end;
 	size_t rgb_size, size;
 	unsigned int bits, height, idx, width;
-	int ch, exposure, fd, frames, gain, i, pattern, type;
+	int ch, exposure, fd, focus, frames, gain, i, pattern, type;
 	bool auto_wb, list, raw;
 
 	bits = 0;
 	width = 1920;
 	height = 1080;
-	exposure = gain = -1;
+	exposure = focus = gain = -1;
 	pattern = 0;
 	frames = 1;
 	outname = NULL;
@@ -377,7 +377,7 @@ main(int argc, char **argv)
 	par.black = DEF_BLACK;
 	par.red = par.blue = 1;
 	par.gamma = DEF_GAMMA;
-	while ((ch = getopt(argc, argv, "B:b:d:e:G:g:ln:o:qrs:t:w:")) != -1) {
+	while ((ch = getopt(argc, argv, "B:b:d:e:f:G:g:ln:o:qrs:t:w:")) != -1) {
 		switch (ch) {
 		case 'B':
 			par.black = get_number(optarg, 0, BAYER_MAX - 1);
@@ -392,6 +392,9 @@ main(int argc, char **argv)
 			break;
 		case 'e':
 			exposure = get_number(optarg, 0, INT32_MAX);
+			break;
+		case 'f':
+			focus = get_number(optarg, 0, INT32_MAX);
 			break;
 		case 'G':
 			par.gamma = get_positive(optarg, NULL);
@@ -454,13 +457,17 @@ main(int argc, char **argv)
 	set_format(fd, width, height, bits, &img, &size);
 	rgb_size = (size_t)(width / 2) * (height / 2) * 3;
 	rgb = malloc(rgb_size);
-	if (rgb == NULL)
+	copy = malloc(size);
+	if (rgb == NULL || copy == NULL)
 		err(1, "malloc");
 
 	if (exposure >= 0)
 		set_control(fd, V4L2_CID_EXPOSURE, "the exposure", exposure);
 	if (gain >= 0)
 		set_control(fd, V4L2_CID_GAIN, "the gain", gain);
+	/* Without -f the lens goes where it was the last time. */
+	if (focus >= 0)
+		set_control(fd, V4L2_CID_FOCUS_ABSOLUTE, "the focus", focus);
 	/* The driver remembers the last one. */
 	set_control(fd, V4L2_CID_PRIVATE_BASE, "the test pattern", pattern);
 
@@ -486,9 +493,15 @@ main(int argc, char **argv)
 		idx = get_frame(fd, size);
 		img.data = bufs[idx].data;
 		if (raw) {
-			if (fwrite(img.data, 1, size, out) != size)
-				err(1, "write");
+			/*
+			 * Writing memory of the driver that was not touched yet
+			 * is very slow: with each part UFS notices that only in
+			 * the middle, and truncates the file again.
+			 */
+			memcpy(copy, img.data, size);
 			queue_buffer(fd, idx);
+			if (fwrite(copy, 1, size, out) != size)
+				err(1, "write");
 			continue;
 		}
 		/* Do it once, so that the colours of a film don't change. */

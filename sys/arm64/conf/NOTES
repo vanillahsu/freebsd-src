@@ -195,6 +195,7 @@ device		bcm2712_hdmi_audio # HDMI audio
 device		rp1_csi		# Camera receiver
 device		imx219		# Sony IMX219 image sensor
 device		imx519		# Sony IMX519 image sensor
+device		ak7375		# Lens of modules with an IMX519
 device		v3d		# Bring-up of the GPU
 device		rpi_kms		# Display device for DRM programs
 device		hailo		# Hailo-8 AI accelerator (PCI Express)

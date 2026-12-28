@@ -1,0 +1,76 @@
+.\"-
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions
+.\" are met:
+.\" 1. Redistributions of source code must retain the above copyright
+.\"    notice, this list of conditions and the following disclaimer.
+.\" 2. Redistributions in binary form must reproduce the above copyright
+.\"    notice, this list of conditions and the following disclaimer in the
+.\"    documentation and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+.\" ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+.\" ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+.\" OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+.\" HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+.\" LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+.\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+.\" SUCH DAMAGE.
+.\"
+.Dd December 29, 2026
+.Dt AK7375 4 aarch64
+.Os
+.Sh NAME
+.Nm ak7375
+.Nd driver for the lens of a camera module
+.Sh SYNOPSIS
+To compile this driver into the kernel, place the following lines in the
+kernel configuration file:
+.Bd -ragged -offset indent
+.Cd "device iicbus"
+.Cd "device ak7375"
+.Ed
+.Sh DESCRIPTION
+The
+.Nm
+driver controls the Asahi Kasei AK7375, which moves the lens of a camera with a
+voice coil.
+It is in camera modules with an IMX519, see
+.Xr imx519 4 .
+.Pp
+The camera receiver, such as
+.Xr rp1_csi 4 ,
+adds the control
+.Dv V4L2_CID_FOCUS_ABSOLUTE
+to its
+.Xr video 4
+device if the lens answered during boot.
+It is the position of the lens, 0 to 4095, and has no unit.
+The position is kept while the lens is off.
+There is no automatic focus.
+.Pp
+The lens has power only while frames are captured.
+It moves in small steps, also when that starts and ends, and takes up to about a
+tenth of a second for the whole way.
+.Pp
+The device tree node of the image sensor refers to the lens with the property
+.Va lens-focus .
+.Sh SEE ALSO
+.Xr iicbus 4 ,
+.Xr imx519 4 ,
+.Xr rp1_csi 4 ,
+.Xr video 4
+.Sh HISTORY
+The
+.Nm
+driver first appeared in
+.Fx 16.0 .
+.Sh BUGS
+There is no public data sheet.
+The chip cannot be identified, so anything that answers at its address is taken
+for it.

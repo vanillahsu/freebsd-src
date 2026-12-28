@@ -2,7 +2,8 @@
  * An IMX519 camera on the Raspberry Pi 5: connector CAM/DISP 1, or CAM/DISP 0
  * with the parameter cam0.
  *
- * The lens (AK7375 at address 0x0c) is not described, as there is no driver.
+ * The lens is moved by an AK7375 at address 0x0c.  If there is none the camera
+ * works without focus.
  */
 /dts-v1/;
 /plugin/;
@@ -24,6 +25,7 @@
 				clocks = <&cam1_clk>;
 				clock-names = "xclk";
 				VANA-supply = <&cam1_reg>;
+				lens-focus = <&lens_node>;
 
 				port {
 					cam_endpoint: endpoint {
@@ -35,6 +37,13 @@
 						remote-endpoint = <&csi_ep>;
 					};
 				};
+			};
+
+			lens_node: ak7375@c {
+				compatible = "asahi-kasei,ak7375";
+				reg = <0x0c>;
+				status = "okay";
+				vdd-supply = <&cam1_reg>;
 			};
 		};
 	};
@@ -68,6 +77,7 @@
 		       <&csi_frag>, "target:0=", <&csi0>,
 		       <&clk_frag>, "target:0=", <&cam0_clk>,
 		       <&cam_node>, "clocks:0=", <&cam0_clk>,
-		       <&cam_node>, "VANA-supply:0=", <&cam0_reg>;
+		       <&cam_node>, "VANA-supply:0=", <&cam0_reg>,
+		       <&lens_node>, "vdd-supply:0=", <&cam0_reg>;
 	};
 };

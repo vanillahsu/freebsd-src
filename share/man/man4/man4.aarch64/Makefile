@@ -1,6 +1,7 @@
 .PATH: ${.CURDIR}/../man4.arm # Some manpages are common to arm and aarch64
 
 MAN=	\
+	ak7375.4 \
 	armv8crypto.4 \
 	bcm2712_hdmi_audio.4 \
 	enetc.4 \

@@ -23,3 +23,4 @@ device		video
 device		rp1_csi
 device		imx219
 device		imx519
+device		ak7375

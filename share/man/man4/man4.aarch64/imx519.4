@@ -22,7 +22,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd December 28, 2026
+.Dd December 29, 2026
 .Dt IMX519 4 aarch64
 .Os
 .Sh NAME
@@ -71,6 +71,7 @@ Test pattern: 0 for none, 1 for a solid color, 2 for color bars, 3 for fading
 color bars and 4 for pseudorandom data.
 .El
 .Sh SEE ALSO
+.Xr ak7375 4 ,
 .Xr iicbus 4 ,
 .Xr rp1_csi 4 ,
 .Xr video 4
@@ -80,12 +81,9 @@ The
 driver first appeared in
 .Fx 16.0 .
 .Sh BUGS
-The driver has only been tested with a software model of the sensor.
-.Pp
 Only registers with a standard meaning are set.
 Drivers of other systems also write many registers whose purpose is not public.
 Without them the picture may be worse than possible.
 .Pp
 The sensor needs a clock of 24 MHz and two data lanes.
-The lens cannot be moved.
 The digital gain, flipping and the full resolution are not supported.
