@@ -55,6 +55,9 @@
 #define	MAX_ADJUST	12
 #define	ADJUST_DELAY	(NBUFS + 2)
 
+/* Frames until one was exposed completely after the lens has moved. */
+#define	FOCUS_DELAY	3
+
 #define	DEF_BLACK	64
 #define	DEF_GAMMA	2.2
 #define	DEF_TARGET	0.18
@@ -72,7 +75,7 @@ static bool quiet;
 static void
 usage(void)
 {
-	fprintf(stderr, "usage: rp1cam [-lqr] [-B black] [-b bits] [-d device] "
+	fprintf(stderr, "usage: rp1cam [-alqr] [-B black] [-b bits] [-d device] "
 	    "[-e lines] [-f focus]\n"
 	    "              [-G gamma] [-g gain] [-n frames] [-o file] "
 	    "[-s widthxheight]\n"
@@ -349,6 +352,74 @@ find_exposure(int fd, struct bayer_image *img, size_t size, unsigned int black)
 		    exp.gain);
 }
 
+/* Throw away the frames that are already there. */
+static void
+drop_old_frames(int fd, size_t size)
+{
+	struct pollfd pfd;
+	unsigned int i;
+
+	for (i = 0; i < nbufs; i++) {
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		if (poll(&pfd, 1, 0) != 1)
+			break;
+		skip_frames(fd, size, 1);
+	}
+}
+
+struct focus_arg {
+	int			fd;
+	struct bayer_image	*img;
+	size_t			size;
+	unsigned int		black;
+};
+
+static void
+move_lens(const struct focus_arg *arg, int position)
+{
+	set_control(arg->fd, V4L2_CID_FOCUS_ABSOLUTE, "the focus", position);
+	drop_old_frames(arg->fd, arg->size);
+	skip_frames(arg->fd, arg->size, FOCUS_DELAY);
+}
+
+static double
+measure_focus(void *xarg, int position)
+{
+	struct focus_arg *arg;
+	double val;
+	unsigned int idx;
+
+	arg = xarg;
+	move_lens(arg, position);
+	idx = get_frame(arg->fd, arg->size);
+	arg->img->data = bufs[idx].data;
+	val = bayer_sharpness(arg->img, arg->black);
+	queue_buffer(arg->fd, idx);
+	return (val);
+}
+
+static void
+find_focus(int fd, struct bayer_image *img, size_t size, unsigned int black)
+{
+	struct focus_arg arg = { fd, img, size, black };
+	struct focus_result res;
+	int max, min, old;
+
+	if (!get_control(fd, V4L2_CID_FOCUS_ABSOLUTE, &min, &max, &old))
+		errx(1, "the camera has no lens that can be moved");
+	if (focus_search(min, max, measure_focus, &arg, &res) != 0) {
+		warnx("nothing in the middle of the image to focus on");
+		move_lens(&arg, old);
+		return;
+	}
+	/* Come from the same side as in the search. */
+	move_lens(&arg, MAX(min, res.position - (max - min) / 16));
+	move_lens(&arg, res.position);
+	if (!quiet)
+		fprintf(stderr, "focus %d\n", res.position);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -363,7 +434,7 @@ main(int argc, char **argv)
 	size_t rgb_size, size;
 	unsigned int bits, height, idx, width;
 	int ch, exposure, fd, focus, frames, gain, i, pattern, type;
-	bool auto_wb, list, raw;
+	bool auto_focus, auto_wb, list, raw;
 
 	bits = 0;
 	width = 1920;
@@ -373,12 +444,15 @@ main(int argc, char **argv)
 	frames = 1;
 	outname = NULL;
 	auto_wb = true;
-	list = raw = false;
+	auto_focus = list = raw = false;
 	par.black = DEF_BLACK;
 	par.red = par.blue = 1;
 	par.gamma = DEF_GAMMA;
-	while ((ch = getopt(argc, argv, "B:b:d:e:f:G:g:ln:o:qrs:t:w:")) != -1) {
+	while ((ch = getopt(argc, argv, "aB:b:d:e:f:G:g:ln:o:qrs:t:w:")) != -1) {
 		switch (ch) {
+		case 'a':
+			auto_focus = true;
+			break;
 		case 'B':
 			par.black = get_number(optarg, 0, BAYER_MAX - 1);
 			break;
@@ -437,6 +511,8 @@ main(int argc, char **argv)
 	}
 	if (argc != optind)
 		usage();
+	if (auto_focus && (focus >= 0 || pattern != 0))
+		errx(1, "-a cannot be used with -f or -t");
 
 	fd = open(device, O_RDWR);
 	if (fd == -1)
@@ -465,7 +541,7 @@ main(int argc, char **argv)
 		set_control(fd, V4L2_CID_EXPOSURE, "the exposure", exposure);
 	if (gain >= 0)
 		set_control(fd, V4L2_CID_GAIN, "the gain", gain);
-	/* Without -f the lens goes where it was the last time. */
+	/* Without -a and -f the lens goes where it was the last time. */
 	if (focus >= 0)
 		set_control(fd, V4L2_CID_FOCUS_ABSOLUTE, "the focus", focus);
 	/* The driver remembers the last one. */
@@ -483,6 +559,8 @@ main(int argc, char **argv)
 	skip_frames(fd, size, 2);
 	if (exposure < 0 && gain < 0 && pattern == 0)
 		find_exposure(fd, &img, size, par.black);
+	if (auto_focus)
+		find_focus(fd, &img, size, par.black);
 
 	/* A test pattern has no black level, and its colours are right. */
 	if (pattern != 0) {

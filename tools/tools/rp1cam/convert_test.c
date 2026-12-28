@@ -284,6 +284,148 @@ test_exposure(double light, int reachable)
 		    exp.gain == lim.min_gain), what);
 }
 
+/* Stripes that get weaker with blur, and noise. */
+static double stripes;
+static unsigned int noise;
+
+static void
+stripes_scene(unsigned int x, unsigned int y, unsigned int v[3])
+{
+	static uint32_t seed = 1;
+	double val;
+
+	(void)y;
+	seed = seed * 1103515245 + 12345;
+	val = 200 + stripes * sin(x * 0.2);
+	if (noise != 0)
+		val += (int)((seed >> 16) % (2 * noise + 1)) - (int)noise;
+	v[0] = v[1] = v[2] = BLACK + lround(val);
+}
+
+static double
+stripes_sharpness(double contrast, unsigned int bits, unsigned int stride)
+{
+	struct bayer_image img;
+	uint8_t *buf;
+	double val;
+
+	stripes = contrast;
+	buf = make_frame(&img, 960, 540, bits, stride, stripes_scene);
+	val = bayer_sharpness(&img, BLACK);
+	free(buf);
+	return (val);
+}
+
+static void
+test_sharpness(void)
+{
+	struct bayer_image img;
+	uint8_t *buf;
+	double a, b, c;
+	unsigned int size;
+	int ok;
+
+	noise = 0;
+	check(stripes_sharpness(0, 10, 1200) == 0, "a flat image has none");
+	a = stripes_sharpness(20, 10, 1200);
+	b = stripes_sharpness(40, 10, 1216);
+	c = stripes_sharpness(40, 8, 960);
+	check(b / a > 3.8 && b / a < 4.2, "sharpness follows the contrast");
+	check(c / b > 0.9 && c / b < 1.1, "same sharpness with 8 bits");
+	noise = 60;
+	a = stripes_sharpness(0, 10, 1200);
+	b = stripes_sharpness(40, 10, 1200);
+	check(b / a > 3, "much noise does not hide the stripes");
+	noise = 0;
+	/* No access outside of small images. */
+	ok = 1;
+	for (size = 4; size <= 64; size += 4) {
+		buf = make_frame(&img, size, size, 10, size * 5 / 4,
+		    stripes_scene);
+		if (!(bayer_sharpness(&img, BLACK) >= 0))
+			ok = 0;
+		free(buf);
+	}
+	check(ok, "sharpness of small images");
+}
+
+struct lens {
+	int	min;
+	int	max;
+	double	peak[2];
+	double	height[2];
+	double	width;
+	double	floor;
+	double	jitter;
+	int	last;
+	int	turns;
+	int	bad;
+};
+
+static double
+lens_measure(void *arg, int position)
+{
+	struct lens *lens;
+	double d, val;
+	int i;
+
+	lens = arg;
+	if (position < lens->min || position > lens->max)
+		lens->bad++;
+	if (position <= lens->last)
+		lens->turns++;
+	lens->last = position;
+	val = lens->floor;
+	for (i = 0; i < 2; i++) {
+		d = (position - lens->peak[i]) / lens->width;
+		val += lens->height[i] * exp(-d * d);
+	}
+	/* The same each time, but without a pattern. */
+	return (val * (1 + lens->jitter * sin(position * 12.9898)));
+}
+
+static void
+test_focus(double peak, double height, double second, double jitter, int max)
+{
+	struct focus_result res;
+	struct lens lens = { 0, max, { peak, second }, { height, height / 2 },
+	    max / 8.0, 1, jitter, -1, 0, 0 };
+	double off, want;
+	int clear;
+	char what[100];
+
+	clear = focus_search(0, max, lens_measure, &lens, &res) == 0;
+	want = fmin(fmax(peak, 0), max);
+	off = fabs(res.position - want);
+	snprintf(what, sizeof(what), "focus at %g of %d, height %g: %d, "
+	    "%d steps%s", peak, max, height, res.position, res.steps,
+	    clear ? "" : ", not clear");
+	/* Up again only once, for the second pass. */
+	check(lens.bad == 0 && lens.turns <= 1 && (height < 0.5 ? !clear :
+	    clear && off <= max / 64.0 + 1 + jitter * max), what);
+}
+
+static void
+test_focus_all(void)
+{
+	struct focus_result res;
+	struct lens lens = { 5, 5, { 0, 0 }, { 1, 0 }, 1, 1, 0, -1, 0, 0 };
+	int i;
+
+	for (i = 0; i <= 4095; i += 315)
+		test_focus(i, 20, -1e6, 0, 4095);
+	test_focus(-200, 20, -1e6, 0, 4095);
+	test_focus(4200, 20, -1e6, 0, 4095);
+	test_focus(1500, 20, 3500, 0.02, 4095);
+	test_focus(3000, 20, 500, 0.02, 4095);
+	test_focus(1500, 0, -1e6, 0.1, 4095);
+	test_focus(1500, 0.2, -1e6, 0, 4095);
+	test_focus(600, 20, -1e6, 0, 1023);
+	test_focus(7, 20, -1e6, 0, 10);
+	check(focus_search(5, 5, lens_measure, &lens, &res) != 0 &&
+	    lens.last == -1, "a lens that cannot move");
+}
+
 static void
 test_errors(void)
 {
@@ -326,6 +468,8 @@ main(void)
 	test_exposure(0.00003, 1);
 	test_exposure(0.2, 0);
 	test_exposure(0.000001, 0);
+	test_sharpness();
+	test_focus_all();
 	test_errors();
 	return (failed);
 }

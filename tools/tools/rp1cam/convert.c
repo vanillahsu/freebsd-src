@@ -40,6 +40,22 @@
 
 #define	MAX_WB_GAIN	8.0
 
+/*
+ * Steps of the lens for the whole range, and parts of one of these steps for
+ * the second pass.
+ */
+#define	FOCUS_COARSE	16
+#define	FOCUS_FINE	4
+
+/*
+ * The sharpest image must be better than the worst one by this factor.  With
+ * nothing but noise the values differ by some percent only.
+ */
+#define	FOCUS_CLEAR	1.5
+
+/* Cells of the width and height of a block for the sharpness. */
+#define	BLOCK		4
+
 /* The gain of the sensor is 256 / (256 - value). */
 #define	GAIN_BASE	256.0
 
@@ -213,4 +229,112 @@ exposure_adjust(const struct bayer_stats *st, unsigned int black, double target,
 	if (exp->gain > lim->max_gain)
 		exp->gain = lim->max_gain;
 	return (exp->lines != old.lines || exp->gain != old.gain);
+}
+
+/* The average of the green pixels of a block. */
+static double
+get_block(const struct bayer_image *img, unsigned int x, unsigned int y)
+{
+	unsigned int i, j, sum, v[3];
+
+	sum = 0;
+	for (j = 0; j < BLOCK; j++) {
+		for (i = 0; i < BLOCK; i++) {
+			get_cell(img, x + i * 2, y + j * 2, v);
+			sum += v[1];
+		}
+	}
+	return ((double)sum / (BLOCK * BLOCK));
+}
+
+/*
+ * Tell how sharp the middle of the image is, a third of the width and height:
+ * the squares of the differences between neighbours.  They are taken between
+ * blocks because of the noise, and relative to the brightness.  The value can
+ * only be compared with others of the same scene.
+ */
+double
+bayer_sharpness(const struct bayer_image *img, unsigned int black)
+{
+	double below, mean, right, sum, total, val;
+	unsigned int count, x, x0, x1, y, y0, y1;
+
+	/* Whole groups of four pixels, and one more block at the end. */
+	x0 = img->width / 3 / 4 * 4;
+	x1 = img->width - x0;
+	y0 = img->height / 3 / 2 * 2;
+	y1 = img->height - y0;
+	sum = total = 0;
+	count = 0;
+	for (y = y0; y + 4 * BLOCK <= y1; y += 2 * BLOCK) {
+		for (x = x0; x + 4 * BLOCK <= x1; x += 2 * BLOCK) {
+			val = get_block(img, x, y);
+			right = get_block(img, x + 2 * BLOCK, y);
+			below = get_block(img, x, y + 2 * BLOCK);
+			sum += (right - val) * (right - val) +
+			    (below - val) * (below - val);
+			total += val;
+			count++;
+		}
+	}
+	if (count == 0)
+		return (0);
+	mean = fmax(total / count - black, 1);
+	return (sum / count / (mean * mean));
+}
+
+/*
+ * Find the position of the lens with the sharpest image: go through the whole
+ * range, so that a second object at another distance does not matter, and then
+ * in small steps around the best one.  The positions of each pass increase,
+ * since the lens ends up at a slightly different place from the other side.
+ * Returns 0 if there is a clear result.  The lens is not moved there.
+ */
+int
+focus_search(int min, int max, focus_measure_fn *measure, void *arg,
+    struct focus_result *res)
+{
+	double val;
+	int coarse, end, fine, pos;
+
+	res->position = min;
+	res->sharpness = -1;
+	res->lowest = INFINITY;
+	res->steps = 0;
+	if (max <= min)
+		return (-1);
+
+	coarse = (max - min + FOCUS_COARSE - 1) / FOCUS_COARSE;
+	for (pos = min;; pos = pos < max - coarse ? pos + coarse : max) {
+		val = measure(arg, pos);
+		res->steps++;
+		res->lowest = fmin(res->lowest, val);
+		if (val > res->sharpness) {
+			res->sharpness = val;
+			res->position = pos;
+		}
+		if (pos == max)
+			break;
+	}
+	if (!(res->sharpness > res->lowest * FOCUS_CLEAR))
+		return (-1);
+
+	fine = coarse / FOCUS_FINE;
+	if (fine == 0)
+		return (0);
+	pos = res->position - coarse + fine;
+	end = res->position + coarse - fine;
+	/* Compare only values of this pass, the light may have changed. */
+	res->sharpness = -1;
+	for (; pos <= end; pos += fine) {
+		if (pos < min || pos > max)
+			continue;
+		val = measure(arg, pos);
+		res->steps++;
+		if (val > res->sharpness) {
+			res->sharpness = val;
+			res->position = pos;
+		}
+	}
+	return (0);
 }

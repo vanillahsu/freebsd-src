@@ -69,6 +69,16 @@ struct exposure_limits {
 	int		max_gain;
 };
 
+struct focus_result {
+	int		position;
+	double		sharpness;
+	double		lowest;		/* Of all positions */
+	int		steps;		/* Number of measurements */
+};
+
+/* Move the lens and return how sharp the image is then. */
+typedef double focus_measure_fn(void *arg, int position);
+
 int	bayer_check(const struct bayer_image *img);
 void	bayer_measure(const struct bayer_image *img, unsigned int black,
 	    struct bayer_stats *st);
@@ -79,5 +89,8 @@ int	bayer_to_rgb(const struct bayer_image *img,
 int	exposure_adjust(const struct bayer_stats *st, unsigned int black,
 	    double target, const struct exposure_limits *lim,
 	    struct exposure *exp);
+double	bayer_sharpness(const struct bayer_image *img, unsigned int black);
+int	focus_search(int min, int max, focus_measure_fn *measure, void *arg,
+	    struct focus_result *res);
 
 #endif /* _CONVERT_H_ */
