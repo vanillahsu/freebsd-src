@@ -87,6 +87,12 @@
 #define	 PCIE_RC_ROOT_CAP_L1SS_MASK	(0x1f << 3)
 #define	 PCIE_RC_ROOT_CAP_L1SS_OFF	(2 << 3)
 
+#define	PCIE_RC_VDM_CTL1		0x0a0c	/* Vendors to match */
+#define	PCIE_RC_VDM_CTL0		0x0a20
+#define	 PCIE_RC_VDM_CTL0_ENABLED	(1 << 16)
+#define	 PCIE_RC_VDM_CTL0_ANY_TAG	(1 << 17)
+#define	 PCIE_RC_VDM_CTL0_ANY_VENDOR	(1 << 18)
+
 #define	PCIE_RC_MDIO_ADDR		0x1100
 #define	PCIE_RC_MDIO_WR_DATA		0x1104
 #define	 PCIE_RC_MDIO_DONE		(1U << 31)
@@ -133,6 +139,8 @@
 #define	PCIE_MISC_UBUS_TIMEOUT		0x40a8
 #define	PCIE_MISC_CTRL_1		0x40a0
 #define	 PCIE_MISC_CTRL_1_VDM_QOS_EN	(1 << 5)
+#define	PCIE_MISC_VDM_QOS_MAP_HI	0x4164
+#define	PCIE_MISC_VDM_QOS_MAP_LO	0x4168
 #define	PCIE_MISC_AXI_INTF_CTRL		0x416c
 #define	 PCIE_MISC_AXI_MAX_REQUESTS_MASK 0x3f
 #define	 PCIE_MISC_AXI_MAX_REQUESTS_15	15
@@ -165,6 +173,7 @@
 
 #define	PCIE_EXTERNAL_INDEX		1	/* The one with a connector */
 #define	PCIE_LINK_RETRIES		2
+#define	PCIE_QOS_CLASSES		8	/* 4 bits for each */
 #define	PCIE_RETRY_PERST_MS		100
 #define	PCIE_MAX_PERST_MS		1000
 
@@ -656,6 +665,41 @@ bcm2712_pcie_setup_clkreq(struct bcm2712_pcie_softc *sc)
 }
 
 /*
+ * The device tree has a priority for the memory accesses of each traffic class
+ * of the RP1.  Its camera receiver loses data if these have to wait too long.
+ */
+static void
+bcm2712_pcie_setup_vdm_qos(struct bcm2712_pcie_softc *sc)
+{
+	uint8_t prio[PCIE_QOS_CLASSES];
+	uint32_t map;
+	int enable, i;
+
+	bcm2712_pcie_mod4(sc, PCIE_MISC_CTRL_1, PCIE_MISC_CTRL_1_VDM_QOS_EN,
+	    0);
+	enable = 1;
+	(void)bcm2712_pcie_tunable(sc, "vdm_qos", &enable);
+	if (enable == 0 || OF_getprop(ofw_bus_get_node(sc->dev),
+	    "brcm,vdm-qos-map", prio, sizeof(prio)) != sizeof(prio))
+		return;
+
+	map = 0;
+	for (i = 0; i < PCIE_QOS_CLASSES; i++)
+		map |= (uint32_t)(prio[i] & 0xf) << (i * 4);
+	/* The same with and without a request for a higher priority. */
+	bcm2712_pcie_wr4(sc, PCIE_MISC_VDM_QOS_MAP_LO, map);
+	bcm2712_pcie_wr4(sc, PCIE_MISC_VDM_QOS_MAP_HI, map);
+	bcm2712_pcie_wr4(sc, PCIE_RC_VDM_CTL1, 0);
+	bcm2712_pcie_mod4(sc, PCIE_RC_VDM_CTL0, 0, PCIE_RC_VDM_CTL0_ENABLED |
+	    PCIE_RC_VDM_CTL0_ANY_TAG | PCIE_RC_VDM_CTL0_ANY_VENDOR);
+	bcm2712_pcie_mod4(sc, PCIE_MISC_CTRL_1, 0,
+	    PCIE_MISC_CTRL_1_VDM_QOS_EN);
+	if (bootverbose)
+		device_printf(sc->dev, "priorities of memory accesses 0x%08x\n",
+		    map);
+}
+
+/*
  * Avoid inbound requests being starved by getting the lowest priority.
  */
 static void
@@ -676,8 +720,7 @@ bcm2712_pcie_setup_qos(struct bcm2712_pcie_softc *sc)
 		    PCIE_MISC_AXI_MAX_REQUESTS_MASK,
 		    PCIE_MISC_AXI_MAX_REQUESTS_15);
 
-	bcm2712_pcie_mod4(sc, PCIE_MISC_CTRL_1, PCIE_MISC_CTRL_1_VDM_QOS_EN,
-	    0);
+	bcm2712_pcie_setup_vdm_qos(sc);
 }
 
 static void
