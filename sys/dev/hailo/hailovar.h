@@ -38,6 +38,9 @@ struct hailo_softc {
 	u_int			interrupts;
 	u_int			lost_msi;
 	u_int			notifications;
+	u_int			fw_timeouts;
+	u_int			fw_errors;
+	u_int			reset_count;
 	u_int			opens;
 	uint32_t		note_seq;	/* Changes with every new one */
 	uint32_t		note_len;

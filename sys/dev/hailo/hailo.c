@@ -210,6 +210,8 @@ hailo_wait(struct hailo_softc *sc, uint32_t event, int ms, const char *what)
 		}
 	}
 	error = (sc->events & event) != 0 ? 0 : ETIMEDOUT;
+	if (error != 0 && event != HAILO_BOOT_INT_RESET)
+		sc->fw_timeouts++;
 	mtx_unlock(&sc->mtx);
 	if (error != 0 && hailo_may_print(sc))
 		device_printf(sc->dev, "%s: no answer after %d ms%s\n", what,
@@ -416,6 +418,7 @@ hailo_soft_reset(struct hailo_softc *sc)
 {
 	int i;
 
+	sc->reset_count++;
 	hailo_arm(sc, true);
 	bus_write_4(sc->fw, HAILO_FW_DOORBELL, HAILO_BELL_SOFT_RESET);
 	/*
@@ -434,6 +437,9 @@ hailo_soft_reset(struct hailo_softc *sc)
 		pause_sbt("hailorst", SBT_1MS, 0, 0);
 	}
 	device_printf(sc->dev, "the boot code does not start again\n");
+	mtx_lock(&sc->mtx);
+	sc->fw_timeouts++;
+	mtx_unlock(&sc->mtx);
 	return (ETIMEDOUT);
 }
 
@@ -591,6 +597,9 @@ hailo_control(struct hailo_softc *sc, uint32_t opcode, void *response,
 		return (error);
 	memcpy(&status, response, sizeof(status));
 	if (status.major != 0) {
+		mtx_lock(&sc->mtx);
+		sc->fw_errors++;
+		mtx_unlock(&sc->mtx);
 		if (hailo_may_print(sc))
 			device_printf(sc->dev, "request %u: firmware error "
 			    "%#x, %#x\n", opcode, le32toh(status.major),
@@ -892,6 +901,13 @@ hailo_add_sysctls(struct hailo_softc *sc)
 	    &sc->lost_msi, 0, "Events of the chip whose interrupt was lost");
 	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "notifications", CTLFLAG_RD,
 	    &sc->notifications, 0, "Notifications of the firmware");
+	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "fw_timeouts", CTLFLAG_RD,
+	    &sc->fw_timeouts, 0, "Firmware waits that timed out");
+	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "fw_errors", CTLFLAG_RD,
+	    &sc->fw_errors, 0,
+	    "Driver-initiated firmware requests that returned an error");
+	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "reset_count", CTLFLAG_RD,
+	    &sc->reset_count, 0, "Soft resets issued to the chip");
 	hailo_dma_sysctls(sc, top);
 }
 
