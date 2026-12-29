@@ -716,12 +716,10 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
 	struct nd_neighbor_advert *nd_na;
 	struct in6_addr daddr6, taddr6;
 	union nd_opts ndopts;
-	u_char linkhdr[LLE_MAX_LINKHDR];
 	char ip6bufs[INET6_ADDRSTRLEN], ip6bufd[INET6_ADDRSTRLEN];
 	char *lladdr;
-	size_t linkhdrsize;
 	int flags, is_override, is_router, is_solicited;
-	int lladdr_off, checklink;
+	int checklink;
 	u_int lladdr_pad, lladdrlen;
 	bool drop_router, flush_holdchain;
 
@@ -936,28 +934,29 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
 			|| (!is_override && (lladdr != NULL && !llchange)) /* (2b) */
 			|| lladdr == NULL) {			   /* (2c) */
 			/*
-			 * Update link-local address, if any.
+			 * Update link-layer address, if any.  Children may
+			 * have packets waiting for it.
 			 */
 			if (lladdr != NULL) {
-				linkhdrsize = sizeof(linkhdr);
-				if (lltable_calc_llheader(ifp, AF_INET6, lladdr,
-				    linkhdr, &linkhdrsize, &lladdr_off) != 0)
+				if (!nd6_try_set_entry_addr(ifp, ln, lladdr))
 					goto freeit;
-				if (lltable_try_set_entry_addr(ifp, ln, linkhdr,
-				    linkhdrsize, lladdr_off) == 0)
-					goto freeit;
+				flush_holdchain = true;
 				EVENTHANDLER_INVOKE(lle_event, ln,
 				    LLENTRY_RESOLVED);
 			}
 
 			/*
-			 * If solicited, make the state REACHABLE.
+			 * If solicited, make the state REACHABLE, unless we
+			 * still have no link-layer address to send to.
 			 * If not solicited and the link-layer address was
 			 * changed, make it STALE.
 			 */
-			if (is_solicited)
-				nd6_llinfo_setstate(ln, ND6_LLINFO_REACHABLE);
-			else {
+			if (is_solicited) {
+				if (ifp->if_addrlen == 0 ||
+				    (ln->la_flags & LLE_VALID) != 0)
+					nd6_llinfo_setstate(ln,
+					    ND6_LLINFO_REACHABLE);
+			} else {
 				if (lladdr != NULL && llchange)
 					nd6_llinfo_setstate(ln, ND6_LLINFO_STALE);
 			}
