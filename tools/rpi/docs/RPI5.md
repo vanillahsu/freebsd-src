@@ -408,7 +408,7 @@ service rpi5_wifi start
 | `hw.cywfm.bus_hs=1`(50 MHz) | 11.6 MB/s | 8.5 MB/s |
 | `hw.cywfm.poll_ms=1` | 14.0 MB/s | 13.1 MB/s |
 
-四項全開後,兩個方向各傳 4 GB 仿隨機資料,SHA-256 都正確,傳送平均 13.4 MB/s。`poll_ms=1` 閒置時約用掉單一核心的 3.5%。
+四項全開後,兩個方向各傳 4 GB 仿隨機資料,SHA-256 都正確,傳送平均 13.4 MB/s。`poll_ms=1` 閒置時約用掉單一核心的 3.5%。另有選用的閒置降頻輪詢 `hw.cywfm.poll_idle_ms`(預設 `0` 關閉,範圍 1–1000 ms;連續約 50 ms 無 TX/RX/事件/等待中控制命令時改睡 `poll_idle_ms`,有工作立刻切回 `poll_ms`,累計次數見 `hw.cywfm.poll_idle_sleeps`)。代價是對方回應超過約 50 ms 時,接收最多會再晚 `poll_idle_ms`。*此項僅通過 `RPI5`/`RPI5-NODEBUG` 編譯驗證,尚未在 Pi 5 實機測試。*
 
 2026-12-26 之後的映像已經開啟這四項。在其他系統上要固定使用,在 `/boot/loader.conf.local` 加上這四行。前三項只在載入模組時讀取,`poll_ms` 可以隨時用 `sysctl` 改:
 
@@ -419,7 +419,7 @@ hw.cywfm.bus_hs="1"
 hw.cywfm.poll_ms="1"
 ```
 
-- `ifconfig` 顯示的 `63M` 是驅動回報值的上限,不是實際連線速率。
+- `ifconfig` 顯示的 `63M` 是 FreeBSD `net80211` 舊式 7-bit `dot11rate` 的上限(最大 `127` = `63.5 Mbit/s`,且 `net80211` 目前沒有 kbit/s setter),不是實際連線速率。`hw.cywfm.link_rate` 已改為保留未截斷的 `WLC_GET_RATE` 韌體原始值(單位 500 kbit/s,例如 `866` 代表 433 Mbit/s)。*此項僅通過 `RPI5`/`RPI5-NODEBUG` 編譯驗證,尚未在 Pi 5 實機測試。*
 - 2.4 GHz(第 8 頻道,20 MHz 頻寬)用同樣四項設定,2026-12-26 測兩輪,每輪雙向各傳 3 次 100 MB,資料量都正確:第一輪平均接收 3.9、傳送 4.9 MB/s,約 8 分鐘後第二輪平均接收 5.5、傳送 5.8 MB/s。
 - 2.4 GHz 關掉藍牙共存(`btc_mode` 設為 0)沒有差別:平均接收 5.5、傳送 6.0 MB/s。
 - 同一天 5 GHz(第 44 頻道)兩輪接收平均都是 13.6 到 13.7 MB/s,傳送則不穩定,6 次在 6.1 到 10.7 MB/s 之間,比前一天的 13.1 MB/s 慢,兩輪各有 5 次和 3 次重傳逾時。原因未確定,也還沒用舊模組對照。
@@ -440,6 +440,8 @@ hw.cywfm.poll_ms="1"
 
 - 尚無法使用 WPA3。
 - 需要預設的 MMC 架構,不能搭配 `GENERIC-MMCCAM` 核心。
+
+WPA3-SAE、5 GHz TX 不穩定、join 逾時與上游差異的改善盤點見 [specs/wifi-cywfm-improvements.md](specs/wifi-cywfm-improvements.md)。
 
 ## 板載藍牙(`rpibt`)
 
@@ -740,6 +742,7 @@ sysctl dev.hailo.0
 | `temperature`、`temperature1` | 兩個溫度感測器 |
 | `load` | 寫入 1 重新載入韌體 |
 | `interrupts`、`lost_msi` | 中斷次數;`lost_msi` 不是 0 表示晶片有回應但 MSI 沒送到,是 PCIe 中斷的問題 |
+| `fw_timeouts`、`fw_errors`、`reset_count` | 韌體等待逾時次數、韌體回傳錯誤次數、對晶片發送軟重設的次數(2026-12-30 新增,僅編譯驗證) |
 | `notifications` | 韌體送出的通知數。驅動保留最後一則,給開啟 `/dev/hailo0` 的程式讀取 |
 | `channels` | 晶片上正在執行的 DMA 通道,每個位元代表一個;沒有模型在執行時應為 0 |
 | `transfers` | 程式啟動過的 DMA 傳輸數 |

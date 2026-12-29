@@ -7,12 +7,17 @@
 | 文件 | 涵蓋範圍 | 狀態 | 備註 |
 |---|---|---|---|
 | [graphics-vc6-v3d-iommu.md](graphics-vc6-v3d-iommu.md) | BCM2712 IOMMU、V3D 7.1 3D 加速、VC6 / HVS / HDMI KMS 顯示管線與 `bcm2712_hdmi_audio` 協作 | Draft（待審閱與拍板 ABI） | 工程量最大，前置基線 `v3d` 自我測試已於實機通過 |
+| [v3dv-vulkan.md](v3dv-vulkan.md) | 在 `v3d(4)` 上 bring up Mesa `v3dv`（Vulkan）：`SUBMIT_TFU` / `SUBMIT_CSD` / `SUBMIT_CPU`、`multi_sync`、cache flush 與 syncobj 缺口及 Phase 1–4 計畫 | Spec Complete；Phase 1 ABI/helper 編譯通過 | `v3d_drm.h`/`v3d_reg.h`/`v3d_sync.{h,c}` 擴充已通過 `RPI5`/`RPI5-NODEBUG` `rc=0` 零警告，尚未接線 `v3d.c` |
 | [rp1-i2s.md](rp1-i2s.md) | RP1 `snps,designware-i2s` 與 FreeBSD `sound(4)` 整合、時脈樹、DMA/polling 路徑、pinmux 與 DT overlay | 播放已實作，QEMU 驗證，待實機 | 風險低、獨立性高，可與主線驗證並行推進 |
 | [rp1-pio.md](rp1-pio.md) | RP1 `raspberrypi,rp1-pio` 韌體 mailbox IPC、`/dev/pio*` ioctl 介面與核心消費者 | Draft（待審閱） | 依賴官方 DT/overlay 與實機驗證 |
 | [bhyve-vgicv2.md](bhyve-vgicv2.md) | FreeBSD arm64 `vmm` / `bhyve` 新增 `vgic_v2.c` 後端以支援 Pi 5（GIC-400） | 已實作，實機測試通過 | 可先於 QEMU 開發驗證，須評估 upstream vs out-of-tree 策略 |
 | [ab-update.md](ab-update.md) | 整套系統的 A/B 線上更新:分割區、`tryboot`、試用與退回,參考 Nerves | `tryboot` 已在實機證實，更新、試用、退回在虛擬機與實機成功 | 板子上測 `config.user.txt` 的 `include` 與關機途中當住 |
 | [rpi-hevc-dec.md](rpi-hevc-dec.md) | BCM2712 4K60 HEVC 硬體解碼器（`brcm,bcm2712-hevc-dec`）：原生 `/dev/hevc0` ioctl、獨立 `bcm2712_iommu.ko` 與 `hevctest` smoke test | 基礎已實作，編譯驗證通過，待實機 | `RPI5`/`RPI5-NODEBUG` `rc=0`（`bcm2712_iommu.ko` + `rpi_hevc.ko`），`hevctest` 交叉編譯零警告；預設 `enable=0`，待實機驗證 |
-| [secondary-gaps-triage.md](secondary-gaps-triage.md) | 次要缺口分流（`pispbe`/額外相機、`rp1-dsi`、USB-C `dwc3` gadget、CM5 eMMC HS200、藍牙音訊）與未驗證驅動清單 | Triage Complete | 建議先完成既有驅動實機驗證，暫不開新 spec |
+| [pisp-be.md](pisp-be.md) | BCM2712 PiSP BE ISP（`raspberrypi,pispbe`）：共用 `iommu2`、原生 `/dev/pisp0` ioctl、`bcm2835_firmware` clock ID `7`、`rp1_csi` 與 `v3d_dmabuf` 零複製整合及 Phase 0–3 計畫 | Draft（Phase 0 DTB 核對完成，待實作） | 預設 `hw.rpi_pisp.enable=0`；與 `hevc_dec` 共用 `iommu2`（`0x1000005100`） |
+| [rp1-dsi.md](rp1-dsi.md) | RP1 MIPI DSI 顯示面板（`raspberrypi,rp1dsi`）：`MIPICFG` 互斥契約、`rp1_clk` MIPI 時脈缺口、面板／背光／觸控 I2C 與 `rpi_kms` 整合及 Phase 0–3 計畫 | Draft（待審閱與實體 DSI 面板） | CAM/DISP 0/1 與 `rp1_csi` 互斥；`RP1_PLL_VIDEO*` / `DSI_BYTECLOCK` 尚未實作 |
+| [hailo-enhancements.md](hailo-enhancements.md) | Hailo-8（`hailo`）後續強化規格：錯誤計數 sysctl、DMA 時間戳記、連續記憶體池、`v3d_dmabuf` 零複製與實機驗證計畫 | Draft（`fw_timeouts`/`fw_errors`/`reset_count` 已實作） | 維持 root-only 與單一 DMA 擁有者安全模型 |
+| [wifi-cywfm-improvements.md](wifi-cywfm-improvements.md) | `cywfm` Wi-Fi 驅動唯讀盤點與改善建議：WPA3-SAE 就緒狀態、5 GHz TX 波動瓶頸、Join 認證逾時 knobs、IPv6 `radix6` 與 `MMCCAM` 狀態 | Audit Complete（待實機實驗與後續改進） | 唯讀盤點原始碼與既有問題；含下一步 sysctl 實機診斷建議 |
+| [secondary-gaps-triage.md](secondary-gaps-triage.md) | 次要缺口分流（額外相機、USB-C `dwc3` gadget、CM5 eMMC HS200、藍牙音訊）與未驗證驅動清單 | Triage Complete | `pispbe` 與 `rp1-dsi` 已獨立開立規格；其餘建議先完成既有驅動實機驗證 |
 
 ## 依賴關係與建議路線圖
 
@@ -24,17 +29,22 @@ flowchart TD
     I2S["rp1-i2s.md\n(RP1 I2S / sound(4))"]
     PIO["rp1-pio.md\n(RP1 PIO mailbox)"]
     VGIC["bhyve-vgicv2.md\n(arm64 vGICv2)"]
-    DSI["rp1-dsi 面板\n(暫緩)"]
-    CAM["pispbe / IMX708 / IMX477\n(暫緩)"]
+    DSI["rp1-dsi.md\n(RP1 MIPI DSI)"]
+    PISP["pisp-be.md\n(PiSP BE ISP)"]
+    WIFI["wifi-cywfm-improvements.md\n(cywfm Wi-Fi 盤點)"]
+    HEVC["rpi-hevc-dec.md\n(HEVC 解碼 Phase 1/2 骨架)"]
+    CAM["額外相機 IMX708 / IMX477\n(暫緩)"]
     HS200["CM5 eMMC HS200\n(暫緩)"]
-    OTHER["rpi-hevc-dec / USB-C gadget / BT 音訊\n(暫緩或非板級)"]
+    OTHER["USB-C gadget / BT 音訊\n(暫緩或非板級)"]
 
     G0 --> G1
     G1 -. "顯示 ABI 拍板後" .-> DSI
+    V0 -. "imx219 驗證後" .-> PISP
     V0 -. "imx219 驗證後" .-> CAM
     V0 -. "SD UHS-I 驗證後" .-> HS200
     V0 --> I2S
     V0 --> PIO
+    V0 --> WIFI
 ```
 
 ## 建議執行順序
