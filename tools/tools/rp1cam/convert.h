@@ -89,6 +89,8 @@ void	bayer_white_balance(const struct bayer_stats *st, double *red,
 	    double *blue);
 int	bayer_to_rgb(const struct bayer_image *img,
 	    const struct bayer_params *par, uint8_t *rgb);
+int	bayer_to_xrgb(const struct bayer_image *img,
+	    const struct bayer_params *par, uint32_t *xrgb);
 int	exposure_adjust(const struct bayer_stats *st, unsigned int black,
 	    double target, const struct exposure_limits *lim,
 	    struct exposure *exp);

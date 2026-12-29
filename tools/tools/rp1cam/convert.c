@@ -172,16 +172,10 @@ make_table(uint8_t *table, const struct bayer_params *par, double gain)
 	}
 }
 
-/*
- * Make one pixel of each cell, that is half the width and height, with three
- * bytes per pixel.
- */
-int
-bayer_to_rgb(const struct bayer_image *img, const struct bayer_params *par,
-    uint8_t *rgb)
+static int
+make_tables(uint8_t table[3][BAYER_MAX + 1], const struct bayer_image *img,
+    const struct bayer_params *par)
 {
-	static uint8_t table[3][BAYER_MAX + 1];
-	unsigned int v[3], x, y;
 	double low;
 
 	if (bayer_check(img) != 0 || par->black >= BAYER_MAX ||
@@ -193,13 +187,49 @@ bayer_to_rgb(const struct bayer_image *img, const struct bayer_params *par,
 	make_table(table[0], par, par->red / low);
 	make_table(table[1], par, 1 / low);
 	make_table(table[2], par, par->blue / low);
+	return (0);
+}
 
+/*
+ * Make one pixel of each cell, that is half the width and height, with three
+ * bytes per pixel.
+ */
+int
+bayer_to_rgb(const struct bayer_image *img, const struct bayer_params *par,
+    uint8_t *rgb)
+{
+	static uint8_t table[3][BAYER_MAX + 1];
+	unsigned int v[3], x, y;
+
+	if (make_tables(table, img, par) != 0)
+		return (-1);
 	for (y = 0; y < img->height; y += 2) {
 		for (x = 0; x < img->width; x += 2) {
 			get_cell(img, x, y, v);
 			*rgb++ = table[0][v[0]];
 			*rgb++ = table[1][v[1]];
 			*rgb++ = table[2][v[2]];
+		}
+	}
+	return (0);
+}
+
+/* The same with 32 bits per pixel: 0xffrrggbb. */
+int
+bayer_to_xrgb(const struct bayer_image *img, const struct bayer_params *par,
+    uint32_t *xrgb)
+{
+	static uint8_t table[3][BAYER_MAX + 1];
+	unsigned int v[3], x, y;
+
+	if (make_tables(table, img, par) != 0)
+		return (-1);
+	for (y = 0; y < img->height; y += 2) {
+		for (x = 0; x < img->width; x += 2) {
+			get_cell(img, x, y, v);
+			*xrgb++ = 0xff000000U |
+			    (uint32_t)table[0][v[0]] << 16 |
+			    (uint32_t)table[1][v[1]] << 8 | table[2][v[2]];
 		}
 	}
 	return (0);

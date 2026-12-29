@@ -13,6 +13,8 @@ if [ -w /dev/dri/renderD128 ]; then
 else
 	export WLR_RENDERER=pixman
 fi
+# The menu with the camera, unless the user has an own one.
+export XDG_CONFIG_DIRS="/usr/local/share/rpi5-desktop/xdg:${XDG_CONFIG_DIRS:-/usr/local/etc/xdg:/etc/xdg}"
 # A terminal to begin with, until the user has an own configuration.
 set --
 [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/labwc/autostart" ] ||

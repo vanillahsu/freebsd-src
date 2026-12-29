@@ -1,0 +1,5 @@
+#!/bin/sh
+# The live picture of the camera, from the menu of the desktop.  There is no
+# terminal then, so a reason why it does not start goes to a bar on the screen.
+log=$(/usr/local/bin/rp1view -a "$@" 2>&1 > /dev/null) && exit 0
+labnag -m "Camera: $(echo "$log" | tail -1)"

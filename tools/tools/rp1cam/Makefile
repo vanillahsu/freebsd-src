@@ -1,9 +1,11 @@
 PROG=	rp1cam
-SRCS=	rp1cam.c convert.c
+SRCS=	rp1cam.c camera.c convert.c
 BINDIR?=/usr/local/bin
 MAN=
 
 LIBADD=	m
+
+# rp1view needs Wayland: tools/rpi/rpi5-desktop/build-rp1view.sh makes it.
 
 # Test of the conversion, needs no camera.
 CLEANFILES+=	convert_test

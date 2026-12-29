@@ -179,13 +179,16 @@ test_exact(unsigned int bits, unsigned int stride)
 {
 	struct bayer_params par = { 0, 1, 1, 1 };
 	struct bayer_image img;
-	uint8_t *buf, *rgb;
+	uint32_t *xrgb;
+	uint8_t *buf, *p, *rgb;
 	unsigned int bad, i, v[3], want, x, y;
 	char what[80];
 
 	buf = make_frame(&img, 64, 32, bits, stride, ramp_scene);
 	rgb = malloc(32 * 16 * 3);
+	xrgb = malloc(32 * 16 * 4);
 	bad = bayer_to_rgb(&img, &par, rgb) != 0;
+	bad += bayer_to_xrgb(&img, &par, xrgb) != 0;
 	for (y = 0; y < 16; y++) {
 		for (x = 0; x < 32; x++) {
 			ramp_scene(x, y, v);
@@ -195,6 +198,10 @@ test_exact(unsigned int bits, unsigned int stride)
 				if (rgb[(y * 32 + x) * 3 + i] != want)
 					bad++;
 			}
+			p = &rgb[(y * 32 + x) * 3];
+			if (xrgb[y * 32 + x] != (0xff000000U |
+			    (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2]))
+				bad++;
 		}
 	}
 	snprintf(what, sizeof(what), "each pixel, %u bits, red at %u,%u",
@@ -202,6 +209,7 @@ test_exact(unsigned int bits, unsigned int stride)
 	check(bad == 0, what);
 	free(buf);
 	free(rgb);
+	free(xrgb);
 }
 
 static void

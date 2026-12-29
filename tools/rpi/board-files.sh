@@ -41,16 +41,26 @@ tool() {
 desktop_files() {
 	d=$HERE/rpi5-desktop s=usr/local/share/rpi5-desktop
 	for f in etc/rc.d/rpi5_desktop sbin/rpi5-desktop \
-	    libexec/rpi5-desktop-greeter libexec/rpi5-desktop-session; do
+	    libexec/rpi5-desktop-greeter libexec/rpi5-desktop-session \
+	    libexec/rpi5-camera; do
 		cp "$d/${f##*/}" "$dest/usr/local/$f"
 		put usr/local/$f 0555
 	done
-	for f in $s $s/greeter $s/sessions; do dir $f 0755; done
+	for f in $s $s/greeter $s/sessions $s/xdg $s/xdg/labwc; do
+		dir $f 0755
+	done
+	cp "$d/menu.xml" "$dest/$s/xdg/labwc/"
 	cp "$d/rpi5-labwc.desktop" "$dest/$s/sessions/"
 	cp "$d/greeter/rc.xml" "$d/greeter/menu.xml" "$dest/$s/greeter/"
-	for f in sessions/rpi5-labwc.desktop greeter/rc.xml greeter/menu.xml; do
+	for f in sessions/rpi5-labwc.desktop greeter/rc.xml greeter/menu.xml \
+	    xdg/labwc/menu.xml; do
 		put $s/$f 0444
 	done
+	echo "building rp1view"
+	sh "$d/build-rp1view.sh" "$pkgs" "$work/view" >> "$log" 2>&1 ||
+	    die "building rp1view failed, see $log"
+	cp "$work/view/rp1view" "$dest/usr/local/bin/"
+	put usr/local/bin/rp1view 0555
 }
 
 # Everything that the image has in addition to FreeBSD, except settings
