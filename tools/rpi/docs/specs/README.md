@@ -11,7 +11,8 @@
 | [rp1-pio.md](rp1-pio.md) | RP1 `raspberrypi,rp1-pio` 韌體 mailbox IPC、`/dev/pio*` ioctl 介面與核心消費者 | Draft（待審閱） | 依賴官方 DT/overlay 與實機驗證 |
 | [bhyve-vgicv2.md](bhyve-vgicv2.md) | FreeBSD arm64 `vmm` / `bhyve` 新增 `vgic_v2.c` 後端以支援 Pi 5（GIC-400） | 已實作，實機測試通過 | 可先於 QEMU 開發驗證，須評估 upstream vs out-of-tree 策略 |
 | [ab-update.md](ab-update.md) | 整套系統的 A/B 線上更新:分割區、`tryboot`、試用與退回,參考 Nerves | `tryboot` 已在實機證實，更新、試用、退回在虛擬機與實機成功 | 板子上測 `config.user.txt` 的 `include` 與關機途中當住 |
-| [secondary-gaps-triage.md](secondary-gaps-triage.md) | 次要缺口分流（`rpi-hevc-dec`、`pispbe`/額外相機、`rp1-dsi`、USB-C `dwc3` gadget、CM5 eMMC HS200、藍牙音訊）與未驗證驅動清單 | Triage Complete | 建議先完成既有驅動實機驗證，暫不開新 spec |
+| [rpi-hevc-dec.md](rpi-hevc-dec.md) | BCM2712 4K60 HEVC 硬體解碼器（`brcm,bcm2712-hevc-dec`）：原生 `/dev/hevc0` ioctl、獨立 `bcm2712_iommu.ko` 與 `hevctest` smoke test | 基礎已實作，編譯驗證通過，待實機 | `RPI5`/`RPI5-NODEBUG` `rc=0`（`bcm2712_iommu.ko` + `rpi_hevc.ko`），`hevctest` 交叉編譯零警告；預設 `enable=0`，待實機驗證 |
+| [secondary-gaps-triage.md](secondary-gaps-triage.md) | 次要缺口分流（`pispbe`/額外相機、`rp1-dsi`、USB-C `dwc3` gadget、CM5 eMMC HS200、藍牙音訊）與未驗證驅動清單 | Triage Complete | 建議先完成既有驅動實機驗證，暫不開新 spec |
 
 ## 依賴關係與建議路線圖
 

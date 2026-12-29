@@ -204,3 +204,4 @@ DEFINE_CLASS_1(bcm2835_firmware, bcm2835_firmware_driver,
 EARLY_DRIVER_MODULE(bcm2835_firmware, simplebus, bcm2835_firmware_driver, 0, 0,
     BUS_PASS_BUS + BUS_PASS_ORDER_LATE);
 MODULE_DEPEND(bcm2835_firmware, mbox, 1, 1, 1);
+MODULE_VERSION(bcm2835_firmware, 1);

@@ -258,6 +258,8 @@ disabled) info GPU "loaded, but not powered up" ;;
 *) fail GPU "$u, see dmesg | grep v3d" ;;
 esac
 opt "Virtual GIC v2" "Virtual GIC v2" "only with vmm loaded, for bhyve"
+opt "HEVC decoder" "BCM2712 HEVC decoder" "off by default, see hw.rpi_hevc.enable"
+opt "BCM2712 IOMMU" "BCM2712 IOMMU" "off by default, see hw.bcm2712_iommu.enable"
 
 echo "== Messages that point to a problem"
 # Without the always-on GPIOs there is no activity LED.
@@ -352,7 +354,7 @@ section() { printf '\n===== %s =====\n' "$1"; }
 	    dev.rp1_adc dev.cpufreq dev.bcm2835_firmware 2>/dev/null
 	section "HDMI audio, camera, GPU"
 	cat /dev/sndstat 2>/dev/null
-	sysctl dev.bcm2712_hdmi_audio dev.rp1_csi dev.v3d 2>/dev/null
+	sysctl dev.bcm2712_hdmi_audio dev.rp1_csi dev.v3d dev.rpi_hevc dev.bcm2712_iommu 2>/dev/null
 	section interrupts;	vmstat -ia
 	section pciconf;	pciconf -lvbce
 	section "PCIe links";	grep -E 'link_(speed|width)' "$tmp/dev"

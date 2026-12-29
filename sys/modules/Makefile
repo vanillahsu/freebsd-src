@@ -423,6 +423,8 @@ SUBDIR=	\
 	uinput \
 	unionfs \
 	${_usb} \
+	${_bcm2712_iommu} \
+	${_rpi_hevc} \
 	${_v3d} \
 	${_vesa} \
 	${_vf_i2c} \
@@ -709,7 +711,9 @@ _mpi3mr=mpi3mr
 _genet=		genet
 _hailo=		hailo
 .if !empty(OPT_FDT)
+_bcm2712_iommu=	bcm2712_iommu
 _cywfm=		cywfm
+_rpi_hevc=	rpi_hevc
 _rpi_kms=	rpi_kms
 _v3d=		v3d
 .endif
