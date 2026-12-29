@@ -587,6 +587,9 @@ struct v4l2_frmivalenum {
 #define V4L2_PIX_FMT_SGBRG16	v4l2_fourcc('G', 'B', '1', '6')
 #define V4L2_PIX_FMT_SRGGB16	v4l2_fourcc('R', 'G', '1', '6')
 #define V4L2_PIX_FMT_SGRBG16	v4l2_fourcc('G', 'R', '1', '6')
+#define V4L2_PIX_FMT_SBGGR10P	v4l2_fourcc('p', 'B', 'A', 'A')
+#define V4L2_PIX_FMT_SGBRG10P	v4l2_fourcc('p', 'G', 'A', 'A')
+#define V4L2_PIX_FMT_SGRBG10P	v4l2_fourcc('p', 'g', 'A', 'A')
 #define V4L2_PIX_FMT_SRGGB10P	v4l2_fourcc('p', 'R', 'A', 'A')
 
 /* Depth format */

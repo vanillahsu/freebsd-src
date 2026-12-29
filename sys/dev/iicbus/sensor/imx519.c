@@ -43,6 +43,7 @@
 #include <sys/lock.h>
 #include <sys/module.h>
 #include <sys/sx.h>
+#include <sys/sysctl.h>
 #include <sys/videoio.h>
 
 #include <dev/clk/clk.h>
@@ -63,6 +64,9 @@
 #define	IMX519_CHIP_ID		(IMX519_W | 0x0016)
 #define	 IMX519_CHIP_ID_VAL	0x0519
 #define	IMX519_STREAM		0x0100
+#define	IMX519_ORIENTATION	0x0101
+#define	 IMX519_ORIENTATION_H	0x01	/* Mirror */
+#define	 IMX519_ORIENTATION_V	0x02
 #define	IMX519_FAST_STANDBY	0x0106
 #define	IMX519_CSI_MODE		0x0111
 #define	 IMX519_CSI_MODE_DPHY	2
@@ -119,6 +123,7 @@
  * each.  It has to end some lines before the frame does.
  */
 #define	IMX519_LPF_MIN		2184
+#define	IMX519_LINES		3496	/* Of the pixel array */
 #define	IMX519_EXPOSURE_MAX	(IMX519_LPF_MIN - 32)
 
 #define	IMX519_GAIN_SCALE	4
@@ -189,6 +194,8 @@ static const struct imx519_mode {
 	 * Near the center of the sensor.  Only a start at a multiple of 16
 	 * lines, and as many lines as needed, gave a clean picture: others
 	 * had stripes in the blue pixels, or wrong colors in the last lines.
+	 * With a vertical flip that counts from the last line of the sensor,
+	 * see imx519_write_mode().
 	 */
 	{ 1920, 1080, 408, 4247, 672, 2831, 6027, 2360 },
 	/* All of it. */
@@ -214,7 +221,18 @@ static const struct imx519_ctrl {
 	/* Off, solid colour, colour bars, grey bars, noise. */
 	{ V4L2_CID_PRIVATE_BASE, IMX519_TEST_PATTERN,
 	    "Test pattern", 0, 4, 0 },
+	/* Both are in the same register. */
+	{ V4L2_CID_HFLIP, IMX519_ORIENTATION,
+	    "Horizontal flip", 0, 1, 0 },
+	{ V4L2_CID_VFLIP, IMX519_ORIENTATION,
+	    "Vertical flip", 0, 1, 0 },
 };
+
+static SYSCTL_NODE(_hw, OID_AUTO, imx519, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "IMX519 image sensor");
+static int imx519_rotation = 0;
+SYSCTL_INT(_hw_imx519, OID_AUTO, rotation, CTLFLAG_RDTUN, &imx519_rotation, 0,
+    "Rotation of the picture after boot, 0 or 180 degrees");
 
 struct imx519_softc {
 	device_t	dev;
@@ -313,6 +331,25 @@ imx519_power_off(struct imx519_softc *sc)
 		(void)regulator_disable(sc->supply);
 }
 
+/* The value for the register. */
+static u_int
+imx519_orientation(struct imx519_softc *sc)
+{
+	u_int flips, i;
+
+	sx_assert(&sc->lock, SA_LOCKED);
+	flips = 0;
+	for (i = 0; i < nitems(imx519_ctrls); i++) {
+		if (sc->ctrl[i] == 0)
+			continue;
+		if (imx519_ctrls[i].id == V4L2_CID_HFLIP)
+			flips |= IMX519_ORIENTATION_H;
+		else if (imx519_ctrls[i].id == V4L2_CID_VFLIP)
+			flips |= IMX519_ORIENTATION_V;
+	}
+	return (flips);
+}
+
 /*
  * Interface for the receiver.
  */
@@ -383,13 +420,28 @@ out:
 static int
 imx519_get_mode(device_t dev, u_int index, struct camsensor_mode *mode)
 {
+	/*
+	 * The sensor starts at the other end of the lines, or with the last
+	 * line, so that the frame begins with a pixel of another color.
+	 */
+	static const uint32_t formats[] = {
+		[0] = V4L2_PIX_FMT_SRGGB10P,
+		[IMX519_ORIENTATION_H] = V4L2_PIX_FMT_SGRBG10P,
+		[IMX519_ORIENTATION_V] = V4L2_PIX_FMT_SGBRG10P,
+		[IMX519_ORIENTATION_H | IMX519_ORIENTATION_V] =
+		    V4L2_PIX_FMT_SBGGR10P,
+	};
+	struct imx519_softc *sc;
 	const struct imx519_mode *m;
 
+	sc = device_get_softc(dev);
 	if (index >= nitems(imx519_modes))
 		return (EINVAL);
 	m = &imx519_modes[index];
 	memset(mode, 0, sizeof(*mode));
-	mode->pixelformat = V4L2_PIX_FMT_SRGGB10P;
+	sx_slock(&sc->lock);
+	mode->pixelformat = formats[imx519_orientation(sc)];
+	sx_sunlock(&sc->lock);
 	mode->width = m->width;
 	mode->height = m->height;
 	mode->bits = IMX519_BITS;
@@ -404,13 +456,20 @@ imx519_get_mode(device_t dev, u_int index, struct camsensor_mode *mode)
 static int
 imx519_write_mode(struct imx519_softc *sc, const struct imx519_mode *m)
 {
+	/*
+	 * A vertical flip reads from y_end to y_start.  Mirror the part of the
+	 * sensor too, to keep the distance of the first line from the edge.
+	 */
+	const bool vflip = (imx519_orientation(sc) & IMX519_ORIENTATION_V) != 0;
 	const struct imx519_reg regs[] = {
 		{ IMX519_FRAME_LENGTH,	m->lpf },
 		{ IMX519_LINE_LENGTH,	m->ppl },
 		{ IMX519_X_START,	m->x_start },
 		{ IMX519_X_END,		m->x_end },
-		{ IMX519_Y_START,	m->y_start },
-		{ IMX519_Y_END,		m->y_end },
+		{ IMX519_Y_START,	vflip ?
+		    IMX519_LINES - 1 - m->y_end : m->y_start },
+		{ IMX519_Y_END,		vflip ?
+		    IMX519_LINES - 1 - m->y_start : m->y_end },
 		{ IMX519_BINNING_MODE,	1 },
 		{ IMX519_BINNING_TYPE,	0x22 },
 		/* As in Linux, the standard does not define this value. */
@@ -429,6 +488,8 @@ imx519_write_ctrl(struct imx519_softc *sc, u_int i, int32_t value)
 {
 	if (imx519_ctrls[i].reg == IMX519_GAIN)
 		value *= IMX519_GAIN_SCALE;
+	else if (imx519_ctrls[i].reg == IMX519_ORIENTATION)
+		value = imx519_orientation(sc);
 	return (imx519_write(sc, imx519_ctrls[i].reg, value));
 }
 
@@ -501,20 +562,30 @@ imx519_find_ctrl(uint32_t id)
 static int
 imx519_query_control(device_t dev, struct video_control_desc *desc)
 {
+	struct imx519_softc *sc;
 	const struct imx519_ctrl *c;
 	int i;
 
+	sc = device_get_softc(dev);
 	i = imx519_find_ctrl(desc->id);
 	if (i < 0)
 		return (EINVAL);
 	c = &imx519_ctrls[i];
-	desc->type = V4L2_CTRL_TYPE_INTEGER;
+	desc->type = c->reg == IMX519_ORIENTATION ? V4L2_CTRL_TYPE_BOOLEAN :
+	    V4L2_CTRL_TYPE_INTEGER;
 	strlcpy(desc->name, c->name, sizeof(desc->name));
 	desc->minimum = c->min;
 	desc->maximum = c->max;
 	desc->step = 1;
 	desc->default_value = c->def;
 	desc->flags = 0;
+	if (c->reg == IMX519_ORIENTATION) {
+		/* It changes the format, see imx519_get_mode(). */
+		sx_slock(&sc->lock);
+		if (sc->streaming)
+			desc->flags = V4L2_CTRL_FLAG_GRABBED;
+		sx_sunlock(&sc->lock);
+	}
 	return (0);
 }
 
@@ -550,8 +621,12 @@ imx519_set_control(device_t dev, const struct video_control *control)
 
 	error = 0;
 	sx_xlock(&sc->lock);
-	if (sc->streaming)
-		error = imx519_write_ctrl(sc, i, control->value);
+	if (sc->streaming) {
+		if (imx519_ctrls[i].reg == IMX519_ORIENTATION)
+			error = EBUSY;
+		else
+			error = imx519_write_ctrl(sc, i, control->value);
+	}
 	if (error == 0)
 		sc->ctrl[i] = control->value;
 	sx_xunlock(&sc->lock);
@@ -584,6 +659,13 @@ imx519_attach(device_t dev)
 	sx_init(&sc->lock, device_get_nameunit(dev));
 	for (i = 0; i < nitems(imx519_ctrls); i++)
 		sc->ctrl[i] = imx519_ctrls[i].def;
+	if (imx519_rotation == 180) {
+		for (i = 0; i < nitems(imx519_ctrls); i++) {
+			if (imx519_ctrls[i].reg == IMX519_ORIENTATION)
+				sc->ctrl[i] = 1;
+		}
+	} else if (imx519_rotation != 0)
+		device_printf(dev, "hw.imx519.rotation is neither 0 nor 180\n");
 
 	/*
 	 * The regulator may attach later, so the hardware is not touched before

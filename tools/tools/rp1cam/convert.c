@@ -85,12 +85,16 @@ get_cell(const struct bayer_image *img, unsigned int x, unsigned int y,
     unsigned int v[3])
 {
 	const uint8_t *line;
-	unsigned int g1, g2;
+	unsigned int p[2][2], rx, ry;
 
 	line = img->data + (size_t)y * img->stride;
-	get_pair(line, img->bits, x, &v[0], &g1);
-	get_pair(line + img->stride, img->bits, x, &g2, &v[2]);
-	v[1] = (g1 + g2 + 1) / 2;
+	get_pair(line, img->bits, x, &p[0][0], &p[0][1]);
+	get_pair(line + img->stride, img->bits, x, &p[1][0], &p[1][1]);
+	rx = img->red_x;
+	ry = img->red_y;
+	v[0] = p[ry][rx];
+	v[1] = (p[ry][!rx] + p[!ry][rx] + 1) / 2;
+	v[2] = p[!ry][!rx];
 }
 
 /* Returns 0 if the description of the image makes sense. */
@@ -103,6 +107,8 @@ bayer_check(const struct bayer_image *img)
 		return (-1);
 	if (img->width == 0 || img->height == 0 || img->width % 4 != 0 ||
 	    img->height % 2 != 0)
+		return (-1);
+	if (img->red_x > 1 || img->red_y > 1)
 		return (-1);
 	need = (uint64_t)img->width * img->bits / 8;
 	return (img->stride >= need ? 0 : -1);

@@ -76,10 +76,9 @@ static void
 usage(void)
 {
 	fprintf(stderr, "usage: rp1cam [-alqr] [-B black] [-b bits] [-d device] "
-	    "[-e lines] [-f focus]\n"
-	    "              [-G gamma] [-g gain] [-n frames] [-o file] "
-	    "[-s widthxheight]\n"
-	    "              [-t pattern] [-w red,blue]\n");
+	    "[-e lines] [-F flip]\n"
+	    "              [-f focus] [-G gamma] [-g gain] [-n frames] [-o file]\n"
+	    "              [-s widthxheight] [-t pattern] [-w red,blue]\n");
 	exit(1);
 }
 
@@ -181,27 +180,52 @@ list_modes(int fd)
 	}
 }
 
+/* A flip changes the order of the colours, each has its own format. */
+static const struct {
+	unsigned int	bits;
+	uint32_t	pixelformat;
+	unsigned int	red_x;
+	unsigned int	red_y;
+} orders[] = {
+	{ 8,	V4L2_PIX_FMT_SRGGB8,	0, 0 },
+	{ 8,	V4L2_PIX_FMT_SGRBG8,	1, 0 },
+	{ 8,	V4L2_PIX_FMT_SGBRG8,	0, 1 },
+	{ 8,	V4L2_PIX_FMT_SBGGR8,	1, 1 },
+	{ 10,	V4L2_PIX_FMT_SRGGB10P,	0, 0 },
+	{ 10,	V4L2_PIX_FMT_SGRBG10P,	1, 0 },
+	{ 10,	V4L2_PIX_FMT_SGBRG10P,	0, 1 },
+	{ 10,	V4L2_PIX_FMT_SBGGR10P,	1, 1 },
+};
+
 /* Returns whether the camera has it. */
 static bool
 try_format(int fd, unsigned int width, unsigned int height, unsigned int bits,
     struct bayer_image *img, size_t *size)
 {
 	struct v4l2_format fmt;
-	uint32_t pixelformat;
+	unsigned int i;
 
-	pixelformat = bits == 8 ? V4L2_PIX_FMT_SRGGB8 : V4L2_PIX_FMT_SRGGB10P;
-	memset(&fmt, 0, sizeof(fmt));
-	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	fmt.fmt.pix.width = width;
-	fmt.fmt.pix.height = height;
-	fmt.fmt.pix.pixelformat = pixelformat;
-	fmt.fmt.pix.field = V4L2_FIELD_NONE;
-	if (xioctl(fd, VIDIOC_S_FMT, &fmt) != 0)
-		err(1, "cannot set the format");
-	if (fmt.fmt.pix.pixelformat != pixelformat ||
-	    fmt.fmt.pix.width != width || fmt.fmt.pix.height != height)
+	/* The driver takes another format if it does not have this one. */
+	for (i = 0; i < nitems(orders); i++) {
+		if (orders[i].bits != bits)
+			continue;
+		memset(&fmt, 0, sizeof(fmt));
+		fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		fmt.fmt.pix.width = width;
+		fmt.fmt.pix.height = height;
+		fmt.fmt.pix.pixelformat = orders[i].pixelformat;
+		fmt.fmt.pix.field = V4L2_FIELD_NONE;
+		if (xioctl(fd, VIDIOC_S_FMT, &fmt) != 0)
+			err(1, "cannot set the format");
+		if (fmt.fmt.pix.pixelformat == orders[i].pixelformat &&
+		    fmt.fmt.pix.width == width && fmt.fmt.pix.height == height)
+			break;
+	}
+	if (i == nitems(orders))
 		return (false);
 
+	img->red_x = orders[i].red_x;
+	img->red_y = orders[i].red_y;
 	img->width = width;
 	img->height = height;
 	img->bits = bits;
@@ -224,6 +248,19 @@ set_format(int fd, unsigned int width, unsigned int height, unsigned int bits,
 	} else if (!try_format(fd, width, height, 8, img, size) &&
 	    !try_format(fd, width, height, 10, img, size))
 		errx(1, "%ux%u is not supported, see -l", width, height);
+}
+
+static void
+set_flip(int fd, const char *arg)
+{
+	int h, v;
+
+	h = strcmp(arg, "h") == 0 || strcmp(arg, "hv") == 0;
+	v = strcmp(arg, "v") == 0 || strcmp(arg, "hv") == 0;
+	if (!h && !v && strcmp(arg, "none") != 0)
+		errx(1, "%s: not one of none, h, v or hv", arg);
+	set_control(fd, V4L2_CID_HFLIP, "the horizontal flip", h);
+	set_control(fd, V4L2_CID_VFLIP, "the vertical flip", v);
 }
 
 static void
@@ -428,7 +465,7 @@ main(int argc, char **argv)
 	struct bayer_stats st;
 	struct v4l2_capability cap;
 	FILE *out;
-	const char *outname;
+	const char *flip, *outname;
 	uint8_t *copy, *rgb;
 	char *end;
 	size_t rgb_size, size;
@@ -442,13 +479,13 @@ main(int argc, char **argv)
 	exposure = focus = gain = -1;
 	pattern = 0;
 	frames = 1;
-	outname = NULL;
+	flip = outname = NULL;
 	auto_wb = true;
 	auto_focus = list = raw = false;
 	par.black = DEF_BLACK;
 	par.red = par.blue = 1;
 	par.gamma = DEF_GAMMA;
-	while ((ch = getopt(argc, argv, "aB:b:d:e:f:G:g:ln:o:qrs:t:w:")) != -1) {
+	while ((ch = getopt(argc, argv, "aB:b:d:e:F:f:G:g:ln:o:qrs:t:w:")) != -1) {
 		switch (ch) {
 		case 'a':
 			auto_focus = true;
@@ -466,6 +503,9 @@ main(int argc, char **argv)
 			break;
 		case 'e':
 			exposure = get_number(optarg, 0, INT32_MAX);
+			break;
+		case 'F':
+			flip = optarg;
 			break;
 		case 'f':
 			focus = get_number(optarg, 0, INT32_MAX);
@@ -530,6 +570,9 @@ main(int argc, char **argv)
 	if (outname == NULL && isatty(STDOUT_FILENO))
 		errx(1, "will not write an image to the terminal, use -o");
 
+	/* The driver remembers it.  It has an effect on the format. */
+	if (flip != NULL)
+		set_flip(fd, flip);
 	set_format(fd, width, height, bits, &img, &size);
 	rgb_size = (size_t)(width / 2) * (height / 2) * 3;
 	rgb = malloc(rgb_size);
@@ -604,7 +647,8 @@ main(int argc, char **argv)
 	if (xioctl(fd, VIDIOC_STREAMOFF, &type) != 0)
 		warn("cannot stop the camera");
 	if (raw && !quiet)
-		fprintf(stderr, "%ux%u, %u bits, %u bytes per line\n", width,
-		    height, img.bits, img.stride);
+		fprintf(stderr, "%ux%u, %u bits, %u bytes per line, "
+		    "first red pixel at %u,%u\n", width, height, img.bits,
+		    img.stride, img.red_x, img.red_y);
 	return (0);
 }

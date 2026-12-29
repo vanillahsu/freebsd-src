@@ -29,9 +29,10 @@
 #include <stdint.h>
 
 /*
- * A raw frame in RGGB order.  Pixels have 8 or 10 bits, in the latter case four
- * of them are packed into five bytes.  All values below are in units of 10
- * bits.
+ * A raw frame.  Each cell of 2x2 pixels has a red one, a blue one in the
+ * opposite corner, and two green ones.  Pixels have 8 or 10 bits, in the latter
+ * case four of them are packed into five bytes.  All values below are in units
+ * of 10 bits.
  */
 struct bayer_image {
 	const uint8_t	*data;
@@ -39,6 +40,8 @@ struct bayer_image {
 	unsigned int	height;
 	unsigned int	stride;		/* Bytes from one line to the next */
 	unsigned int	bits;
+	unsigned int	red_x;		/* Red pixel of a cell, 0 or 1 */
+	unsigned int	red_y;
 };
 
 #define	BAYER_MAX	1023

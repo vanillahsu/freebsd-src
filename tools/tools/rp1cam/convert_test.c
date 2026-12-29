@@ -39,6 +39,9 @@
 
 static int failed;
 
+/* The order of the colours for the next frame. */
+static unsigned int red_x, red_y;
+
 static void
 check(int ok, const char *what)
 {
@@ -83,10 +86,13 @@ make_frame(struct bayer_image *img, unsigned int width, unsigned int height,
 	img->height = height;
 	img->stride = stride;
 	img->bits = bits;
+	img->red_x = red_x;
+	img->red_y = red_y;
 	for (y = 0; y < height; y++) {
 		for (x = 0; x < width; x++) {
 			scene(x / 2, y / 2, v);
-			put_pixel(buf, img, x, y, v[y % 2 + x % 2]);
+			put_pixel(buf, img, x, y,
+			    v[(x % 2 != red_x) + (y % 2 != red_y)]);
 		}
 	}
 	return (buf);
@@ -191,7 +197,8 @@ test_exact(unsigned int bits, unsigned int stride)
 			}
 		}
 	}
-	snprintf(what, sizeof(what), "each pixel, %u bits", bits);
+	snprintf(what, sizeof(what), "each pixel, %u bits, red at %u,%u",
+	    bits, red_x, red_y);
 	check(bad == 0, what);
 	free(buf);
 	free(rgb);
@@ -441,6 +448,9 @@ test_errors(void)
 	check(bayer_to_rgb(&img, &par, rgb) != 0, "refuses 12 bits");
 	img.bits = 10;
 	check(bayer_check(&img) == 0, "accepts a tight stride");
+	img.red_x = 2;
+	check(bayer_to_rgb(&img, &par, rgb) != 0, "refuses a strange order");
+	img.red_x = 0;
 	img.stride = 4;
 	check(bayer_to_rgb(&img, &par, rgb) != 0, "refuses a short stride");
 	img.stride = 8;
@@ -454,14 +464,19 @@ test_errors(void)
 int
 main(void)
 {
-	test_exact(8, 64);
-	test_exact(10, 80);
-	test_exact(10, 96);
+	for (red_y = 0; red_y < 2; red_y++) {
+		for (red_x = 0; red_x < 2; red_x++) {
+			test_exact(8, 64);
+			test_exact(10, 80);
+			test_exact(10, 96);
+			test_white_balance(10, 512);
+		}
+	}
+	red_x = red_y = 0;
 	test_bars(1920, 1080, 8, 1920);
 	test_bars(1920, 1080, 10, 2400);
 	test_bars(1640, 1232, 10, 2064);
 	test_white_balance(8, 400);
-	test_white_balance(10, 512);
 	test_white();
 	test_exposure(0.18 / 1600, 1);
 	test_exposure(0.01, 1);
