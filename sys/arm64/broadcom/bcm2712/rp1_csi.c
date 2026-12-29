@@ -128,6 +128,7 @@ enum {
 static const char * const rp1_csi_discards[] = {
 	"overflow", "inactive", "unmatched", "len_limit"
 };
+#define	RP1_CSI_OVERFLOW	0
 
 enum rp1_csi_buf_state {
 	RP1_CSI_BUF_FREE,
@@ -143,6 +144,7 @@ struct rp1_csi_buf {
 	bus_dmamap_t		map;
 	bus_addr_t		addr;
 	uint32_t		sequence;
+	bool			damaged;	/* Some data was lost */
 };
 
 struct rp1_csi_softc {
@@ -172,8 +174,10 @@ struct rp1_csi_softc {
 	struct rp1_csi_buf	*next;
 	STAILQ_HEAD(, rp1_csi_buf) done;
 	uint32_t		sequence;
+	uint32_t		overflow;	/* Register at the last end */
 
 	u_int			frames;		/* Passed to video(4) */
+	u_int			damaged;	/* Passed as an error */
 	u_int			unwanted;	/* Nobody was waiting */
 	u_int			dropped;	/* There was no buffer */
 	u_int			lost_ends;
@@ -287,6 +291,7 @@ rp1_csi_program(struct rp1_csi_softc *sc, struct rp1_csi_buf *buf)
 	KASSERT(sc->next == NULL, ("%s: already programmed", __func__));
 
 	buf->state = RP1_CSI_BUF_NEXT;
+	buf->damaged = false;
 	sc->next = buf;
 	addr = buf->addr >> CSI2_UNIT_SHIFT;
 	WR4(sc, CSI2, CSI2_CH_LENGTH, sc->format.sizeimage >> CSI2_UNIT_SHIFT);
@@ -355,7 +360,8 @@ static void
 rp1_csi_intr(void *arg)
 {
 	struct rp1_csi_softc *sc;
-	uint32_t ints, status;
+	uint32_t ints, overflow, status;
+	bool damaged;
 
 	sc = arg;
 	mtx_lock(&sc->mtx);
@@ -371,9 +377,23 @@ rp1_csi_intr(void *arg)
 		mtx_unlock(&sc->mtx);
 		return;
 	}
+	/*
+	 * If the memory is too slow then the hardware drops blocks of a line,
+	 * and moves the rest of the line to their place.  Only this counter
+	 * tells.  Read it before the status: without the start of a new frame
+	 * there it can only be about the frame that ends.
+	 */
+	overflow = RD4(sc, CSI2, CSI2_DISCARDS(RP1_CSI_OVERFLOW));
 	status = RD4(sc, CSI2, CSI2_STATUS);
 	WR4(sc, CSI2, CSI2_STATUS, status);
 	if (!sc->stopping) {
+		damaged = false;
+		if ((status & CSI2_STATUS_FE_ACK) != 0) {
+			damaged = overflow != sc->overflow;
+			sc->overflow = overflow;
+			if (damaged && sc->current != NULL)
+				sc->current->damaged = true;
+		}
 		/*
 		 * If there is no current frame then both bits mean that this
 		 * runs late: a frame started and ended.  Maybe the next one
@@ -384,6 +404,9 @@ rp1_csi_intr(void *arg)
 			rp1_csi_frame_end(sc);
 		if ((status & CSI2_STATUS_FS) != 0)
 			rp1_csi_frame_start(sc);
+		/* It may as well be about the new frame. */
+		if (damaged && sc->current != NULL)
+			sc->current->damaged = true;
 	}
 	mtx_unlock(&sc->mtx);
 }
@@ -402,14 +425,21 @@ rp1_csi_task(void *arg, int pending)
 		STAILQ_REMOVE_HEAD(&sc->done, link);
 		if (!sc->stopping) {
 			mtx_unlock(&sc->mtx);
-			bus_dmamap_sync(sc->tag, buf->map,
-			    BUS_DMASYNC_POSTREAD);
-			error = video_frame_put(sc->vd, buf->data,
-			    sc->format.sizeimage, buf->sequence);
-			bus_dmamap_sync(sc->tag, buf->map,
-			    BUS_DMASYNC_PREREAD);
+			error = 0;
+			if (buf->damaged)
+				video_frame_drop(sc->vd);
+			else {
+				bus_dmamap_sync(sc->tag, buf->map,
+				    BUS_DMASYNC_POSTREAD);
+				error = video_frame_put(sc->vd, buf->data,
+				    sc->format.sizeimage, buf->sequence);
+				bus_dmamap_sync(sc->tag, buf->map,
+				    BUS_DMASYNC_PREREAD);
+			}
 			mtx_lock(&sc->mtx);
-			if (error == 0)
+			if (buf->damaged)
+				sc->damaged++;
+			else if (error == 0)
 				sc->frames++;
 			else
 				sc->unwanted++;
@@ -537,6 +567,7 @@ rp1_csi_start_stream(device_t dev)
 	sc->sequence = 0;
 	for (i = 0; i < nitems(rp1_csi_discards); i++)
 		WR4(sc, CSI2, CSI2_DISCARDS(i), 0);
+	sc->overflow = RD4(sc, CSI2, CSI2_DISCARDS(RP1_CSI_OVERFLOW));
 
 	WR4(sc, CSI2, CSI2_CH_CTRL, 0);
 	WR4(sc, CSI2, CSI2_CH_DEBUG, 0);
@@ -898,6 +929,8 @@ rp1_csi_add_sysctls(struct rp1_csi_softc *sc)
 	    &sc->version, 0, "Version register of the D-PHY");
 	SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "frames", CTLFLAG_RD,
 	    &sc->frames, 0, "Frames passed on");
+	SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "damaged", CTLFLAG_RD,
+	    &sc->damaged, 0, "Frames that lost data, passed on as errors");
 	SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "unwanted", CTLFLAG_RD,
 	    &sc->unwanted, 0, "Frames that no program was waiting for");
 	SYSCTL_ADD_UINT(ctx, tree, OID_AUTO, "dropped", CTLFLAG_RD,
