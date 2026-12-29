@@ -22,7 +22,7 @@
 - **目標**：支援 HailoRT 4.24.0 的傳輸時間戳記查詢，讓 userland 能直接讀出硬體 DMA 完成時間，精準拆解「推論時間 vs. 排程／複製延遲」。
 - **實作重點**：
   - 在 `hailo_dma.c` 紀錄每個 channel transfer 的 `binuptime()` / `getnanouptime()`（或 `sbt`）啟動與完成時間。
-  - 若對應 HailoRT 4.24.0 ioctl 欄位佈局已在 `hailo_ioctl.h` 留位，於 `hailo_dma_ioctl()` 開放讀取；使用 ring buffer 固定大小（避免動態配置）。
+  - `hailo_ioctl.h` 目前只有請求旗標 `timestamps`（必須為 0，非 0 會被 `hailo_dma.c` 拒絕），回傳欄位的佈局尚須核對 HailoRT 4.24.0，再於 `hailo_dma_ioctl()` 開放；使用 ring buffer 固定大小（避免動態配置）。
 - **驗收**：`hailortcli run` 或自訂 `hailo-bench` 回報單張延遲與 `sysctl dev.hailo.0.transfers` 一致，無額外中斷負擔。
 
 ### 2.2 驅動配置連續記憶體池（降低 Scatter-Gather 負擔）

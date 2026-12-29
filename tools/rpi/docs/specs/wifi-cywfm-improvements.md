@@ -57,7 +57,7 @@
 - `hw.cywfm.poll_us`、`hw.cywfm.rx_errors`（確認單輪 poll 耗時是否飆升）
 - 開啟 `hw.cywfm.debug=1` 觀察是否出現頻繁的 `flow control mask ... data stopped / started` 切換。
 
-> 註：本次同步進行中的其他改進（不在本文件修改範圍內）包含 `cywfm_poll.c` 新增的 opt-in `hw.cywfm.poll_idle_ms`（閒置降低輪詢 CPU 佔用）與 `cywfm_link.c` 修正 `ifconfig` 速率顯示上限 `63M` 的問題。
+> 註：已另外完成的改進（不在本文件範圍內，尚未實機測試）包含 `cywfm_poll.c` 新增的 opt-in `hw.cywfm.poll_idle_ms`（閒置降低輪詢 CPU 佔用）與 `cywfm_link.c` 修正 `ifconfig` 速率顯示上限 `63M` 的問題。
 
 ---
 

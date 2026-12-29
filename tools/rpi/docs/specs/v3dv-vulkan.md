@@ -1,7 +1,7 @@
 # Mesa `v3dv`（Vulkan）在 Raspberry Pi 5 `v3d(4)` 上的 Bring-Up 規格
 
 > 日期：2026-12-29。
-> 狀態：規劃中（尚未實作）。
+> 狀態：Phase 1 的 ABI 定義已完成（`v3d_drm.h`、`v3d_reg.h`，僅編譯驗證），尚未接到 `v3d.c`；Phase 2–4 尚未實作。
 > 前置文件：[v3d-mesa-interface.md](v3d-mesa-interface.md)（GLES 離屏與 K1 顯示已於實機通過）。
 > 依據：`src/sys/arm64/broadcom/bcm2712/v3d.c`、`v3d_drm.h`、`v3d_reg.h`、`v3d_sync.h`、`v3d_sync.c`、`src/tools/rpi/mesa-rpi5/build.sh`；以及 Linux `drivers/gpu/drm/v3d/`（`v3d_regs.h`、`uapi/drm/v3d_drm.h`）與 Mesa `v3dv_device.c` 的公開規格。標註「未實機查證」者須於實作前以 Linux 原始碼或實機確認。
 
@@ -15,7 +15,7 @@
 |---|---|---|---|
 | `SUBMIT_CL` | `DRM_V3D_SUBMIT_CL` (`0x40`) | 已實作（含 binner spill） | 需接受 `extensions` 指向 `v3d_multi_sync`（目前忽略，未解析） |
 | `cache flush` | `V3D_PARAM_SUPPORTS_CACHE_FLUSH` (`9`) / `DRM_V3D_SUBMIT_CL_FLUSH_CACHE` (`0x01`) | `V3D_DRM_PARAM_CACHE_FLUSH` 已回傳 `1`；每次 job 前後皆執行 `v3d_cache_invalidate()` 與 `v3d_cache_clean()` | 已滿足；若要區分旗標再細化 |
-| `syncobj` reset / signal | `DRM_IOCTL_SYNCOBJ_RESET` (`0xc4`) / `SIGNAL` (`0xc5`) | **已實作**（`v3d_drm_syncobj_update()`） | 需確認 `count_handles == 0` 與錯誤碼邊界 |
+| `syncobj` reset / signal | `DRM_IOCTL_SYNCOBJ_RESET` (`0xc4`) / `SIGNAL` (`0xc5`) | **已實作**（`v3d_drm_syncobj_update()`） | `count_handles == 0` 時回傳 `EINVAL`（已核對 `v3d.c`） |
 | `syncobj` handle ↔ fd | `HANDLE_TO_FD` (`0xc1`) / `FD_TO_HANDLE` (`0xc2`) | **部分實作**（同時相容 `v3d_drm_syncobj_handle` 與多 8 bytes `point` 的 `v3d_drm_syncobj_handle2`） | `v3d_drm_syncobj_convert()` 僅接受 `V3D_DRM_SYNCOBJ_SYNC_FILE` (`0x01`)；不含 syncobj 本身的 fd 互轉（`flags == 0`） |
 | `SUBMIT_CSD` | `DRM_V3D_SUBMIT_CSD` (`0x47`, offset `0x07`) | **核心內已實作同步 `v3d_csd_run()`**，但 `V3D_DRM_PARAM_CSD` 回傳 `0`，無 DRM ioctl | 需開放 `V3D_DRM_SUBMIT_CSD` 並接入 `v3d_worker` 非同步佇列 |
 | `multi_sync` | `V3D_PARAM_SUPPORTS_MULTISYNC` (`11`) / `DRM_V3D_EXT_ID_MULTI_SYNC` (`0x01`) | `V3D_DRM_PARAM_MULTISYNC` 回傳 `0`；`v3d_job.in[]` 僅 2 格、`out_sync` 僅 1 個 | 需實作 `struct v3d_drm_extension` 鏈結解析與多組 in/out syncobj |
@@ -73,7 +73,7 @@
 
 `v3d_reg.h` 已定義 `V3D_HUB_INT_TFUC` (`1u << 1`) 與 V3D 7.1 `V3D_TFU_*` 暫存器（`0x00700`–`0x00734`，含 `V3D_V7_TFU_IOC`），但 `v3d.c` 尚未實作 TFU 處理路徑；`v3d_drm.h` 也已定義 `SUBMIT_TFU`（含 `v71.ioc`）、`SUBMIT_CSD`（`extensions` 於位移 72、含尾端 `flags`）、`SUBMIT_CPU`（24 bytes）、`extension`、`multi_sync`、`sem`。
 - Linux `drivers/gpu/drm/v3d/v3d_regs.h` 中，TFU 暫存器在 V3D 7.1（`ver >= 71`）由舊版 `0x004xx` 移至 `0x007xx`（`0x00700`–`0x00734`）。實機驗證前仍須確認 `0x00704` 與 `0x00734` 之後的欄位與 `BUSY`/`NFREE` 位元。
-- 結構 `struct drm_v3d_submit_tfu`：`icfg`、`iia`、`iis`、`ica`、`iua`、`ioa`、`ios`、`coef[4]`、`bo_handles[4]`、`in_sync`、`out_sync`、`flags`、`extensions`。
+- 結構 `struct drm_v3d_submit_tfu`：`icfg`、`iia`、`iis`、`ica`、`iua`、`ioa`、`ios`、`coef[4]`、`bo_handles[4]`、`in_sync`、`out_sync`、`flags`、`extensions`、`v71.ioc`（共 88 bytes）。
 - 提交前確認 `V3D_TFU_CS` 非 busy；觸發後於 hub 中斷等待 `V3D_HUB_INT_TFUC`（注意：TFU 完成中斷位於 **hub** 而非 core，與 `CL`/`CSD` 不同）。
 - 與 `v3d_job_wait_cl()` 相同，完成時仍需 `v3d_fault_poll(sc)` 避免 hub MMU 錯誤與完成中斷順序錯亂。
 
@@ -100,16 +100,16 @@
 |---|---|---|---|
 | **Phase 1：ABI 與 syncobj（已完成）** | `v3d_drm.h` 已新增 `SUBMIT_TFU`（含 `v71.ioc`）、`SUBMIT_CSD`（`extensions` 位移 72、含 `flags`）、`SUBMIT_CPU`（24 bytes）、`extension`、`multi_sync`、`sem` 與 `_Static_assert`（與 Mesa 26.3.3 一致）；`v3d.c` 既有 `SYNCOBJ_RESET` / `SIGNAL` 已可用（待評估 `flags == 0` 的 `HANDLE_TO_FD` / `FD_TO_HANDLE`）。 | `v3d_drm.h`、`v3d_sync.c`、`v3d.c` | `v3dtest` 新增 ioctl ABI / syncobj 單元測試（軟體模型 + VM） |
 | **Phase 2：`SUBMIT_CSD` 非同步 + cache flush + `multi_sync`** | 重構 `struct v3d_job` 支援 job type 與動態 in/out syncs；實作 `extension` 鏈結與 `DRM_V3D_EXT_ID_MULTI_SYNC`；將 `v3d_csd_run()` 接入 `v3d_worker` 非同步佇列；打開 `V3D_DRM_PARAM_CSD = 1` 與 `V3D_DRM_PARAM_MULTISYNC = 1`。 | `v3d.c`、`v3d_reg.h`（如需） | `v3dtest` 以 `SUBMIT_CSD` + `multi_sync` 跑 compute shader（VM 模型 + 實機 `RPI5-NODEBUG`） |
-| **Phase 3：`SUBMIT_TFU` + `SUBMIT_CPU`** | 補齊 V3D 7.1 `V3D_TFU_*` 暫存器與 hub `V3D_HUB_INT_TFUC` 等待；實作 `v3d_worker` 的 TFU 與 CPU queue 執行（含 6 種 `DRM_V3D_EXT_ID_CPU_*`）；打開 `V3D_DRM_PARAM_TFU = 1` 與 `V3D_DRM_PARAM_CPU_QUEUE = 1`。 | `v3d_reg.h`、`v3d.c`、`v3d_dmabuf.c`（若需 BO CPU 讀寫 helper） | 實機 `v3dtest` 驗證 TFU 貼圖格式轉換、timestamp query 與 indirect CSD |
+| **Phase 3：`SUBMIT_TFU` + `SUBMIT_CPU`** | 以 Phase 1 已定義的 `V3D_TFU_*` 暫存器實作提交，並加上 hub `V3D_HUB_INT_TFUC` 等待；實作 `v3d_worker` 的 TFU 與 CPU queue 執行（含 6 種 `DRM_V3D_EXT_ID_CPU_*`）；打開 `V3D_DRM_PARAM_TFU = 1` 與 `V3D_DRM_PARAM_CPU_QUEUE = 1`。 | `v3d_reg.h`、`v3d.c`、`v3d_dmabuf.c`（若需 BO CPU 讀寫 helper） | 實機 `v3dtest` 驗證 TFU 貼圖格式轉換、timestamp query 與 indirect CSD |
 | **Phase 4：Mesa `v3dv` 交叉編譯與實機驗證** | 在 `mesa-rpi5/build.sh` 開啟 `-Dvulkan-drivers=broadcom`（評估所需相依：`spirv-tools`、Vulkan loader/headers 等）；打包 `libvulkan_broadcom.so` 與 ICD json。 | `src/tools/rpi/mesa-rpi5/build.sh` 與 distfiles | 實機執行 `vulkaninfo` 確認裝置列舉為 `V3D 7.1.10`、跑基礎 Vulkan compute/graphics 測試與 `v3dtest` 回歸 |
 
 ## 5. 風險與未查證的 V3D 7.1.10 暫存器細節
 
 1. **V3D 7.1 TFU 暫存器偏移（部分未實機查證）**：`v3d_reg.h` 已加入 `0x00700`–`0x00734` 的基本偏移，但仍須在 Pi 5 實機讀回驗證（含 `0x00704`、`0x00734` 之後欄位與 `V3D_TFU_CS_BUSY` / `NFREE` 位元遮罩）。
-5. **打開 CSD / TFU 旗標會影響既有 OpenGL 桌面**：開啟 `V3D_DRM_PARAM_CSD` 與 `V3D_DRM_PARAM_TFU` 後，現有的 Mesa OpenGL 驅動也會開始使用它們（compute shader、產生 mipmap），因此**每打開一個功能旗標，都要重測現在的 Wayland / OpenGL 桌面**。
 2. **CSD `coef[4]` 與 `V3D_CSD_QUEUED_CFG` 互動（未實機查證）**：現有 `v3d_csd_run()` 僅寫入 `cfg[0..6]` 與 `cfg[7] = 0`，未處理 `drm_v3d_submit_csd.coef[4]`；在 V3D 7.1 上 `coef` 的暫存器位置與是否為 V3D 7.1 專屬設定需核對 `v3d_submit.c` 與 `v3d_sched.c`。
 3. **單一序列化佇列與共用緩衝區**：`v3d_worker` 目前一次只執行一個 job，好處是跨 queue 隱含同步簡單；但若未來拆成獨立佇列（`BIN`/`RENDER`/`TFU`/`CSD`/`CPU`），必須在 `v3d_dmabuf` 補強多佇列 fence 相依等待。
 4. **Hub / Core 中斷競態**：`V3D_HUB_INT_TFUC` 與 MMU 錯誤皆在 hub 中斷，與 core 中斷（`FLDONE`/`FRDONE`/`CSDDONE`）分屬不同執行緒；所有新 job type 結束時必須保留 `v3d_fault_poll(sc)`。
 5. **Syncobj 非 sync_file fd 互轉**：若 `VK_KHR_external_semaphore_fd`（`OPAQUE_FD`）需要 `flags == 0` 的 `HANDLE_TO_FD` / `FD_TO_HANDLE`，現行 `v3d_drm_syncobj_convert()` 會回傳 `EINVAL`。
 6. **Mesa `v3dv` 建置相依膨脹**：`mesa-rpi5/build.sh` 目前關閉 Vulkan 與 `spirv-tools`；開啟 `-Dvulkan-drivers=broadcom` 可能需要補入額外交叉編譯工具與 distfiles。
 7. **硬體錯誤與重設**：TFU 或 CSD 卡死時，`v3d_recover()` 的 SMS/PM reset 是否完整清除 TFU FIFO（`V3D_TFU_CS_TFURST`）須於實機壓力測試確認。
+8. **打開 CSD / TFU 旗標會影響既有 OpenGL 桌面**：開啟 `V3D_DRM_PARAM_CSD` 與 `V3D_DRM_PARAM_TFU` 後，現有的 Mesa OpenGL 驅動也會開始使用它們（compute shader、產生 mipmap），因此**每打開一個功能旗標，都要重測現在的 Wayland / OpenGL 桌面**。

@@ -39,7 +39,7 @@
   - `rp1_csi_attach()` 會在配置資源前呼叫 `rp1_csi_dsi_enabled(node)`。
   - 此函式從目前 CSI 節點讀取第 `RP1_CSI_RES_MIPICFG`（索引 `2`）組 `reg` 位址，再掃描 `OF_parent(node)` 底下所有 `compatible = "raspberrypi,rp1dsi"` 且 `status = "okay"` 的兄弟節點，比對其第 `2` 組 `reg` 位址是否相同。
   - 若命中，印出 `the connector is used by a display` 並回傳 `ENXIO` 放棄 attach。
-- **重要實作契約**：未來新增 `raspberrypi,rp1dsi` 的 DT 節點時，必須確認 `MIPICFG` 位於 `reg` 的索引 `2`；若官方 Linux `rp1.dtsi` 的 `reg` 順序不同，須同步調整 `rp1_csi_dsi_enabled()` 的索引解析，否則互斥檢查會靜默失效。
+- **重要實作契約**：官方裝置樹的 `MIPICFG` 就在 `reg` 的索引 `2`（已核對），自行撰寫的節點必須維持這個順序，否則互斥檢查會靜默失效。
 
 ### 1.3 與 `rp1_csi` 的共存模型（CAM/DISP 0 vs 1）
 
@@ -99,11 +99,11 @@
 
 - **Phase 0：前置條件與 DT 核對**
   - 取得實體 DSI 面板（含 FPC 排線與電源接法）。
-  - 對照官方 Linux `rp1.dtsi` 確認 `rp1_dsi0` / `rp1_dsi1` 的完整 `reg` 範圍、中斷與 `reg` 索引（驗證與 `rp1_csi_dsi_enabled()` 的相容性）。
+  - `rp1_dsi0` / `rp1_dsi1` 的 `reg`、中斷與索引：已對照官方 DTB 核對完成（2026-12-30），與 `rp1_csi_dsi_enabled()` 相容。
   - 確認 [graphics-vc6-v3d-iommu.md](graphics-vc6-v3d-iommu.md) 的 KMS ABI 方向。
 - **Phase 1：時脈與 DT 補齊**
   - 於 `rp1_clk.c` 補齊 `RP1_PLL_VIDEO*`、`RP1_CLK_DPI`、`RP1_CLK_MIPI{0,1}_DPI`（必要時含 `RP1_CLK_MIPI{0,1}_DSI_BYTECLOCK`）。
-  - 於 `rp1-common.dtsi` 加入 `status = "disabled"` 的 `rp1_dsi0` / `rp1_dsi1` 節點，並撰寫目標面板的 `*.dtso`（啟用對應 I2C 匯流排與 panel 節點）。
+  - 撰寫目標面板的 `*.dtso`（啟用官方裝置樹已有的 `rp1_dsi0` / `rp1_dsi1`、對應 I2C 匯流排與 panel 節點）。
 - **Phase 2：最小硬體 Bring-up（`rp1_dsi.c`）**
   - 完成 `probe`/`attach`、`MIPICFG_CFG` 切換（清除 `MIPICFG_CFG_SEL_CSI`）、D-PHY 初始化與 DCS command/init sequence。
   - 以靜態測試圖樣（純色／彩條）驗證 scanout、DPI timing 與背光開關。
@@ -129,7 +129,7 @@
 
 ### 風險
 - **缺乏公開硬體文件**：RP1 DSI / D-PHY 與 `MIPICFG` 暫存器細節無公開 datasheet，須參考 Linux 驅動實作，bring-up 除錯成本高。
-- **`rp1_csi_dsi_enabled()` 的 `reg` 索引假設**：若匯入的官方 `rp1_dsi` DT 節點中 `MIPICFG` 不在索引 `2`，會導致兩驅動同時搶佔同一組 D-PHY 與中斷。
+- **`rp1_csi_dsi_enabled()` 的 `reg` 索引假設**：目前的官方 DTB 符合（已核對）；日後更新 DTB 時須重新檢查，若 `MIPICFG` 不在索引 `2`，會導致兩驅動同時搶佔同一組 D-PHY 與中斷。
 - **I2C 面板生態碎片化**：不同廠商 DSI 面板的電源時序、DCS 初始化命令、背光與觸控 IC 差異極大，單一驅動無法自動涵蓋全部面板。
 
 ### 非目標（Non-goals）
