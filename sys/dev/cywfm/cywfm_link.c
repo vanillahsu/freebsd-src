@@ -169,7 +169,7 @@ cywfmLinkRead(struct cywfmSoftc *sc, struct ieee80211vap *vap)
 {
 	struct ieee80211com *ic = vap->iv_ic;
 	enum cywfmWlBand band;
-	uint32_t raw;
+	uint32_t raw, rateRaw = 0;
 	uint8_t rate = 0;
 	unsigned chan = 0;
 	int rssiDbm = 0, noiseDbm = 0, rssi, noise, txpower = 0;
@@ -180,8 +180,10 @@ cywfmLinkRead(struct cywfmSoftc *sc, struct ieee80211vap *vap)
 	if (cywfmLinkGetWord(sc, CYWFM_BCDC_CMD_GET_PHY_NOISE, &raw) != 0 ||
 	    !cywfmWlDbm(raw, &noiseDbm))
 		noiseDbm = 0;
-	if (cywfmLinkGetWord(sc, CYWFM_BCDC_CMD_GET_RATE, &raw) != 0 ||
-	    !cywfmWlRate(raw, &rate))
+	if (cywfmLinkGetWord(sc, CYWFM_BCDC_CMD_GET_RATE, &raw) == 0 &&
+	    cywfmWlRate(raw, &rate))
+		rateRaw = raw;
+	else
 		rate = 0;
 	if (cywfmVarGetInt(sc, "chanspec", &raw) != 0 ||
 	    cywfmWlChanspecChan(raw, &chan, &band) != CYWFM_WL_OK)
@@ -198,13 +200,18 @@ cywfmLinkRead(struct cywfmSoftc *sc, struct ieee80211vap *vap)
 	cywfmLink.noise = (int8_t)noise;
 	cywfmLink.rssiDbm = rssiDbm;
 	cywfmLink.noiseDbm = noiseDbm;
-	cywfmLink.rate = rate;
+	cywfmLink.rate = rateRaw > INT_MAX ? INT_MAX : (int)rateRaw;
 	cywfmLink.chan = (int)chan;
 	cywfmLink.txpower = txpower;
 	mtx_unlock(&cywfmLinkMtx);
 	/* The node is read by the media status under the com lock. */
 	IEEE80211_LOCK(ic);
 	if (vap->iv_state == IEEE80211_S_RUN) {
+		/*
+		 * net80211 has no kbit/s setter; legacy dot11rate is capped
+		 * at 127 (63.5 Mbit/s), while hw.cywfm.link_rate keeps the
+		 * unclamped WLC_GET_RATE value in 500 kbit/s units.
+		 */
 		if (rate != 0)
 			ieee80211_node_set_txrate_dot11rate(vap->iv_bss, rate);
 		if (txpower != 0 && ic->ic_curchan != NULL &&

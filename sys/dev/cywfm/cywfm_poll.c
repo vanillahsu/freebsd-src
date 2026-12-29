@@ -102,12 +102,15 @@
 #include "cywfm_var.h"
 
 #define	CYWFM_POLL_MS_MAX	1000
+#define	CYWFM_POLL_IDLE_STREAK_MS 50	/* empty polls before poll_idle_ms */
 #define	CYWFM_MBOX_LOG		8	/* mailbox words logged */
 #define	CYWFM_TX_WINDOW_INIT	1	/* one credit until the chip says */
 
 static u_int	cywfmMboxLogged;	/* zero again at each load, cywfmPollReset() */
 static int	cywfmPollMs = 10;
 static int	cywfmPollTxMs = 1;
+static int	cywfmPollIdleMs = 0;
+static u_int	cywfmPollIdleSleeps;
 static int	cywfmPolling;
 
 SYSCTL_DECL(_hw_cywfm);
@@ -115,6 +118,10 @@ SYSCTL_INT(_hw_cywfm, OID_AUTO, poll_ms, CTLFLAG_RWTUN, &cywfmPollMs, 0,
     "Interval of the poll thread, ms (1-1000)");
 SYSCTL_INT(_hw_cywfm, OID_AUTO, poll_tx_ms, CTLFLAG_RWTUN, &cywfmPollTxMs,
     0, "Interval while packets wait for a credit, ms (0: poll_ms)");
+SYSCTL_INT(_hw_cywfm, OID_AUTO, poll_idle_ms, CTLFLAG_RWTUN, &cywfmPollIdleMs,
+    0, "Interval after ~50 ms of idle polls, ms (0: off, 1-1000)");
+SYSCTL_UINT(_hw_cywfm, OID_AUTO, poll_idle_sleeps, CTLFLAG_RD,
+    &cywfmPollIdleSleeps, 0, "Polls that slept at poll_idle_ms");
 SYSCTL_UINT(_hw_cywfm, OID_AUTO, tx_waits, CTLFLAG_RD, &cywfmSc.txWaits, 0,
     "Polls that ended with packets waiting for a credit");
 SYSCTL_INT(_hw_cywfm, OID_AUTO, polling, CTLFLAG_RD, &cywfmPolling, 0,
@@ -163,6 +170,7 @@ cywfmPollReset(void)
 {
 
 	cywfmMboxLogged = 0;
+	cywfmPollIdleSleeps = 0;
 }
 
 /* Read the firmware's mailbox word and acknowledge it. */
@@ -268,18 +276,25 @@ cywfmPollThread(void *arg)
 	enum cywfmFaultClass fault;
 	sbintime_t start;
 	unsigned int fcStallMs;
-	u_int refused;
-	int detail, error, wait;
+	u_int prevFrames, prevMailbox, prevTxFrames, refused;
+	int baseTicks, detail, error, idleCfg, idleMs, idleTicks, pollMs, wait;
+	bool work;
 
 	cywfmFaultReset(&sm);
 	fault = CYWFM_FAULT_NONE;
 	detail = 0;
+	idleMs = 0;
 	in.inject = CYWFM_FAULT_NONE;
 	mtx_lock(&sc->pollMtx);
 	while (!sc->pollStop) {
 		mtx_unlock(&sc->pollMtx);
 		start = sbinuptime();
 		refused = sc->rxErrors;
+		prevFrames = cywfmPollFramesTaken(sc);
+		prevTxFrames = sc->txFrames;
+		prevMailbox = sc->mailbox;
+		pollMs = MIN(MAX(cywfmPollMs, 1), CYWFM_POLL_MS_MAX);
+		idleCfg = cywfmPollIdleMs;
 		/* Bus sleep: wake first, or leave a sleeping chip be. */
 		error = cywfmBusSleepBefore(sc);
 		if (error == 0) {
@@ -315,14 +330,39 @@ cywfmPollThread(void *arg)
 			wakeup(&sc->ctlBusy);
 			break;
 		}
-		wait = cywfmTxWait(sc, cywfmPollTicks(cywfmPollMs, 1),
+		baseTicks = cywfmPollTicks(pollMs, 1);
+		wait = cywfmTxWait(sc, baseTicks,
 		    cywfmPollTicks(cywfmPollTxMs, 0));
 		/*
 		 * Not at once after an error, though frames may wait: the
 		 * fault limits count rounds.
 		 */
 		if (error != 0 || sc->rxErrors != refused)
-			wait = MAX(wait, cywfmPollTicks(cywfmPollMs, 1));
+			wait = MAX(wait, baseTicks);
+		/*
+		 * Opt-in adaptive idle polling: back off to poll_idle_ms
+		 * after CYWFM_POLL_IDLE_STREAK_MS of empty polls, and snap
+		 * back to poll_ms immediately when any work occurs.
+		 */
+		work = (error != 0 || sc->rxErrors != refused ||
+		    in.framesTaken != prevFrames ||
+		    sc->txFrames != prevTxFrames ||
+		    sc->mailbox != prevMailbox ||
+		    sc->rxMore || sc->ctlTxLen != 0 || sc->ctlWaiting ||
+		    wait < baseTicks || cywfmIfTxPending(sc) ||
+		    cywfmCardIntrDue(sc));
+		if (idleCfg > 0 && !work) {
+			if (idleMs < CYWFM_POLL_IDLE_STREAK_MS)
+				idleMs += pollMs;
+			if (idleMs >= CYWFM_POLL_IDLE_STREAK_MS) {
+				idleTicks = cywfmPollTicks(idleCfg, 1);
+				if (idleTicks > wait) {
+					wait = idleTicks;
+					cywfmPollIdleSleeps++;
+				}
+			}
+		} else
+			idleMs = 0;
 		wait = cywfmBusSleepWait(sc, wait);
 		if (!sc->pollStop)
 			cywfmCardIntrSleep(sc, wait);
