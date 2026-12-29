@@ -36,6 +36,11 @@ ab_root() {
 	[ -z "$(git -C "$SRC" status --porcelain)" ] || id=$id-dirty
 	dir usr/local/share 0755
 	dir usr/local/share/rpi5-ab 0755
+	# Everything else there belongs to the user, updates keep it.
+	(cd "$dest/boot/firmware" && find . ! -type d | LC_ALL=C sort) \
+	    > "$dest/usr/local/share/rpi5-ab/firmware.list" ||
+	    die "cannot list /boot/firmware"
+	put usr/local/share/rpi5-ab/firmware.list 0444
 	awk '/^# Nothing here was tested|^# Change one of these/ { next }
 	    /^# On, because/ { print "# Own lines belong into loader.conf.local, updates keep that file.\n" }
 	    /^#[a-z]/ { print >> own; next } { print }' own="$work/own" \

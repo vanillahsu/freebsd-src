@@ -14,8 +14,9 @@
 #   confirm   keep the running system without waiting for the checks
 #   hold      no automatic decision during this trial; a restart still goes back
 #
-# Your settings stay: /etc (see rpi5-etc), /boot/loader.conf.local and
-# config.user.txt on /boot/efi are copied to the new system.
+# Your settings stay: /etc (see rpi5-etc), /boot/loader.conf.local,
+# config.user.txt on /boot/efi, and what you added to /boot/firmware are copied
+# to the new system.
 set -u
 umask 022
 PATH=/sbin:/bin:/usr/sbin:/usr/bin
@@ -25,6 +26,7 @@ DB=/data/rpi5-ab	# a, b: what is in each system, complete only
 			# pending: "id system ready" or "... tried"
 SHARE=/usr/local/share/rpi5-ab
 VERSION=$SHARE/VERSION
+FIRMWARE=$SHARE/firmware.list	# /boot/firmware as it came with the system
 SIGNERS=$SHARE/allowed_signers	# see ssh-keygen(1), from build-image.sh -S
 LIMIT=300		# seconds for the checks after the start
 DEADLINE=900		# seconds until a start that hangs somewhere ends
@@ -149,6 +151,18 @@ unpack() {
 	    --no-same-permissions --no-fflags --no-acls --no-xattrs "$2"
 }
 
+# own_firmware DIR: the files in /boot/firmware that did not come with this
+# system, and that the new one in DIR does not have itself.  Links count as what
+# they point to.
+own_firmware() {
+	[ ! -d /boot/firmware ] || (cd /boot/firmware && find . ! -type d) |
+	    while IFS= read -r f; do
+		[ -f "/boot/firmware/$f" ] && [ ! -e "$1/boot/firmware/$f" ] &&
+		    ! grep -qxF -e "$f" $FIRMWARE 2> /dev/null || continue
+		echo "$f"
+	done
+}
+
 install() {
 	pkg=$1
 	[ -f "$pkg" ] || die "there is no $pkg"
@@ -204,15 +218,28 @@ install() {
 	[ "$(dd if=/dev/$sys bs=1m count=$(((size + 1048575) / 1048576)) \
 	    status=none | head -c "$size" | sha256 -q)" = "$sum" ] ||
 	    die "$sys does not have what was written, is the SD card bad?"
-	if [ -f /boot/loader.conf.local ]; then
-		unmount; mkdir -p $M
+	unmount; mkdir -p $M
+	mount -o ro /dev/$sys $M || die "cannot mount $sys"
+	{
+		[ ! -f /boot/loader.conf.local ] || echo loader.conf.local
+		own_firmware $M | sed 's,^\./,firmware/,'
+	} > $new/own
+	unmount
+	if [ -s $new/own ]; then
+		mkdir -p $M
 		mount /dev/$sys $M || die "cannot mount $sys"
-		cp -p /boot/loader.conf.local $M/boot/ &&
-		    fsync $M/boot/loader.conf.local
+		while IFS= read -r f; do
+			case $f in firmware/*) say "keeping /boot/$f" ;; esac
+			to=$M/boot/$f
+			mkdir -p "${to%/*}" && cp -p "/boot/$f" "$to" &&
+			    fsync "$to" ||
+			    die "cannot copy /boot/$f to the new system"
+		done < $new/own
 		umount $M || die "cannot unmount $sys"
-		mount -o ro /dev/$sys $M &&
-		    cmp /boot/loader.conf.local $M/boot/loader.conf.local ||
-		    die "cannot copy loader.conf.local"
+		mount -o ro /dev/$sys $M || die "cannot mount $sys"
+		while IFS= read -r f; do
+			cmp "/boot/$f" "$M/boot/$f" || die "cannot copy /boot/$f"
+		done < $new/own
 		unmount
 	fi
 

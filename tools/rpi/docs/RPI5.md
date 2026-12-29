@@ -163,6 +163,7 @@ ssh-keygen -t ed25519 -f ~/.ssh/rpi5-update
 | `/etc` 與 `/usr/local/etc` 的其他檔案 | **重開後就還原**,除非把路徑寫進 `/etc/keep.list`,一行一個 |
 | `/boot/loader.conf.local` | 保留。要改時見「可調項目」 |
 | `/boot/efi/config.user.txt` | 保留。取代 `config.txt` 的使用者部分 |
+| `/boot/firmware` | 自己加入的檔案保留,例如 Hailo-8 的韌體;系統附的檔案用新系統的版本,改過也不保留。放不下時,更新會停下來指出是哪個檔案,正在執行的系統不受影響 |
 
 `rpi5-etc status` 會列出保留的檔案。不要直接改 `loader.conf` 和 `config.txt`,否則 `rpi5-ab install` 會停下來說明。`pkg install` 不能用。要增減套件,就改 `rpi5-ab/packages.list`,刪掉套件目錄裡的 `packagesite.pkg`(舊的套件目錄清單),再執行一次 `packages.py fetch`,然後用 `-P` 做新的更新檔,見「登入畫面與桌面」;沒有 `-P` 的更新檔不含任何套件。
 
@@ -702,7 +703,7 @@ sysctl dev.hailo.0
 ```
 
 - 不會自動載入,開機後要自己執行 `kldload hailo`。等實機確認穩定後再改。
-- A/B 系統更新後,新的那份系統沒有這個韌體檔,要再放一次。
+- A/B 系統更新時會把這個韌體檔帶到新的系統。執行更新的是板子上原有的 `rpi5-ab`,所以要從有 `/usr/local/share/rpi5-ab/firmware.list` 的系統開始更新才有效;從更早的系統更新過來時,還要再放一次。
 - 沒有韌體或載入失敗時驅動仍會留著,訊息在 `dmesg | grep hailo`。放好檔案後用 `sysctl dev.hailo.0.load=1` 重試。
 - 核心會把讀過的韌體檔留在記憶體,所以**換掉已讀過的檔案後要重新開機**才會用新的。
 - 韌體載入中不能卸載驅動(`Device busy`),等它完成再試。

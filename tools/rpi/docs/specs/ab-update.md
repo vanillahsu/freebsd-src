@@ -121,6 +121,7 @@ rpi5-ab/packages.py fetch ../../../packages-desktop
 - **確認之前**核對 `rpi_slot`、`/chosen/bootloader/partition` 與實際掛載的根目錄一致。
 - **`autoboot.txt`** 兩種內容長度相同,在一個磁區裡原地改寫;不用改名取代,因為 FAT 會先刪除舊檔。內容不是預期的樣子就拒絕動作。
 - **開機設定:** 使用者的內容放在 `config.user.txt` 和 `/boot/loader.conf.local`,更新時帶到新的那份。直接改過 `config.txt` 或 `loader.conf` 時,`install` 會停下來說明。
+- **`/boot/firmware`:** 映像附的檔案列在 `/usr/local/share/rpi5-ab/firmware.list`。不在清單裡、新系統也沒有的檔案是使用者的,`install` 會複製過去並比對;連結會變成它指向的檔案。
 - 試用失敗的版本保留著,可以再 `try` 一次;從來沒有確認過的版本不能用 `rollback` 變成預設。
 
 ### 簽章
