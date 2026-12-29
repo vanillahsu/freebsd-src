@@ -191,6 +191,95 @@ struct v3d_drm_submit_cl {
 	uint64_t	extensions;	/* 0 */
 };
 
+struct v3d_drm_extension {
+	uint64_t	next;
+	uint32_t	id;
+#define	V3D_DRM_EXT_ID_MULTI_SYNC			0x01
+#define	V3D_DRM_EXT_ID_CPU_INDIRECT_CSD			0x02
+#define	V3D_DRM_EXT_ID_CPU_TIMESTAMP_QUERY		0x03
+#define	V3D_DRM_EXT_ID_CPU_RESET_TIMESTAMP_QUERY	0x04
+#define	V3D_DRM_EXT_ID_CPU_COPY_TIMESTAMP_QUERY		0x05
+#define	V3D_DRM_EXT_ID_CPU_RESET_PERFORMANCE_QUERY	0x06
+#define	V3D_DRM_EXT_ID_CPU_COPY_PERFORMANCE_QUERY	0x07
+	uint32_t	flags;		/* Must be zero */
+};
+
+struct v3d_drm_sem {
+	uint32_t	handle;		/* Syncobj */
+	uint32_t	flags;		/* Reserved */
+	uint64_t	point;		/* For timeline syncobjs */
+	uint64_t	mbz[2];		/* Must be zero */
+};
+
+enum v3d_drm_queue {
+	V3D_DRM_QUEUE_BIN = 0,
+	V3D_DRM_QUEUE_RENDER = 1,
+	V3D_DRM_QUEUE_TFU = 2,
+	V3D_DRM_QUEUE_CSD = 3,
+	V3D_DRM_QUEUE_CACHE_CLEAN = 4,
+	V3D_DRM_QUEUE_CPU = 5
+};
+
+struct v3d_drm_multi_sync {
+	struct v3d_drm_extension base;
+	uint64_t	in_syncs;	/* Array of struct v3d_drm_sem */
+	uint64_t	out_syncs;	/* Array of struct v3d_drm_sem */
+	uint32_t	in_sync_count;
+	uint32_t	out_sync_count;
+	uint32_t	wait_stage;	/* enum v3d_drm_queue */
+	uint32_t	pad;		/* Must be zero */
+};
+
+/* Queues a job to the Texture Formatting Unit (TFU). */
+struct v3d_drm_submit_tfu {
+	uint32_t	icfg;
+	uint32_t	iia;
+	uint32_t	iis;
+	uint32_t	ica;
+	uint32_t	iua;
+	uint32_t	ioa;
+	uint32_t	ios;
+	uint32_t	coef[4];
+	uint32_t	bo_handles[4];	/* First is output, 0 for unused */
+	uint32_t	in_sync;
+	uint32_t	out_sync;
+	uint32_t	flags;
+	uint64_t	extensions;	/* 0 */
+	struct {
+		uint32_t	ioc;
+		uint32_t	pad;
+	} v71;
+};
+
+/* Queues a Compute Shader Dispatch (CSD) job. */
+struct v3d_drm_submit_csd {
+	uint32_t	cfg[7];
+	uint32_t	coef[4];
+	uint64_t	bo_handles;	/* Array of the buffers that it uses */
+	uint32_t	bo_handle_count;
+	uint32_t	in_sync;
+	uint32_t	out_sync;
+	uint32_t	perfmon_id;	/* 0 */
+	uint64_t	extensions;	/* Offset 72, matches Mesa/Linux UAPI */
+	uint32_t	flags;
+	uint32_t	pad;		/* 0 */
+};
+
+/* Queues a CPU-side job described by chained v3d_drm_extension entries. */
+struct v3d_drm_submit_cpu {
+	uint64_t	bo_handles;	/* Array of the buffers that it uses */
+	uint32_t	bo_handle_count;
+	uint32_t	flags;
+	uint64_t	extensions;	/* 0; total 24 bytes */
+};
+
+_Static_assert(__offsetof(struct v3d_drm_submit_csd, extensions) == 72,
+    "v3d_drm_submit_csd.extensions must be at offset 72");
+_Static_assert(sizeof(struct v3d_drm_submit_csd) == 88,
+    "v3d_drm_submit_csd must be 88 bytes");
+_Static_assert(sizeof(struct v3d_drm_submit_cpu) == 24,
+    "v3d_drm_submit_cpu must be 24 bytes");
+
 /* Waits until no job uses the buffer. */
 struct v3d_drm_wait_bo {
 	uint32_t	handle;
@@ -272,5 +361,8 @@ struct v3d_drm_get_bo_offset {
 #define	V3D_DRM_MMAP_BO		_IOWR('d', 0x43, struct v3d_drm_mmap_bo)
 #define	V3D_DRM_GET_PARAM	_IOWR('d', 0x44, struct v3d_drm_get_param)
 #define	V3D_DRM_GET_BO_OFFSET	_IOWR('d', 0x45, struct v3d_drm_get_bo_offset)
+#define	V3D_DRM_SUBMIT_TFU	_IOW('d', 0x46, struct v3d_drm_submit_tfu)
+#define	V3D_DRM_SUBMIT_CSD	_IOW('d', 0x47, struct v3d_drm_submit_csd)
+#define	V3D_DRM_SUBMIT_CPU	_IOW('d', 0x4b, struct v3d_drm_submit_cpu)
 
 #endif /* !_BCM2712_V3D_DRM_H_ */

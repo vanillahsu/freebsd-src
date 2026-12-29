@@ -61,6 +61,28 @@
 #define	V3D_GMP_CFG		0x0604
 #define	 V3D_GMP_CFG_STOP_REQ	(1u << 1)
 
+/* Texture Formatting Unit (TFU), V3D 7.1 hub offsets. */
+#define	V3D_TFU_CS		0x0700
+#define	 V3D_TFU_CS_BUSY	(1u << 0)
+#define	 V3D_TFU_CS_TFURST	(1u << 31)
+#define	V3D_TFU_ICFG		0x0708
+#define	 V3D_TFU_ICFG_IOC	(1u << 0)	/* Interrupt on completion */
+#define	V3D_TFU_IIA		0x070c	/* Input image address */
+#define	V3D_TFU_ICA		0x0710	/* Input chroma address */
+#define	V3D_TFU_IIS		0x0714	/* Input image stride */
+#define	V3D_TFU_IUA		0x0718	/* Input image U-plane address */
+#define	V3D_V7_TFU_IOC		0x071c	/* Image output config (V3D 7.x) */
+#define	V3D_TFU_IOA		0x0720	/* Output image address */
+#define	V3D_TFU_IOS		0x0724	/* Image output size */
+#define	V3D_TFU_COEF0		0x0728
+#define	V3D_TFU_COEF1		0x072c
+#define	V3D_TFU_COEF2		0x0730
+#define	V3D_TFU_COEF3		0x0734
+/*
+ * Offset 0x0704 and any V3D 7.1 TFU status/CRC offsets beyond 0x0734 are
+ * unverified on BCM2712 hardware and omitted intentionally.
+ */
+
 #define	V3D_MMUC_CONTROL	0x1000
 #define	 V3D_MMUC_ENABLE	(1u << 0)
 #define	 V3D_MMUC_FLUSH		(1u << 1)
