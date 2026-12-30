@@ -789,10 +789,21 @@ rpi_hevc_intr(void *arg)
 	ictrl = bus_read_4(sc->intc_res, RPI_HEVC_INTC_ICTRL);
 	if ((ictrl & ARG_IC_ICTRL_ALL_INT_MASK) == 0)
 		return (FILTER_STRAY);
-	bus_write_4(sc->intc_res, RPI_HEVC_INTC_ICTRL, ictrl);
+	/*
+	 * Acknowledge only the pending interrupt status bits (never write back
+	 * unrelated EDGE/EN/reserved bits).  Confirm exact W1C vs. clear-bit
+	 * semantics on real Pi 5 silicon before setting
+	 * RPI_HEVC_HW_SUBMIT_VERIFIED to 1.
+	 */
+	bus_write_4(sc->intc_res, RPI_HEVC_INTC_ICTRL,
+	    ictrl & ARG_IC_ICTRL_ALL_INT_MASK);
 	if ((ictrl & RPI_HEVC_INTC_PHASE2_INT) != 0) {
-		/* Note: switch sc->mtx to a dedicated MTX_SPIN or threaded intr
-		 * before enabling RPI_HEVC_HW_SUBMIT_VERIFIED. */
+		/*
+		 * Note: sc->mtx is MTX_DEF and cannot be acquired in a fast
+		 * interrupt filter.  Switch completion state protection to a
+		 * dedicated MTX_SPIN or move handling to a threaded ithread
+		 * before enabling RPI_HEVC_HW_SUBMIT_VERIFIED.
+		 */
 		sc->hw_busy = false;
 		sc->last_completed_seq = sc->next_job_seq;
 		atomic_add_64(&sc->jobs_completed, 1);

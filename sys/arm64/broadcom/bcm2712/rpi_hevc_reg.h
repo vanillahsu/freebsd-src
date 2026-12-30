@@ -71,6 +71,13 @@
  *
  * [UNVERIFIED] ACTIVE2 EDGE and EN bit positions have not yet been verified
  * verbatim against upstream hevc_d_hw.h or real Pi 5 hardware.
+ *
+ * Clear-status discipline:
+ *   When acknowledging interrupts in ARG_IC_ICTRL, mask the value written
+ *   back to ARG_IC_ICTRL_ALL_INT_MASK rather than echoing the entire snapshot
+ *   so control/enable bits (EDGE/EN) and reserved fields are not altered.
+ *   Exact W1C vs. separate-clear semantics MUST be confirmed on real Pi 5
+ *   silicon before enabling RPI_HEVC_HW_SUBMIT_VERIFIED.
  */
 #define	ARG_IC_ICTRL_ACTIVE1_INT_SET	(1u << 0)	/* [VERIFIED] W1C */
 #define	ARG_IC_ICTRL_ACTIVE1_EDGE_SET	(1u << 1)	/* [VERIFIED] */

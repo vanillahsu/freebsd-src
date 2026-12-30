@@ -790,9 +790,13 @@ rpi_pisp_intr(void *arg)
 	if (sc->mmio_res == NULL)
 		return (FILTER_STRAY);
 	/*
-	 * Placeholder: verify IRQ status/ACK register offsets before enabling
-	 * RPI_PISP_HW_SUBMIT_VERIFIED, and switch sc->mtx to a dedicated
-	 * MTX_SPIN or threaded interrupt handler.
+	 * Placeholder: before enabling RPI_PISP_HW_SUBMIT_VERIFIED:
+	 *  - Verify IRQ status/ACK register offsets and W1C/clear semantics;
+	 *    return FILTER_STRAY when no pending bit is set, and write back
+	 *    only the masked pending status bits when acknowledging.
+	 *  - Synchronize completion updates/wakeup with a dedicated MTX_SPIN
+	 *    or move handling into a threaded interrupt handler (sc->mtx is
+	 *    MTX_DEF and cannot be acquired in a fast filter).
 	 */
 	return (FILTER_STRAY);
 }

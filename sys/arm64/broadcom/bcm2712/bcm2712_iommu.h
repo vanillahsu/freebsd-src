@@ -44,6 +44,8 @@
 
 #define	BCM2712_IOMMU_PAGE_SIZE		4096U
 #define	BCM2712_IOMMU_PAGE_SHIFT	12U
+#define	BCM2712_IOMMU_APERTURE_START	0x00000000ULL
+#define	BCM2712_IOMMU_APERTURE_END	0xffffffffULL
 #define	BCM2712_IOMMU_APERTURE_SIZE	(1ULL << 32)	/* 4 GiB aperture */
 
 /* Protection flags for bcm2712_iommu_map_pages(). */
