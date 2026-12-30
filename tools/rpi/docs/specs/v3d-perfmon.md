@@ -1,6 +1,6 @@
 # `v3d(4)` 效能計數器（Perfmon）實作規格
 
-> 狀態：規劃中（尚未實作）。
+> 狀態：Phase 1 安全 ioctl 骨架已入樹（預設關閉：`hw.v3d.perfmon=0`、`V3D_PERFMON_HW_VERIFIED=0`），所有效能計數器操作仍回傳 `EOPNOTSUPP`。
 > 依據：[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c)、[v3d_drm.h](../../../../sys/arm64/broadcom/bcm2712/v3d_drm.h)、[v3d_reg.h](../../../../sys/arm64/broadcom/bcm2712/v3d_reg.h) 與 [v3dv-vulkan.md](v3dv-vulkan.md)。
 > 本文件定義在 Raspberry Pi 5（BCM2712 / V3D 7.1）上為 `v3d(4)` 補齊 DRM perfmon 與 CPU queue 效能查詢所需的最小介面與驗證範圍。
 
@@ -8,12 +8,12 @@
 
 | 項目 | 目前狀態 | 位置 |
 |---|---|---|
-| `V3D_DRM_PARAM_PERFMON` (`10`) | 回傳 `0` | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L2260-L2264) |
-| `V3D_DRM_PARAM_MAX_PERF_COUNTERS` (`13`) | 回傳 `0` | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L2260-L2264) |
-| `V3D_DRM_PERFMON_CREATE` / `DESTROY` / `GET_VALUES` | 結構與 ioctl 編號已定義於 [v3d_drm.h](../../../../sys/arm64/broadcom/bcm2712/v3d_drm.h)，`v3d_drm_ioctl` 尚未接線 | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L4260-L4295) |
-| `V3D_DRM_EXT_ID_CPU_RESET_PERFORMANCE_QUERY` (`0x06`) | `v3d_cpu_ext_load()` 已做基本欄位檢查；`v3d_drm_submit_cpu()` 與 `v3d_job_exec_cpu()` 皆回傳 `EOPNOTSUPP` | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L2980-L2982)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3453-L3464)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3891-L3896) |
-| `V3D_DRM_EXT_ID_CPU_COPY_PERFORMANCE_QUERY` (`0x07`) | 同上，目前回傳 `EOPNOTSUPP` | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L2980-L2982)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3465-L3480)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3891-L3896) |
-| `perfmon_id`（`SUBMIT_CL` / `SUBMIT_CSD` / `INDIRECT_CSD`） | 非零時回傳 `EINVAL` | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3356)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3699)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3758) |
+| `V3D_DRM_PARAM_PERFMON` (`10`) | 回傳 `0`（待 V3D 7.1 `PCTR` 暫存器驗證與接線後才開放） | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L2270-L2277) |
+| `V3D_DRM_PARAM_MAX_PERF_COUNTERS` (`13`) | 回傳 `0`（同上） | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L2270-L2277) |
+| `V3D_DRM_PERFMON_CREATE` / `DESTROY` / `GET_VALUES` | 已定義 `v3d_perfmon_ioctl()` 並由 `v3d_render_ioctl()` 呼叫，受 `hw.v3d.perfmon=0`（`CTLFLAG_RDTUN`）與 `V3D_PERFMON_HW_VERIFIED=0` 雙重保護；目前不論參數如何皆回傳 `EOPNOTSUPP`（啟用巨集與 tunable 後才執行基本欄位檢查並仍回傳 `EOPNOTSUPP`） | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L404-L411)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L4259-L4293)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L4350) |
+| `V3D_DRM_EXT_ID_CPU_RESET_PERFORMANCE_QUERY` (`0x06`) | `v3d_cpu_ext_load()` 已做基本欄位檢查；`v3d_drm_submit_cpu()` 與 `v3d_job_exec_cpu()` 皆回傳 `EOPNOTSUPP` | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3476-L3477) |
+| `V3D_DRM_EXT_ID_CPU_COPY_PERFORMANCE_QUERY` (`0x07`) | 同上，目前回傳 `EOPNOTSUPP` | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3488-L3489) |
+| `perfmon_id`（`SUBMIT_CL` / `SUBMIT_CSD` / `INDIRECT_CSD`） | 非零時回傳 `EINVAL` | [v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3372)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3715)、[v3d.c](../../../../sys/arm64/broadcom/bcm2712/v3d.c#L3774) |
 | `v3d_reg.h` PCTR 暫存器 | 尚未定義任何 `PCTR` / `PERFMON` 暫存器 | [v3d_reg.h](../../../../sys/arm64/broadcom/bcm2712/v3d_reg.h) |
 
 UAPI 結構現況：

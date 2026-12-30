@@ -400,6 +400,16 @@ static int v3d_multisync_enable = 0;
 SYSCTL_INT(_hw_v3d, OID_AUTO, multisync, CTLFLAG_RDTUN, &v3d_multisync_enable,
     0, "Enable V3D_DRM_EXT_ID_MULTI_SYNC and report V3D_DRM_PARAM_MULTISYNC");
 
+/* Set to 1 only after V3D 7.1 PCTR registers are verified on hardware. */
+#ifndef V3D_PERFMON_HW_VERIFIED
+#define	V3D_PERFMON_HW_VERIFIED	0
+#endif
+
+static int v3d_perfmon_enable = 0;
+SYSCTL_INT(_hw_v3d, OID_AUTO, perfmon, CTLFLAG_RDTUN, &v3d_perfmon_enable, 0,
+    "Enable V3D_DRM_PERFMON_* ioctl skeleton (stubbed; returns EOPNOTSUPP "
+    "until V3D 7.1 PCTR registers are verified)");
+
 static u_int v3d_step_delay = V3D_STEP_DELAY;
 SYSCTL_UINT(_hw_v3d, OID_AUTO, step_delay, CTLFLAG_RDTUN, &v3d_step_delay, 0,
     "Pause before each step of the power-up and the power-down (ms)");
@@ -2259,6 +2269,12 @@ v3d_drm_get_param(struct v3d_client *client, struct v3d_drm_get_param *arg)
 		break;
 	case V3D_DRM_PARAM_PERFMON:
 	case V3D_DRM_PARAM_MAX_PERF_COUNTERS:
+		/*
+		 * Keep reporting 0 until V3D 7.1 PCTR registers are verified
+		 * and wired up.
+		 */
+		arg->value = 0;
+		break;
 	case V3D_DRM_PARAM_SUPER_PAGES:
 		arg->value = 0;
 		break;
@@ -4241,6 +4257,42 @@ v3d_syncobj_ioctl(struct v3d_client *client, u_long cmd, caddr_t data,
 }
 
 static int
+v3d_perfmon_ioctl(struct v3d_client *client __unused, u_long cmd, caddr_t data)
+{
+	struct v3d_drm_perfmon_create *create;
+	struct v3d_drm_perfmon_destroy *destroy;
+	struct v3d_drm_perfmon_get_values *get_values;
+
+	switch (cmd) {
+	case V3D_DRM_PERFMON_CREATE:
+		if (v3d_perfmon_enable == 0 || !V3D_PERFMON_HW_VERIFIED)
+			return (EOPNOTSUPP);
+		create = (struct v3d_drm_perfmon_create *)data;
+		if (create->ncounters == 0 ||
+		    create->ncounters > V3D_DRM_MAX_PERF_COUNTERS)
+			return (EINVAL);
+		return (EOPNOTSUPP);
+	case V3D_DRM_PERFMON_DESTROY:
+		if (v3d_perfmon_enable == 0 || !V3D_PERFMON_HW_VERIFIED)
+			return (EOPNOTSUPP);
+		destroy = (struct v3d_drm_perfmon_destroy *)data;
+		if (destroy->id == 0)
+			return (EINVAL);
+		return (EOPNOTSUPP);
+	case V3D_DRM_PERFMON_GET_VALUES:
+		if (v3d_perfmon_enable == 0 || !V3D_PERFMON_HW_VERIFIED)
+			return (EOPNOTSUPP);
+		get_values = (struct v3d_drm_perfmon_get_values *)data;
+		if (get_values->id == 0 || get_values->pad != 0 ||
+		    get_values->values_ptr == 0)
+			return (EINVAL);
+		return (EOPNOTSUPP);
+	default:
+		return (ENOIOCTL);
+	}
+}
+
+static int
 v3d_render_ioctl(struct cdev *cdev, u_long cmd, caddr_t data, int fflag,
     struct thread *td)
 {
@@ -4293,6 +4345,9 @@ v3d_render_ioctl(struct cdev *cdev, u_long cmd, caddr_t data, int fflag,
 		return (v3d_drm_prime_from_fd(client,
 		    (struct v3d_drm_prime_handle *)data, td));
 	error = v3d_syncobj_ioctl(client, cmd, data, td);
+	if (error != ENOIOCTL)
+		return (error);
+	error = v3d_perfmon_ioctl(client, cmd, data);
 	if (error != ENOIOCTL)
 		return (error);
 
