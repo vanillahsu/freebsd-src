@@ -104,7 +104,7 @@
 
 | 相依項目 | 現行狀態 | 說明 |
 |---|---|---|
-| `libdrm` `2.4.134` | **已具備**（含 `libdrm.pc` 與 FreeBSD platform 修補） | 已在虛擬機（模擬的 GPU）確認可載入並列出裝置；仍須在 Pi 5 實機確認 [libdrm-2.4.134-freebsd-platform.patch](../../libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch) 已涵蓋 `v3dv` 呼叫的 `drmSyncobj*`、`drmGetDevice2`（`DRM_BUS_PLATFORM`）與 `renderD128` 探測路徑 |
+| `libdrm` `2.4.134` | **已具備**（含 `libdrm.pc` 與 FreeBSD platform 修補） | 已於 2026-12-30 在 Pi 5 實機確認 `v3dv` 可列出並建立裝置、提交工作；尚未逐一確認 [libdrm-2.4.134-freebsd-platform.patch](../../libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch) 已涵蓋 `v3dv` 呼叫的 `drmSyncobj*`、`drmGetDevice2`（`DRM_BUS_PLATFORM`）與 `renderD128` 探測路徑 |
 | `zlib` | **已具備**（取自 `$O/usr/libdata/pkgconfig/zlib.pc`） | `shader-cache` 與 `v3dv` 皆會用到 |
 | `wayland-client` / `wayland-protocols` / `libepoll-shim` / `libffi` | **已具備** | 供 Wayland WSI 連結；`wayland-protocols` `1.49` 已足夠新 |
 | `vulkan-headers` | **未具備** | 編譯期不一定強制（Mesa 內附 Vulkan XML registry 與 `include/vulkan/`），若使用系統 ICD loader 測試才需要 |
@@ -132,7 +132,7 @@
 
 | `v3dv` 欄位 | `v3d_drm.h` 列舉值 | `v3d.c` 回傳邏輯 | 對應 ioctl 分派（`v3d.c`） | 目前狀態 |
 |---|---|---|---|---|
-| `has_tfu` | `V3D_DRM_PARAM_TFU` (`7`) | `v3d_tfu_enable != 0 ? 1 : 0` | `hw.v3d.tfu=0` 預設回傳 `EOPNOTSUPP`；開啟後呼叫 `v3d_drm_submit_tfu()` | **已實作，預設關閉**（`hw.v3d.tfu`，待 Pi 5 實機驗證輸出與桌面 mipmap） |
+| `has_tfu` | `V3D_DRM_PARAM_TFU` (`7`) | `v3d_tfu_enable != 0 ? 1 : 0` | `hw.v3d.tfu=0` 預設回傳 `EOPNOTSUPP`；開啟後呼叫 `v3d_drm_submit_tfu()` | **已實作，預設關閉**（`hw.v3d.tfu`，2026-12-30 於實機驗證輸出與 mipmap） |
 | `has_csd` | `V3D_DRM_PARAM_CSD` (`8`) | `v3d_csd_enable != 0 ? 1 : 0` | `hw.v3d.csd=0` 預設回傳 `EOPNOTSUPP`；開啟後呼叫 `v3d_drm_submit_csd()` | **已實作，預設關閉**（`hw.v3d.csd`，`CTLFLAG_RDTUN`；拒絕非零 `coef[0..3]`） |
 | `has_cache_flush` | `V3D_DRM_PARAM_CACHE_FLUSH` (`9`) | `arg->value = 1;` | 每個 job 前後皆執行 cache invalidate/clean | **已滿足** |
 | `has_multisync` | `V3D_DRM_PARAM_MULTISYNC` (`11`) | `v3d_multisync_enable != 0 ? 1 : 0` | 依 `hw.v3d.multisync` 決定是否解析 `V3D_DRM_SUBMIT_EXTENSION` | **已實作，預設關閉**（`hw.v3d.multisync`，`CTLFLAG_RDTUN`） |
@@ -145,7 +145,7 @@
 - `V3D_DRM_PARAM_GLOBAL_RESETS` (`15`) / `V3D_DRM_PARAM_CONTEXT_RESETS` (`16`)：已實作。
 - **`syncobj` fd 互轉（已實作）**：`v3d_drm_syncobj_convert()` 已同時支援 `V3D_DRM_SYNCOBJ_SYNC_FILE`（`0x01`）與 `flags == 0` 的 `OPAQUE_FD`（每次匯入皆配置新 handle）。
 
-> 結論：**`hw.v3d.cpu_queue=1` 目前僅用於啟動測試（子操作皆回傳 `EOPNOTSUPP`，執行到會導致 `v3dv` device lost）；`hw.v3d.tfu=1` 尚未在 Pi 5 實機驗證輸出與桌面 mipmap。**
+> 結論：**`hw.v3d.cpu_queue=1` 目前僅用於啟動測試（子操作皆回傳 `EOPNOTSUPP`，執行到會導致 `v3dv` device lost）；`hw.v3d.tfu=1` 已於 2026-12-30 在 Pi 5 實機驗證輸出與 mipmap，尚未長時間測試。**
 
 ---
 
@@ -170,11 +170,12 @@
      - `hw.v3d.render_node=1`
      - `hw.v3d.csd=1`
      - `hw.v3d.multisync=1`
-     - （待 Phase 3 完成後確認 TFU / CPU queue 已回報 `1`）
+     - `hw.v3d.tfu=1`
+     - `hw.v3d.cpu_queue=1`
    - 安裝 `vulkan-loader` 與 `vulkan-tools`（若未內含於系統），執行：
 
      ```sh
-     sysctl hw.v3d.csd hw.v3d.multisync
+     sysctl hw.v3d.csd hw.v3d.multisync hw.v3d.tfu hw.v3d.cpu_queue
      ls -l /dev/dri/renderD128
      VK_ICD_FILENAMES=/path/to/broadcom_icd.aarch64.json \
        VK_LOADER_DEBUG=error,warn \
