@@ -34,6 +34,7 @@
 | 桌面版 OpenGL(`gpu-run wlgl`,2026-12-27) | 同上,經由官方套件 `libglvnd` 1.7.0。V3D 7.1.10.2 回報 OpenGL 3.1,包含固定管線與 `glBegin`:800×600 視窗、1920×1080 全螢幕與 10-bit 顏色都是每秒 60 張(第一次執行有一次停頓 332 ms,原因不明,重測時沒有再出現),像素檢查全部通過,GPU 沒有失敗的工作或重置。30 秒內改變視窗大小 250 次,仍是每秒 60 張,最長間隔 18 ms |
 | 桌面程式自動用 GPU(不加 `gpu-run`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),`labwc` 0.20.3,一般使用者。`wlgl`(OpenGL 3.1)與 `wlgles`(OpenGL ES 3.0)都由 V3D 7.1.10.2 繪圖,像素檢查全部通過,每秒 59 到 60 張;從 `labwc` 選單開的終端機也一樣。第一次執行 `wlgl` 有一次停頓 179 ms,後兩次最長間隔 17 ms;先前第一次執行也停頓過,原因不明。只用自己的測試程式測過,還沒有測實際的應用程式 |
 | A/B 更新 desktop-8(`ba223d50021`,2026-12-30) | `RPI5-NODEBUG`。更新後自動確認並成為預設系統。Hailo-8 重新載入韌體 4.24.0 正常,約 42 °C;GPU 的 `computetest`、`rendertest`、`triangletest` 各一輪全部通過,沒有失敗的工作、重設或 MMU 錯誤;Wi-Fi 的 `link_rate` 讀到 `866`;閒置降頻輪詢可運作,但延遲變長,不建議開啟(見「傳輸速度」) |
+| A/B 更新 desktop-9(`12855c98d2e`,2026-12-30) | `RPI5-NODEBUG`。更新後自動確認並成為預設系統。預設設定下 GPU 沒有失敗的工作、重設或 MMU 錯誤。開啟 `hw.v3d.csd` 與 `hw.v3d.multisync` 後,`drmcsd`、`drmjob`、`drmtest` 各一輪全部通過;同樣的設定接著使用桌面數分鐘,GPU 多完成 1,483 個工作,沒有新的錯誤或重設。還沒有長時間測試 |
 | HEVC 解碼器與 IOMMU 驅動(`rpi_hevc`、`bcm2712_iommu`,2026-12-30) | `RPI5-NODEBUG`,只測載入、讀取與卸載,**還不能解碼影片**。`rpi_hevc` 預設停用;設 `hw.rpi_hevc.enable=1` 後狀態為 `ready`,韌體回報時脈約 910 MHz,`/dev/hevc0` 出現;兩種設定都能正常卸載。設 `hw.bcm2712_iommu.enable=1` 後讀取三個 IOMMU 的暫存器沒有當機:`CTRL` 都是 0(關閉),`ADDR_CAP` 都是 `0xfff`。沒有寫入 IOMMU,也沒有讀取解碼器與快取控制器的暫存器 |
 
 ## 建置
@@ -266,6 +267,8 @@ mount -ur /
 | `hw.v3d.userdev_mem` | 256 | 所有程式合計可配置的 GPU 記憶體(MB) |
 | `hw.v3d.render_node` | 0 | 建立 `/dev/dri/renderD128`,只有 root 可用 |
 | `hw.v3d.render_mem` | 0 | render node 合計可配置的記憶體(MB),0 表示系統記憶體的一半 |
+| `hw.v3d.csd` | 0 | render node 接受運算工作(`SUBMIT_CSD`)。給之後的 Vulkan 驅動用,桌面不需要 |
+| `hw.v3d.multisync` | 0 | render node 的工作可以等待與通知多個 syncobj。給之後的 Vulkan 驅動用,桌面不需要 |
 | `hw.v3d.boost` | 1 | GPU 有工作時要求最高時脈(960 MHz),閒置 1 秒後降回。設為 0 則只跟著 CPU 升降 |
 | `hw.v3d.step_delay` | 50 | 開關 GPU 時每一步之前停多久(ms) |
 | `hw.rpi_kms.enable` | 0 | 載入 `rpi_kms` 時建立顯示裝置 `/dev/dri/card1`,只有 root 可用 |
@@ -618,12 +621,14 @@ dmesg | grep v3d
 - binner 記憶體不足時,每次補 256 KB 後繼續。
 - 工作停住(0.5 到 1 秒沒有進展)或存取錯誤位址時,重設 GPU,把錯誤記在該工作的 sync file,然後執行下一個。
 - 緩衝區可以用描述子(PRIME)分享給其他程式與 `rpi_kms`,已在實機搭配 `rpi_kms` 使用。
-- 還沒有的功能會如實回報為不支援:TFU、compute、multisync、timeline syncobj。
+- 運算工作(`SUBMIT_CSD`)與 multisync 已實作,預設關閉。載入 `v3d` 前設定 `hw.v3d.csd=1`、`hw.v3d.multisync=1` 才會開啟;Mesa 的 OpenGL 驅動偵測到後也可能使用它們。
+- 還沒有的功能會如實回報為不支援:TFU、CPU queue、timeline syncobj。
 - libdrm 在 FreeBSD 上只認 PCI 裝置,需要套用 `libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch`。它讀取 `hw.dri.0.busid` 與 `hw.dri.0.compatible`。
-- 測試程式:`src/tools/tools/v3dtest/` 的 `drmtest.c`(緩衝區)、`drmjob.c`(工作與同步),以及 `libdrm-rpi5/drm-check.c`(libdrm)。
+- 測試程式:`src/tools/tools/v3dtest/` 的 `drmtest.c`(緩衝區)、`drmjob.c`(工作與同步)、`drmcsd.c`(運算工作與 multisync),以及 `libdrm-rpi5/drm-check.c`(libdrm)。
 - 緩衝區部分於 2026-12-26 在實機(`RPI5-NODEBUG`)全部通過;修補後的 libdrm 找到 `/axi/v3d@2000000`。
 - 工作與同步部分於 2026-12-26 在實機(`RPI5-NODEBUG`)全部通過,包括 binner 補記憶體、工作停住與存取錯誤位址;40 個小工作平均各 36 µs。
-- 同一次測試中,`/dev/v3d0` 有一次讀取被 MMU 擋下,工作卻回報成功:推測是 hub 的中斷比工作結束晚處理。現在工作結束時會直接讀取 hub 的狀態,次數在 `dev.v3d.0.late_faults`。2026-12-27 在實機重測三輪全部通過(含 150 次連續的錯誤讀取),但 `late_faults` 都是 0,所以推測的原因還沒有在實機得到證實。
+- 運算工作與 multisync 於 2026-12-30 在實機(`RPI5-NODEBUG`,兩個設定都開啟)全部通過:100 輪運算的結果都正確,存取錯誤位址後能恢復,繪圖與運算工作各等待 3 個、通知 3 個 syncobj。
+- 2026-12-26 的測試中,`/dev/v3d0` 有一次讀取被 MMU 擋下,工作卻回報成功:推測是 hub 的中斷比工作結束晚處理。現在工作結束時會直接讀取 hub 的狀態,次數在 `dev.v3d.0.late_faults`。2026-12-27 在實機重測三輪全部通過(含 150 次連續的錯誤讀取),但 `late_faults` 都是 0,所以推測的原因還沒有在實機得到證實。
 - 規劃與介面細節:[specs/v3d-mesa-interface.md](specs/v3d-mesa-interface.md)。
 
 ### 顯示裝置(`/dev/dri/card1`,`rpi_kms`)

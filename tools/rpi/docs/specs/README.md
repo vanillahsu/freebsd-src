@@ -7,13 +7,13 @@
 | 文件 | 涵蓋範圍 | 狀態 | 備註 |
 |---|---|---|---|
 | [graphics-vc6-v3d-iommu.md](graphics-vc6-v3d-iommu.md) | BCM2712 IOMMU、V3D 7.1 3D 加速、VC6 / HVS / HDMI KMS 顯示管線與 `bcm2712_hdmi_audio` 協作 | Draft（待審閱與拍板 ABI） | 工程量最大，前置基線 `v3d` 自我測試已於實機通過 |
-| [v3dv-vulkan.md](v3dv-vulkan.md) | 在 `v3d(4)` 上 bring up Mesa `v3dv`（Vulkan）：`SUBMIT_TFU` / `SUBMIT_CSD` / `SUBMIT_CPU`、`multi_sync`、cache flush 與 syncobj 缺口及 Phase 1–4 計畫 | Phase 1 完成；Phase 2 `hw.v3d.csd`/`multisync` 預設關閉已實作 | 已修 `V3D_DRM_SUBMIT_EXTENSION` 與 CSD 等待放鎖；待補正式測試與重測桌面 |
+| [v3dv-vulkan.md](v3dv-vulkan.md) | 在 `v3d(4)` 上 bring up Mesa `v3dv`（Vulkan）：`SUBMIT_TFU` / `SUBMIT_CSD` / `SUBMIT_CPU`、`multi_sync`、cache flush 與 syncobj 缺口及 Phase 1–4 計畫 | Phase 1 完成；Phase 2 `hw.v3d.csd`/`multisync` 預設關閉已實作 | 測試 `drmcsd` 於 2026-12-30 在實機通過，兩者開啟時桌面數分鐘無 GPU 錯誤；待長時間測試與 Phase 3 |
 | [rp1-i2s.md](rp1-i2s.md) | RP1 `snps,designware-i2s` 與 FreeBSD `sound(4)` 整合、時脈樹、DMA/polling 路徑、pinmux 與 DT overlay | 播放已實作，QEMU 驗證，待實機 | 風險低、獨立性高，可與主線驗證並行推進 |
 | [rp1-pio.md](rp1-pio.md) | RP1 `raspberrypi,rp1-pio` 韌體 mailbox IPC、`/dev/pio*` ioctl 介面與核心消費者 | Draft（待審閱） | 依賴官方 DT/overlay 與實機驗證 |
 | [bhyve-vgicv2.md](bhyve-vgicv2.md) | FreeBSD arm64 `vmm` / `bhyve` 新增 `vgic_v2.c` 後端以支援 Pi 5（GIC-400） | 已實作，實機測試通過 | 可先於 QEMU 開發驗證，須評估 upstream vs out-of-tree 策略 |
 | [ab-update.md](ab-update.md) | 整套系統的 A/B 線上更新:分割區、`tryboot`、試用與退回,參考 Nerves | `tryboot` 已在實機證實，更新、試用、退回在虛擬機與實機成功 | 板子上測 `config.user.txt` 的 `include` 與關機途中當住 |
 | [rpi-hevc-dec.md](rpi-hevc-dec.md) | BCM2712 4K60 HEVC 硬體解碼器（`brcm,bcm2712-hevc-dec`）：原生 `/dev/hevc0` ioctl、獨立 `bcm2712_iommu.ko` 與 `hevctest` smoke test | 基礎已實作，編譯驗證通過，待實機 | `RPI5`/`RPI5-NODEBUG` `rc=0`（`bcm2712_iommu.ko` + `rpi_hevc.ko`），`hevctest` 交叉編譯零警告；預設 `enable=0`，待實機驗證 |
-| [pisp-be.md](pisp-be.md) | BCM2712 PiSP BE ISP（`raspberrypi,pispbe`）：共用 `iommu2`、原生 `/dev/pisp0` ioctl、`bcm2835_firmware` clock ID `7`、`rp1_csi` 與 `v3d_dmabuf` 零複製整合及 Phase 0–3 計畫 | Phase 1 `rpi_pisp.ko` 骨架完成（預設關閉） | 預設 `hw.rpi_pisp.enable=0`；`pisptest` 與實機驗證待補 |
+| [pisp-be.md](pisp-be.md) | BCM2712 PiSP BE ISP（`raspberrypi,pispbe`）：共用 `iommu2`、原生 `/dev/pisp0` ioctl、`bcm2835_firmware` clock ID `7`、`rp1_csi` 與 `v3d_dmabuf` 零複製整合及 Phase 0–3 計畫 | Phase 1 `rpi_pisp.ko` 骨架完成（預設關閉） | 預設 `hw.rpi_pisp.enable=0`；`pisptest` 已於軟體模型通過，實機驗證待補 |
 | [rp1-dsi.md](rp1-dsi.md) | RP1 MIPI DSI 顯示面板（`raspberrypi,rp1dsi`）：`MIPICFG` 互斥契約、`rp1_clk` MIPI 時脈缺口、面板／背光／觸控 I2C 與 `rpi_kms` 整合及 Phase 0–3 計畫 | Draft（待審閱與實體 DSI 面板） | CAM/DISP 0/1 與 `rp1_csi` 互斥；`RP1_PLL_VIDEO*` / `DSI_BYTECLOCK` 尚未實作 |
 | [hailo-enhancements.md](hailo-enhancements.md) | Hailo-8（`hailo`）後續強化規格：錯誤計數 sysctl、DMA 時間戳記、連續記憶體池、`v3d_dmabuf` 零複製與實機驗證計畫 | Draft（`fw_timeouts`/`fw_errors`/`reset_count` 已實作） | 維持 root-only 與單一 DMA 擁有者安全模型 |
 | [wifi-cywfm-improvements.md](wifi-cywfm-improvements.md) | `cywfm` Wi-Fi 驅動唯讀盤點與改善建議：WPA3-SAE 就緒狀態、5 GHz TX 波動瓶頸、Join 認證逾時 knobs、IPv6 `radix6` 與 `MMCCAM` 狀態 | Audit Complete（待實機實驗與後續改進） | 唯讀盤點原始碼與既有問題；含下一步 sysctl 實機診斷建議 |
