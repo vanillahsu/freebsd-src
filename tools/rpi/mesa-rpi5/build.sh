@@ -4,13 +4,14 @@
 # display with GBM (kms).  Needs the results of
 # build-world.sh and the GPU modules of build-kernel.sh.  Installs nothing.
 # usage: sh build.sh work-directory (new or empty)
+# set WITH_VULKAN=1 to also build and stage the Broadcom Vulkan driver (v3dv)
 set -e
 T=$(cd "$(dirname "$0")" && pwd); SRC=$(cd "$T/../../.." && pwd)
 R=$(cd "${RPI_WORK:-$SRC/..}" && pwd)
 [ -n "$1" ] || { echo "usage: sh build.sh work-directory"; exit 1; }
 mkdir -p "$1"; W=$(cd "$1" && pwd); D=$R/mesa-rpi5/distfiles
 [ -z "$(ls -A "$W")" ] || { echo "$W is not empty"; exit 1; }
-A=$R/obj$SRC/arm64.aarch64; O=$A/tmp; P=/opt/v3d-mesa; J=${J:-10}
+A=$R/obj$SRC/arm64.aarch64; O=$A/tmp; P=/opt/v3d-mesa; J=${J:-10}; WITH_VULKAN=${WITH_VULKAN:-0}
 [ -f "$D/libglvnd-1.7.0.pkg" ] || { echo "sh setup.sh mesa tells what is missing"; exit 1; }
 (cd "$D" && shasum -a 256 -c -s "$T/distfiles/SHA256SUMS")
 
@@ -22,6 +23,7 @@ mkdir "$W/src" "$W/bison-obj" "$W/pc"
 for f in bison-3.8.2 libdrm-2.4.134 mesa-26.3.3; do tar xf "$D/$f.tar.xz" -C "$W/src"; done
 (cd "$W/bison-obj" && ../src/bison-3.8.2/configure --prefix="$W/bison" --disable-nls --disable-dependency-tracking && make -j$J && make install) > "$W/bison.log" 2>&1
 (cd "$W/src/libdrm-2.4.134" && patch -s -p1 < "$T/../libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch")
+(cd "$W/src/mesa-26.3.3" && patch -s -p1 < "$T/mesa-26.3.3-freebsd-clock-monotonic-raw.patch")
 # Official packages of FreeBSD, only to link with: nothing of them runs here.
 Y=$W/wayland; mkdir "$Y"
 for f in wayland-1.26.0_1 wayland-protocols-1.49 libffi-3.8.2 libepoll-shim-0.0.20240608 libglvnd-1.7.0; do
@@ -83,6 +85,16 @@ mesa() {	# name glvnd
 # Only its libEGL_mesa differs, which works with the libgallium of the first.
 DEST=$W/stage; mesa mesa disabled
 DEST=$W/stage-glvnd; mesa mesa-glvnd enabled
+if [ "$WITH_VULKAN" = 1 ]; then
+	# Separate opt-in stage for the Broadcom Vulkan ICD (v3dv).
+	DEST=$W/stage-vulkan; build mesa-vulkan mesa-26.3.3 \
+	    -Dglvnd=disabled -Dgallium-drivers= -Dvulkan-drivers=broadcom -Dvulkan-layers= \
+	    -Dplatforms=wayland -Dlegacy-wayland= \
+	    -Degl=disabled -Dgles2=disabled -Dgles1=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled \
+	    -Dllvm=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dzstd=disabled -Dzlib=enabled -Dshader-cache=enabled \
+	    -Dlibunwind=disabled -Dvalgrind=disabled -Dlmsensors=disabled -Ddisplay-info=disabled -Dxlib-lease=disabled \
+	    -Dspirv-tools=disabled -Dbuild-tests=false -Dvideo-codecs= -Dallow-kcmp=disabled
+fi
 
 echo "== package"
 G=$W/pack/gles; L=$W/stage$P; mkdir -p "$G/lib"
@@ -125,4 +137,20 @@ $CC -o "$k/asuser" "$T/asuser.c" -lutil
 cp "$T/kms-test.sh" "$k/test.sh"; cp "$T/desktop.sh" "$k/"
 for K in RPI5 RPI5-NODEBUG; do cp "$A/sys/$K/modules$SRC/sys/modules/rpi_kms/rpi_kms.ko" "$k/$K/"; done
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname wheel -cJf "$W/rpi5-kms-test.txz" -C "$W/packk" kms
+if [ "$WITH_VULKAN" = 1 ]; then
+	echo "== vulkan package"
+	V=$W/packv/vulkan; VL=$W/stage-vulkan$P
+	mkdir -p "$V/lib/wayland" "$V/share/vulkan/icd.d"
+	cp -L "$VL/lib/libvulkan_broadcom.so" "$V/lib/libvulkan_broadcom.so"
+	"$O/usr/bin/llvm-objcopy" --strip-unneeded "$V/lib/libvulkan_broadcom.so"
+	cp -L "$L/lib/libdrm.so.2" "$V/lib/wayland/libdrm.so.2"
+	"$O/usr/bin/llvm-objcopy" --strip-unneeded "$V/lib/wayland/libdrm.so.2"
+	for l in libwayland-client.so.0 libepoll-shim.so.0 libffi.so.8; do
+		cp -L "$Y/usr/local/lib/$l" "$V/lib/wayland/$l"
+	done
+	sed 's|"library_path"[[:space:]]*:[[:space:]]*"[^"]*"|"library_path": "../../../lib/libvulkan_broadcom.so"|' \
+	    "$VL/share/vulkan/icd.d/broadcom_icd.aarch64.json" \
+	    > "$V/share/vulkan/icd.d/broadcom_icd.aarch64.json"
+	COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname wheel -cJf "$W/rpi5-vulkan-test.txz" -C "$W/packv" vulkan
+fi
 ls -l "$W"/rpi5-*-test.txz
