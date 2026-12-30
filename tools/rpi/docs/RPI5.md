@@ -270,10 +270,10 @@ mount -ur /
 | `hw.v3d.userdev_mem` | 256 | 所有程式合計可配置的 GPU 記憶體(MB) |
 | `hw.v3d.render_node` | 0 | 建立 `/dev/dri/renderD128`,只有 root 可用 |
 | `hw.v3d.render_mem` | 0 | render node 合計可配置的記憶體(MB),0 表示系統記憶體的一半 |
-| `hw.v3d.csd` | 0 | render node 接受運算工作(`SUBMIT_CSD`)。Vulkan 需要,桌面不需要 |
-| `hw.v3d.multisync` | 0 | render node 的工作可以等待與通知多個 syncobj。Vulkan 需要,桌面不需要 |
-| `hw.v3d.tfu` | 0 | render node 接受 TFU 工作(複製與轉換圖片、產生 mipmap)。Vulkan 需要;開啟後桌面的 OpenGL 也會使用 |
-| `hw.v3d.cpu_queue` | 0 | render node 接受 CPU queue 工作(計時查詢與間接運算,2026-12-30 於實機通過;效能查詢仍回傳 `EOPNOTSUPP`) |
+| `hw.v3d.csd` | 0 | render node 接受運算工作(`SUBMIT_CSD`)。Vulkan 需要,桌面不需要。映像已設為 1 |
+| `hw.v3d.multisync` | 0 | render node 的工作可以等待與通知多個 syncobj。Vulkan 需要,桌面不需要。映像已設為 1 |
+| `hw.v3d.tfu` | 0 | render node 接受 TFU 工作(複製與轉換圖片、產生 mipmap)。Vulkan 需要;開啟後桌面的 OpenGL 也會使用。映像已設為 1 |
+| `hw.v3d.cpu_queue` | 0 | render node 接受 CPU queue 工作(計時查詢與間接運算,2026-12-30 於實機通過;效能查詢仍回傳 `EOPNOTSUPP`)。映像已設為 1 |
 | `hw.v3d.boost` | 1 | GPU 有工作時要求最高時脈(960 MHz),閒置 1 秒後降回。設為 0 則只跟著 CPU 升降 |
 | `hw.v3d.step_delay` | 50 | 開關 GPU 時每一步之前停多久(ms) |
 | `hw.rpi_kms.enable` | 0 | 載入 `rpi_kms` 時建立顯示裝置 `/dev/dri/card1`,只有 root 可用 |
@@ -626,9 +626,9 @@ dmesg | grep v3d
 - binner 記憶體不足時,每次補 256 KB 後繼續。
 - 工作停住(0.5 到 1 秒沒有進展)或存取錯誤位址時,重設 GPU,把錯誤記在該工作的 sync file,然後執行下一個。
 - 緩衝區可以用描述子(PRIME)分享給其他程式與 `rpi_kms`,已在實機搭配 `rpi_kms` 使用。
-- 運算工作(`SUBMIT_CSD`)與 multisync 已實作,預設關閉。載入 `v3d` 前設定 `hw.v3d.csd=1`、`hw.v3d.multisync=1` 才會開啟;Mesa 的 OpenGL 驅動偵測到後也可能使用它們。
-- TFU 已實作,預設關閉,載入前設定 `hw.v3d.tfu=1` 才會開啟。
-- CPU queue(`hw.v3d.cpu_queue`):計時查詢(`TIMESTAMP_QUERY`、`RESET_TIMESTAMP_QUERY`、`COPY_TIMESTAMP_QUERY`)與間接運算(`INDIRECT_CSD`)已實作,2026-12-30 於實機通過,尚未長時間測試;效能查詢仍回傳 `EOPNOTSUPP`。
+- 運算工作(`SUBMIT_CSD`)與 multisync 已實作,驅動預設關閉(新 Pi 5 映像已在 `loader.conf` 設為 1)。載入 `v3d` 前設定 `hw.v3d.csd=1`、`hw.v3d.multisync=1` 才會開啟;Mesa 的 OpenGL 驅動偵測到後也可能使用它們。
+- TFU 已實作,驅動預設關閉(新 Pi 5 映像已在 `loader.conf` 設為 1),載入前設定 `hw.v3d.tfu=1` 才會開啟。
+- CPU queue(`hw.v3d.cpu_queue`):驅動預設關閉(新 Pi 5 映像已在 `loader.conf` 設為 1);計時查詢(`TIMESTAMP_QUERY`、`RESET_TIMESTAMP_QUERY`、`COPY_TIMESTAMP_QUERY`)與間接運算(`INDIRECT_CSD`)已實作,2026-12-30 於實機通過,尚未長時間測試;效能查詢仍回傳 `EOPNOTSUPP`。
 - Vulkan(Mesa `v3dv`,以 `WITH_VULKAN=1` 建置)需要上述四個設定都開啟。桌面映像裡有 Vulkan loader,但沒有附 `v3dv` 驅動;建置出的 `rpi5-vulkan-test.txz` 含驅動與 `vkgfxtest`、`vkwsi` 兩個測試,執行方式見程式開頭的說明。
 - 還沒有的功能會如實回報為不支援:timeline syncobj。
 - libdrm 在 FreeBSD 上只認 PCI 裝置,需要套用 `libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch`。它讀取 `hw.dri.0.busid` 與 `hw.dri.0.compatible`。

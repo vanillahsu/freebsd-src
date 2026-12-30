@@ -139,6 +139,11 @@ hw.cywfm.f2_block=1
 hw.cywfm.glom_rx=1
 hw.cywfm.bus_hs=1
 hw.cywfm.poll_ms=1
+# V3D features tested on a board (desktop-11, desktop-12)
+hw.v3d.csd=1
+hw.v3d.multisync=1
+hw.v3d.tfu=1
+hw.v3d.cpu_queue=1
 
 # Change one of these at a time, after a boot with the defaults worked.
 #hw.bcm2712_gpio.aon=1			# activity LED, SD card power control
