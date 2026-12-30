@@ -61,6 +61,7 @@ struct hailo_softc {
 	bool			was_reset;	/* No network is active */
 	bool			cleared;	/* No network is loaded */
 	bool			lost;		/* DMA cannot be stopped */
+	bool			reload;		/* Was reset, needs its firmware */
 	uint32_t		enabled;	/* Channels, also under mtx */
 	struct hailo_channel	*channels[HAILO_CHANNELS];
 	LIST_HEAD(, hailo_buffer) buffers;
@@ -72,7 +73,9 @@ struct hailo_softc {
 	u_int			buffer_count;	/* These three for sysctl */
 	u_int			list_count;
 	u_int			transfers;
+	u_int			network_resets;
 	u_int			forced_stops;
+	u_int			channel_stops;
 };
 
 /* One open of the device */
@@ -89,6 +92,7 @@ SYSCTL_DECL(_hw_hailo);
 void	hailo_arm(struct hailo_softc *, bool);
 bool	hailo_collect(struct hailo_softc *);
 bool	hailo_may_print(struct hailo_softc *);
+int	hailo_network_reset(struct hailo_softc *);
 bool	hailo_present(struct hailo_softc *);
 int	hailo_soft_reset(struct hailo_softc *);
 int	hailo_wait(struct hailo_softc *, uint32_t, int, const char *);
@@ -96,7 +100,7 @@ int	hailo_wait(struct hailo_softc *, uint32_t, int, const char *);
 /* hailo_dma.c */
 int	hailo_dma_attach(struct hailo_softc *);
 void	hailo_dma_detach(struct hailo_softc *);
-void	hailo_dma_close(struct hailo_file *);
+bool	hailo_dma_close(struct hailo_file *);
 void	hailo_dma_intr(struct hailo_softc *, uint32_t);
 int	hailo_dma_ioctl(struct hailo_file *, u_long, caddr_t);
 int	hailo_dma_request(struct hailo_file *, uint32_t, uint8_t *, uint32_t);

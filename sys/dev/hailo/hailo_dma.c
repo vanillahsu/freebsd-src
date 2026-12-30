@@ -191,20 +191,35 @@ hailo_dma_quiet(struct hailo_softc *sc)
 	return (true);
 }
 
+/* Which channels are active, a bit for each */
+static uint32_t
+hailo_active_channels(struct hailo_softc *sc)
+{
+	uint32_t active;
+	int ch;
+
+	active = 0;
+	for (ch = 0; ch < HAILO_CHANNELS; ch++)
+		if (hailo_channel_active(sc, ch))
+			active |= 1u << ch;
+	return (active);
+}
+
 /* For a look at the card: which channels are active */
 static int
 hailo_sysctl_channels(SYSCTL_HANDLER_ARGS)
 {
 	struct hailo_softc *sc = arg1;
 	uint32_t active;
-	int ch;
 
-	if (!hailo_present(sc))
+	/* Not while the DMA is stopped by force */
+	sx_slock(&sc->dma_lock);
+	if (!hailo_present(sc)) {
+		sx_sunlock(&sc->dma_lock);
 		return (ENXIO);
-	active = 0;
-	for (ch = 0; ch < HAILO_CHANNELS; ch++)
-		if (hailo_channel_active(sc, ch))
-			active |= 1u << ch;
+	}
+	active = hailo_active_channels(sc);
+	sx_sunlock(&sc->dma_lock);
 	return (sysctl_handle_32(oidp, &active, 0, req));
 }
 
@@ -224,8 +239,14 @@ hailo_dma_sysctls(struct hailo_softc *sc, struct sysctl_oid_list *top)
 	    &sc->buffer_count, 0, "Buffers of programs in use for DMA");
 	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "lists", CTLFLAG_RD,
 	    &sc->list_count, 0, "Lists of descriptors for DMA");
+	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "network_resets", CTLFLAG_RD,
+	    &sc->network_resets, 0,
+	    "Second attempts to stop the DMA, by the firmware");
 	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "forced_stops", CTLFLAG_RD,
 	    &sc->forced_stops, 0, "Resets because the DMA did not stop");
+	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "channel_stops", CTLFLAG_RD,
+	    &sc->channel_stops, 0,
+	    "Channels had to be stopped without the firmware");
 }
 
 static uint64_t
@@ -1482,7 +1503,8 @@ hailo_own(struct hailo_file *f)
 		return (0);
 	if (sc->lost || sc->suspended)
 		return (ENXIO);
-	if (sc->owner != NULL)
+	/* The firmware comes back soon after a reset. */
+	if (sc->owner != NULL || sc->reload)
 		return (EBUSY);
 	mtx_lock(&sc->mtx);
 	sc->owner = f;
@@ -1570,6 +1592,86 @@ out:
 }
 
 /*
+ * One side of a channel, "off" is where its registers are.  False if a transfer
+ * that it has started did not end.
+ */
+static bool
+hailo_side_stop(struct hailo_softc *sc, bus_size_t off)
+{
+	uint32_t control, done;
+	bool ended;
+	int i;
+
+	control = bus_read_4(sc->vdma, off + HAILO_CHANNEL_CONTROL);
+	if ((control & HAILO_CHANNEL_ACTIVE) == 0)
+		return (true);
+	/* Start nothing new, and let it finish what it has started. */
+	bus_write_4(sc->vdma, off + HAILO_CHANNEL_CONTROL,
+	    control | HAILO_CHANNEL_PAUSE);
+	for (i = 0;; i++) {
+		done = bus_read_4(sc->vdma, off + HAILO_CHANNEL_DONE);
+		ended = (done & 0xffff) == done >> 16;
+		if (ended || i == 20)
+			break;
+		pause_sbt("hailosd", SBT_1MS, 0, 0);
+	}
+	bus_write_4(sc->vdma, off + HAILO_CHANNEL_CONTROL,
+	    (control & ~HAILO_CHANNEL_ACTIVE) | HAILO_CHANNEL_PAUSE);
+	device_printf(sc->dev, "stop at %#jx: control %#x, now %#x, done %#x"
+	    "%s\n", (uintmax_t)off, control,
+	    bus_read_4(sc->vdma, off + HAILO_CHANNEL_CONTROL), done,
+	    ended ? "" : ", a transfer did not end");
+	return (ended);
+}
+
+/*
+ * Stop the channels that are still active, without the firmware.  Only after a
+ * reset of the chip: a firmware that runs could start them again, and it reads
+ * lists that no channel shows.  The side of the host is the one that reaches
+ * the memory, so it goes first.  If it holds a transfer that did not end, that
+ * one could go on when bus mastering is back: not stopped.
+ */
+static bool
+hailo_channels_stop(struct hailo_softc *sc)
+{
+	bool ended;
+	int ch;
+
+	if (!hailo_present(sc))
+		return (false);
+	sc->channel_stops++;
+	ended = true;
+	for (ch = 0; ch < HAILO_CHANNELS; ch++) {
+		if (!hailo_channel_active(sc, ch))
+			continue;
+		if (!hailo_side_stop(sc, HAILO_CHANNEL_HOST(ch)))
+			ended = false;
+		(void)hailo_side_stop(sc, HAILO_CHANNEL_CHIP(ch));
+	}
+	return (hailo_dma_quiet(sc) && ended);
+}
+
+/* Tell the firmware that the program is gone.  EBUSY: a channel still runs. */
+static int
+hailo_dma_ask(struct hailo_softc *sc)
+{
+	int error, i;
+
+	hailo_arm(sc, false);
+	bus_write_4(sc->fw, HAILO_FW_DOORBELL, HAILO_BELL_HOST_DOWN);
+	error = hailo_wait(sc, HAILO_FW_INT_DOWN, HAILO_STOP_TIMEOUT,
+	    "stop of the DMA");
+	if (error != 0)
+		return (error);
+	for (i = 0; i < 20; i++) {
+		if (hailo_dma_quiet(sc))
+			return (0);
+		pause_sbt("hailost", 5 * SBT_1MS, 0, 0);
+	}
+	return (EBUSY);
+}
+
+/*
  * Stop all DMA of the chip, false if that is not certain.  The normal way is to
  * tell the firmware that the program is gone.  It starts the channels, so
  * without its answer they mean nothing: the next one could start any time.
@@ -1579,20 +1681,28 @@ hailo_dma_stop(struct hailo_softc *sc)
 {
 	device_t dev = sc->dev;
 	bool stopped;
-	int error, i;
+	int error;
 
 	sx_assert(&sc->lock, SA_XLOCKED);
 	sx_assert(&sc->dma_lock, SA_XLOCKED);
 
 	if (sc->running) {
-		hailo_arm(sc, false);
-		bus_write_4(sc->fw, HAILO_FW_DOORBELL, HAILO_BELL_HOST_DOWN);
-		error = hailo_wait(sc, HAILO_FW_INT_DOWN, HAILO_STOP_TIMEOUT,
-		    "stop of the DMA");
-		for (i = 0; i < 20 && error == 0; i++) {
-			if (hailo_dma_quiet(sc))
+		error = hailo_dma_ask(sc);
+		if (error == 0)
+			return (true);
+		if (error == EBUSY && hailo_present(sc)) {
+			/*
+			 * Seen when a program was killed soon after its start:
+			 * the firmware says that all has stopped, and two
+			 * channels are active without a transfer.
+			 */
+			device_printf(dev, "channels %#x are active after the "
+			    "stop, resetting the network\n",
+			    hailo_active_channels(sc));
+			sc->network_resets++;
+			if (hailo_network_reset(sc) == 0 &&
+			    hailo_dma_ask(sc) == 0)
 				return (true);
-			pause_sbt("hailost", 5 * SBT_1MS, 0, 0);
 		}
 	}
 
@@ -1604,7 +1714,13 @@ hailo_dma_stop(struct hailo_softc *sc)
 	stopped = pcie_wait_for_pending_transactions(dev, 1000);
 	if (hailo_present(sc)) {
 		sc->polling = true;
-		if (hailo_soft_reset(sc) != 0 || !hailo_dma_quiet(sc))
+		/*
+		 * The reset ends the firmware, but not a channel.  One of the
+		 * PCIe function is no way out: after it the card did not
+		 * answer any more, until the next boot.
+		 */
+		if (hailo_soft_reset(sc) != 0 ||
+		    (!hailo_dma_quiet(sc) && !hailo_channels_stop(sc)))
 			stopped = false;
 		sc->polling = false;
 	} else
@@ -1615,24 +1731,27 @@ hailo_dma_stop(struct hailo_softc *sc)
 		return (false);
 	}
 	pci_enable_busmaster(dev);
-	device_printf(dev, "set dev.hailo.%d.load=1 to load the firmware "
-	    "again\n", device_get_unit(dev));
+	sc->reload = true;
 	return (true);
 }
 
-/* The last thing of an open file, no other request of it runs. */
-void
+/*
+ * The last thing of an open file, no other request of it runs.  True if the
+ * chip needs its firmware again.
+ */
+bool
 hailo_dma_close(struct hailo_file *f)
 {
 	struct hailo_softc *sc = f->sc;
 	struct hailo_buffer *b;
 	struct hailo_list *l;
 	struct hailo_orphan *o;
+	bool reload;
 
 	sx_xlock(&sc->dma_lock);
 	if (sc->owner != f) {
 		sx_xunlock(&sc->dma_lock);
-		return;
+		return (false);
 	}
 	sx_xunlock(&sc->dma_lock);
 
@@ -1665,8 +1784,10 @@ out:
 	mtx_lock(&sc->mtx);
 	sc->owner = NULL;
 	mtx_unlock(&sc->mtx);
+	reload = sc->reload;
 	sx_xunlock(&sc->dma_lock);
 	sx_xunlock(&sc->lock);
+	return (reload);
 }
 
 int

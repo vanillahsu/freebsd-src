@@ -53,8 +53,11 @@
 #define	HAILO_CHANNELS_IN	16
 #define	HAILO_CHANNEL_HOST(ch)	\
     (((ch) << 5) + ((ch) < HAILO_CHANNELS_IN ? 0 : 0x10))
+/* The side of the chip */
+#define	HAILO_CHANNEL_CHIP(ch)	(HAILO_CHANNEL_HOST(ch) ^ 0x10)
 #define	HAILO_CHANNEL_CONTROL	0x0	/* Control (8 bit), ready (upper 16) */
 #define	 HAILO_CHANNEL_ACTIVE	0x00000001u
+#define	 HAILO_CHANNEL_PAUSE	0x00000002u	/* Stopped: this alone */
 #define	 HAILO_CHANNEL_READY(v)	((v) >> 16)
 #define	 HAILO_CHANNEL_READY_S	16
 #define	HAILO_CHANNEL_DONE	0x4	/* Done (16 bit), started (upper 16) */
@@ -209,7 +212,9 @@ struct hailo_network_state {
 	uint8_t		state;
 #define	HAILO_NETWORK_RESET	0
 #define	HAILO_NETWORK_ENABLED	1
-	uint8_t		unused[5];
+	uint8_t		network;
+#define	HAILO_NETWORK_NONE	0xff
+	uint8_t		unused[4];
 } __packed;
 
 struct hailo_status {			/* Start of every response */

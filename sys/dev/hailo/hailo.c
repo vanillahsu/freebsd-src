@@ -615,6 +615,33 @@ hailo_control(struct hailo_softc *sc, uint32_t opcode, void *response,
 	return (0);
 }
 
+/* Stop the network that is active, the way a program does it. */
+int
+hailo_network_reset(struct hailo_softc *sc)
+{
+	struct hailo_network_state request;
+	struct hailo_status status;
+	uint32_t len;
+	int error;
+
+	memset(&request, 0, sizeof(request));
+	request.opcode = htole32(HAILO_OP_NETWORK_STATE);
+	request.state = HAILO_NETWORK_RESET;
+	request.network = HAILO_NETWORK_NONE;
+	len = sizeof(status);
+	error = hailo_message(sc, &request, sizeof(request), &status, &len);
+	if (error == 0 && status.major != 0) {
+		mtx_lock(&sc->mtx);
+		sc->fw_errors++;
+		mtx_unlock(&sc->mtx);
+		device_printf(sc->dev, "reset of the network: firmware error "
+		    "%#x, %#x\n", le32toh(status.major),
+		    le32toh(status.minor));
+		error = EIO;
+	}
+	return (error);
+}
+
 static const char *
 hailo_arch_name(uint32_t arch)
 {
@@ -690,6 +717,7 @@ hailo_load_file(struct hailo_softc *sc)
 {
 	const struct firmware *file;
 	struct hailo_image img;
+	bool allowed;
 	int error;
 
 	file = firmware_get_flags(HAILO_FW_NAME, FIRMWARE_GET_NOWARN);
@@ -706,6 +734,7 @@ hailo_load_file(struct hailo_softc *sc)
 	error = sc->lost ? ENXIO : sc->owner != NULL ? EBUSY : 0;
 	sx_xunlock(&sc->dma_lock);
 	/* A bad file must not stop a firmware that runs. */
+	allowed = error == 0;
 	if (error == 0)
 		error = hailo_parse_firmware(sc, file, &img);
 	if (error == 0) {
@@ -724,6 +753,12 @@ hailo_load_file(struct hailo_softc *sc)
 			sc->running = true;
 			hailo_report(sc);
 		}
+	}
+	if (allowed) {
+		/* Even without success: now it is up to the user. */
+		sx_xlock(&sc->dma_lock);
+		sc->reload = false;
+		sx_xunlock(&sc->dma_lock);
 	}
 	sx_xunlock(&sc->lock);
 	firmware_put(file, FIRMWARE_UNLOAD);
@@ -753,6 +788,38 @@ hailo_load_firmware(struct hailo_softc *sc)
 	sc->loading = false;
 	mtx_unlock(&sc->mtx);
 	return (error);
+}
+
+/* The chip was reset, make it ready for the next program. */
+static void
+hailo_reload_firmware(struct hailo_softc *sc)
+{
+	bool reload, wait;
+	int error;
+
+	for (;;) {
+		sx_slock(&sc->dma_lock);
+		reload = sc->reload;
+		sx_sunlock(&sc->dma_lock);
+		/* The user may have loaded it at the same time. */
+		if (!reload)
+			return;
+		error = hailo_load_firmware(sc);
+		mtx_lock(&sc->mtx);
+		wait = error == EBUSY && !sc->suspended;
+		mtx_unlock(&sc->mtx);
+		if (!wait)
+			break;
+		pause_sbt("hailorl", 10 * SBT_1MS, 0, 0);
+	}
+	if (error == 0)
+		return;
+	/* Programs must not wait for what does not come. */
+	sx_xlock(&sc->dma_lock);
+	sc->reload = false;
+	sx_xunlock(&sc->dma_lock);
+	device_printf(sc->dev, "cannot load the firmware again, error %d, try "
+	    "dev.hailo.%d.load=1\n", error, device_get_unit(sc->dev));
 }
 
 /*
@@ -1112,7 +1179,8 @@ hailo_file_dtor(void *arg)
 	struct hailo_file *f = arg;
 	struct hailo_softc *sc = f->sc;
 
-	hailo_dma_close(f);
+	if (hailo_dma_close(f))
+		hailo_reload_firmware(sc);
 	mtx_lock(&sc->mtx);
 	sc->opens--;
 	mtx_unlock(&sc->mtx);
