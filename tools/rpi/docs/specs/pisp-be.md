@@ -1,7 +1,7 @@
 # BCM2712 PiSP Back End ISP 規格（`pisp-be`）
 
 > 日期：2026-12-30
-> 狀態：Phase 0 完成（DTB 核對與既有依賴盤點完成）；驅動尚未實作
+> 狀態：Phase 0 DTB 核對完成；Phase 1 安全骨架 `rpi_pisp.ko` 與 `tools/tools/pisptest` 已實作（預設 `hw.rpi_pisp.enable=0`，僅編譯與模擬驗證）
 > 目標硬體：Raspberry Pi 5（BCM2712）內建 PiSP Back End（PiSP BE）ISP（`raspberrypi,pispbe`）
 > 依據：`boot-rpi5/bcm2712-rpi-5-b.dtb` 與 `boot-rpi5/bcm2712d0-rpi-5-b.dtb`（`dtc` 反編譯核對）、[`bcm2712.dtsi`](../../../../sys/contrib/device-tree/src/arm64/broadcom/bcm2712.dtsi)、[`bcm2712_iommu.h`](../../../../sys/arm64/broadcom/bcm2712/bcm2712_iommu.h)、[`bcm2712_iommu.c`](../../../../sys/arm64/broadcom/bcm2712/bcm2712_iommu.c)、[`v3d_dmabuf.h`](../../../../sys/arm64/broadcom/bcm2712/v3d_dmabuf.h)、[`rp1_csi.c`](../../../../sys/arm64/broadcom/bcm2712/rp1_csi.c)、[`rpi_hevc.c`](../../../../sys/arm64/broadcom/bcm2712/rpi_hevc.c)。
 

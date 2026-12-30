@@ -425,6 +425,7 @@ SUBDIR=	\
 	${_usb} \
 	${_bcm2712_iommu} \
 	${_rpi_hevc} \
+	${_rpi_pisp} \
 	${_v3d} \
 	${_vesa} \
 	${_vf_i2c} \
@@ -714,6 +715,7 @@ _hailo=		hailo
 _bcm2712_iommu=	bcm2712_iommu
 _cywfm=		cywfm
 _rpi_hevc=	rpi_hevc
+_rpi_pisp=	rpi_pisp
 _rpi_kms=	rpi_kms
 _v3d=		v3d
 .endif
