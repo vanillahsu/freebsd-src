@@ -66,6 +66,7 @@
 
 #include <machine/atomic.h>
 #include <machine/bus.h>
+#include <machine/cpufunc.h>
 #include <machine/resource.h>
 
 #include <dev/ofw/openfirm.h>
@@ -235,6 +236,29 @@ enum v3d_job_type {
 	V3D_JOB_CPU = 3,
 };
 
+struct v3d_cpu_job_info {
+	uint32_t		op;		/* V3D_DRM_EXT_ID_CPU_* or 0 */
+	uint32_t		count;
+	uint32_t		offset;		/* Reset / copy dst offset */
+	uint32_t		stride;		/* Copy dst stride */
+	uint8_t			do_64bit;
+	uint8_t			do_partial;
+	uint8_t			availability_bit;
+	uint32_t		*offsets;	/* Copyin'd offsets[] */
+	struct v3d_syncobj	**syncs;	/* Referenced syncobjs[] */
+	u_int			nsyncs;
+	/* For V3D_DRM_EXT_ID_CPU_INDIRECT_CSD: */
+	struct v3d_drm_submit_csd indirect_csd;
+	uint32_t		indirect_handle;
+	struct v3d_buf		*indirect_buf;	/* Ref held while queued */
+	uint32_t		indirect_offset;
+	uint32_t		wg_size;
+	uint32_t		wg_uniform_offsets[3];
+	uint32_t		*csd_handles;	/* Copyin'd CSD bo_handles[] */
+	struct v3d_buf		**csd_bufs;	/* Refs held while queued */
+	u_int			ncsd_bufs;
+};
+
 struct v3d_job {
 	TAILQ_ENTRY(v3d_job)	link;
 	enum v3d_job_type	type;
@@ -245,6 +269,7 @@ struct v3d_job {
 		struct v3d_drm_submit_tfu tfu;
 		struct v3d_drm_submit_cpu cpu;
 	} args;
+	struct v3d_cpu_job_info	cpu;
 	struct v3d_fence	*in[2];	/* To wait for, or NULL */
 	struct v3d_fence	**in_ext; /* From multi_sync, or NULL */
 	u_int			nin_ext;
@@ -368,7 +393,8 @@ SYSCTL_INT(_hw_v3d, OID_AUTO, tfu, CTLFLAG_RDTUN, &v3d_tfu_enable, 0,
 static int v3d_cpu_queue_enable = 0;
 SYSCTL_INT(_hw_v3d, OID_AUTO, cpu_queue, CTLFLAG_RDTUN, &v3d_cpu_queue_enable,
     0, "Enable V3D_DRM_SUBMIT_CPU and report V3D_DRM_PARAM_CPU_QUEUE "
-    "(bring-up test only: sub-ops return EOPNOTSUPP, causing v3dv device lost)");
+    "(timestamp queries and indirect CSD supported; perf queries return "
+    "EOPNOTSUPP)");
 
 static int v3d_multisync_enable = 0;
 SYSCTL_INT(_hw_v3d, OID_AUTO, multisync, CTLFLAG_RDTUN, &v3d_multisync_enable,
@@ -2679,6 +2705,287 @@ v3d_job_run_tfu(struct v3d_softc *sc, struct v3d_job *job,
 	return (error);
 }
 
+/*
+ * Bounds-checked CPU access to a buffer's backing pages via the direct map.
+ * Pages in buf->obj are not physically contiguous, so iterate page by page.
+ * Cache maintenance keeps non-snooping GPU DMA coherent with DMAP accesses.
+ */
+static int
+v3d_bo_read(struct v3d_buf *buf, uint64_t off, void *dst, size_t len)
+{
+	vm_page_t m;
+	uint8_t *kva, *out;
+	uint64_t size;
+	size_t chunk, pgoff;
+	vm_pindex_t pidx;
+
+	if (buf == NULL || buf->obj == NULL)
+		return (EINVAL);
+	size = ptoa((uint64_t)buf->npages);
+	if (off > size || len > size - off)
+		return (EINVAL);
+	if (len == 0)
+		return (0);
+
+	out = dst;
+	VM_OBJECT_RLOCK(buf->obj);
+	while (len > 0) {
+		pidx = (vm_pindex_t)(off >> PAGE_SHIFT);
+		pgoff = (size_t)(off & PAGE_MASK);
+		chunk = MIN(len, PAGE_SIZE - pgoff);
+		m = vm_page_lookup(buf->obj, pidx);
+		if (m == NULL) {
+			VM_OBJECT_RUNLOCK(buf->obj);
+			return (EIO);
+		}
+		kva = (uint8_t *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m)) + pgoff;
+		cpu_dcache_wbinv_range(kva, chunk);
+		memcpy(out, kva, chunk);
+		out += chunk;
+		off += chunk;
+		len -= chunk;
+	}
+	VM_OBJECT_RUNLOCK(buf->obj);
+	return (0);
+}
+
+static int
+v3d_bo_write(struct v3d_buf *buf, uint64_t off, const void *src, size_t len)
+{
+	const uint8_t *in;
+	vm_page_t m;
+	uint8_t *kva;
+	uint64_t size;
+	size_t chunk, pgoff;
+	vm_pindex_t pidx;
+
+	if (buf == NULL || buf->obj == NULL)
+		return (EINVAL);
+	size = ptoa((uint64_t)buf->npages);
+	if (off > size || len > size - off)
+		return (EINVAL);
+	if (len == 0)
+		return (0);
+
+	in = src;
+	VM_OBJECT_RLOCK(buf->obj);
+	while (len > 0) {
+		pidx = (vm_pindex_t)(off >> PAGE_SHIFT);
+		pgoff = (size_t)(off & PAGE_MASK);
+		chunk = MIN(len, PAGE_SIZE - pgoff);
+		m = vm_page_lookup(buf->obj, pidx);
+		if (m == NULL) {
+			VM_OBJECT_RUNLOCK(buf->obj);
+			return (EIO);
+		}
+		kva = (uint8_t *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m)) + pgoff;
+		memcpy(kva, in, chunk);
+		cpu_dcache_wbinv_range(kva, chunk);
+		in += chunk;
+		off += chunk;
+		len -= chunk;
+	}
+	VM_OBJECT_RUNLOCK(buf->obj);
+	dsb(st);
+	return (0);
+}
+
+static void
+v3d_cpu_job_free(struct v3d_cpu_job_info *cpu)
+{
+	u_int i;
+
+	free(cpu->offsets, M_DEVBUF);
+	cpu->offsets = NULL;
+	if (cpu->syncs != NULL) {
+		for (i = 0; i < cpu->nsyncs; i++)
+			v3d_syncobj_put(cpu->syncs[i]);
+		free(cpu->syncs, M_DEVBUF);
+		cpu->syncs = NULL;
+		cpu->nsyncs = 0;
+	}
+	free(cpu->csd_handles, M_DEVBUF);
+	cpu->csd_handles = NULL;
+	free(cpu->csd_bufs, M_DEVBUF);
+	cpu->csd_bufs = NULL;
+	cpu->ncsd_bufs = 0;
+}
+
+static int
+v3d_job_exec_cpu(struct v3d_softc *sc, struct v3d_job *job,
+    struct v3d_fault *fault)
+{
+	struct v3d_cpu_job_info *cpu;
+	struct v3d_buf *dst, *src;
+	struct v3d_fence *fence;
+	struct timespec ts;
+	uint64_t batches, dst_off, ns, rem, size, val, zero[16];
+	uint32_t avail32, val32, wg_counts[3];
+	uint64_t avail64;
+	u_int i, resets;
+	int error;
+	bool available;
+
+	cpu = &job->cpu;
+	switch (cpu->op) {
+	case 0:
+		return (0);
+
+	case V3D_DRM_EXT_ID_CPU_TIMESTAMP_QUERY:
+		if (job->nbufs < 1 || job->bufs[0] == NULL)
+			return (EINVAL);
+		nanouptime(&ts);
+		ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+		for (i = 0; i < cpu->count; i++) {
+			error = v3d_bo_write(job->bufs[0], cpu->offsets[i],
+			    &ns, sizeof(ns));
+			if (error != 0)
+				return (error);
+		}
+		for (i = 0; i < cpu->nsyncs; i++)
+			v3d_syncobj_set(cpu->syncs[i], job->fence);
+		return (0);
+
+	case V3D_DRM_EXT_ID_CPU_RESET_TIMESTAMP_QUERY:
+		if (job->nbufs < 1 || job->bufs[0] == NULL)
+			return (EINVAL);
+		size = ptoa((uint64_t)job->bufs[0]->npages);
+		rem = (uint64_t)cpu->count * sizeof(uint64_t);
+		if (cpu->offset > size || rem > size - cpu->offset)
+			return (EINVAL);
+		memset(zero, 0, sizeof(zero));
+		dst_off = cpu->offset;
+		while (rem > 0) {
+			size_t chunk = (size_t)MIN(rem, sizeof(zero));
+
+			error = v3d_bo_write(job->bufs[0], dst_off, zero,
+			    chunk);
+			if (error != 0)
+				return (error);
+			dst_off += chunk;
+			rem -= chunk;
+		}
+		for (i = 0; i < cpu->nsyncs; i++)
+			v3d_syncobj_set(cpu->syncs[i], NULL);
+		return (0);
+
+	case V3D_DRM_EXT_ID_CPU_COPY_TIMESTAMP_QUERY:
+		if (job->nbufs < 1 || job->bufs[0] == NULL)
+			return (EINVAL);
+		dst = job->bufs[0];
+		src = job->nbufs >= 2 ? job->bufs[1] : job->bufs[0];
+		if (src == NULL)
+			return (EINVAL);
+		for (i = 0; i < cpu->count; i++) {
+			fence = v3d_syncobj_get(cpu->syncs[i]);
+			available = fence != NULL && v3d_fence_done(fence);
+			v3d_fence_put(fence);
+
+			dst_off = (uint64_t)cpu->offset +
+			    (uint64_t)i * cpu->stride;
+			val = 0;
+			if (available) {
+				error = v3d_bo_read(src, cpu->offsets[i], &val,
+				    sizeof(val));
+				if (error != 0)
+					return (error);
+			}
+			if (available || cpu->do_partial) {
+				if (cpu->do_64bit) {
+					error = v3d_bo_write(dst, dst_off,
+					    &val, sizeof(val));
+				} else {
+					val32 = (uint32_t)val;
+					error = v3d_bo_write(dst, dst_off,
+					    &val32, sizeof(val32));
+				}
+				if (error != 0)
+					return (error);
+			}
+			if (cpu->availability_bit) {
+				if (cpu->do_64bit) {
+					avail64 = available ? 1 : 0;
+					error = v3d_bo_write(dst,
+					    dst_off + sizeof(uint64_t),
+					    &avail64, sizeof(avail64));
+				} else {
+					avail32 = available ? 1 : 0;
+					error = v3d_bo_write(dst,
+					    dst_off + sizeof(uint32_t),
+					    &avail32, sizeof(avail32));
+				}
+				if (error != 0)
+					return (error);
+			}
+		}
+		return (0);
+
+	case V3D_DRM_EXT_ID_CPU_INDIRECT_CSD:
+		if (job->nbufs == 0 || job->bufs[0] == NULL ||
+		    cpu->indirect_buf == NULL)
+			return (ENOENT);
+		error = v3d_bo_read(job->bufs[0], cpu->indirect_offset,
+		    wg_counts, sizeof(wg_counts));
+		if (error != 0)
+			return (error);
+		if (wg_counts[0] == 0 || wg_counts[1] == 0 ||
+		    wg_counts[2] == 0)
+			return (0);
+		if (cpu->wg_size == 0)
+			return (EINVAL);
+		batches = howmany((uint64_t)cpu->wg_size, 16);
+		for (i = 0; i < 3; i++) {
+			if (wg_counts[i] > 65535u)
+				return (EINVAL);
+			batches *= wg_counts[i];
+			if (batches > UINT32_MAX)
+				return (EINVAL);
+		}
+
+		job->args.csd = cpu->indirect_csd;
+		for (i = 0; i < 3; i++) {
+			job->args.csd.cfg[i] =
+			    (job->args.csd.cfg[i] & 0xffffu) |
+			    V3D_CSD_CFG012_WGS(wg_counts[i]);
+			if (cpu->wg_uniform_offsets[i] != 0xffffffffu) {
+				error = v3d_bo_write(cpu->indirect_buf,
+				    (uint64_t)cpu->wg_uniform_offsets[i] *
+				    sizeof(uint32_t), &wg_counts[i],
+				    sizeof(wg_counts[i]));
+				if (error != 0)
+					return (error);
+			}
+		}
+		/* V3D 7.1.6+ takes exact batch count (no -1). */
+		job->args.csd.cfg[4] = (uint32_t)batches;
+
+		error = v3d_client_map(sc, job->client);
+		if (error != 0) {
+			(void)v3d_recover(sc);
+			return (EIO);
+		}
+		resets = sc->resets;
+		error = v3d_job_run_csd(sc, job, fault);
+		if (error != 0 && sc->state == V3D_READY &&
+		    sc->resets == resets) {
+			if (ppsratecheck(&sc->job_time, &sc->job_pps, 5))
+				device_printf(sc->dev, "indirect CSD failed: "
+				    "%d, fault %#x at %#jx\n", error,
+				    fault->sts, (uintmax_t)fault->addr);
+			job->client->resets++;
+			(void)v3d_recover(sc);
+		}
+		return (error);
+
+	case V3D_DRM_EXT_ID_CPU_RESET_PERFORMANCE_QUERY:
+	case V3D_DRM_EXT_ID_CPU_COPY_PERFORMANCE_QUERY:
+		return (EOPNOTSUPP);
+
+	default:
+		return (EINVAL);
+	}
+}
+
 static int
 v3d_job_exec(struct v3d_softc *sc, struct v3d_job *job)
 {
@@ -2689,7 +2996,7 @@ v3d_job_exec(struct v3d_softc *sc, struct v3d_job *job)
 	if (sc->state != V3D_READY)
 		return (EIO);
 	if (job->type == V3D_JOB_CPU)
-		return (0);
+		return (v3d_job_exec_cpu(sc, job, &fault));
 	error = v3d_client_map(sc, job->client);
 	if (error != 0) {
 		(void)v3d_recover(sc);
@@ -2756,10 +3063,17 @@ v3d_job_finish(struct v3d_job *job, int error)
 	for (i = 0; i < job->nin_ext; i++)
 		v3d_fence_put(job->in_ext[i]);
 	v3d_bufs_put(client, job->bufs, job->nbufs);
+	if (job->cpu.indirect_buf != NULL) {
+		v3d_bufs_put(client, &job->cpu.indirect_buf, 1);
+		job->cpu.indirect_buf = NULL;
+	}
+	if (job->cpu.csd_bufs != NULL)
+		v3d_bufs_put(client, job->cpu.csd_bufs, job->cpu.ncsd_bufs);
 	while ((buf = job->spill) != NULL) {
 		job->spill = buf->next;
 		v3d_bufs_put(client, &buf, 1);
 	}
+	v3d_cpu_job_free(&job->cpu);
 	free(job->in_ext, M_DEVBUF);
 	free(job->bufs, M_DEVBUF);
 	free(job, M_DEVBUF);
@@ -2950,9 +3264,9 @@ fail:
 }
 
 /*
- * Linux V3D UAPI layouts for V3D_DRM_EXT_ID_CPU_* extensions.  Validated in
- * v3d_cpu_ext_parse() before returning EOPNOTSUPP until their hardware and
- * BO-layout execution paths are verified on BCM2712.
+ * Linux V3D UAPI layouts for V3D_DRM_EXT_ID_CPU_* extensions.  Timestamp
+ * queries and indirect CSD are implemented in v3d_job_exec_cpu() (behind
+ * hw.v3d.cpu_queue=0); performance queries still return EOPNOTSUPP.
  */
 struct v3d_drm_indirect_csd {
 	struct v3d_drm_extension base;
@@ -3014,8 +3328,12 @@ struct v3d_drm_copy_performance_query {
 	uint64_t		kperfmon_ids;	/* __u64[] -> __u32[] */
 };
 
+static int v3d_syncobj_array(struct v3d_client *client, uint64_t ptr,
+    uint32_t n, struct v3d_syncobj ***objsp);
+
 static int
-v3d_cpu_ext_validate(uint64_t addr, uint32_t id)
+v3d_cpu_ext_load(struct v3d_client *client, uint64_t addr, uint32_t id,
+    struct v3d_cpu_job_info *cpu)
 {
 	union {
 		struct v3d_drm_indirect_csd indirect_csd;
@@ -3025,7 +3343,7 @@ v3d_cpu_ext_validate(uint64_t addr, uint32_t id)
 		struct v3d_drm_reset_performance_query reset_perf;
 		struct v3d_drm_copy_performance_query copy_perf;
 	} u;
-	int error;
+	int error, i;
 
 	switch (id) {
 	case V3D_DRM_EXT_ID_CPU_INDIRECT_CSD:
@@ -3037,8 +3355,31 @@ v3d_cpu_ext_validate(uint64_t addr, uint32_t id)
 		    u.indirect_csd.submit.pad != 0 ||
 		    u.indirect_csd.submit.perfmon_id != 0 ||
 		    u.indirect_csd.submit.bo_handle_count == 0 ||
-		    u.indirect_csd.submit.bo_handle_count > V3D_JOB_MAX_BUFS)
+		    u.indirect_csd.submit.bo_handle_count > V3D_JOB_MAX_BUFS ||
+		    u.indirect_csd.submit.cfg[4] == 0)
 			return (EINVAL);
+		for (i = 0; i < (int)nitems(u.indirect_csd.submit.coef); i++) {
+			if (u.indirect_csd.submit.coef[i] != 0)
+				return (EINVAL);
+		}
+		cpu->op = id;
+		cpu->indirect_csd = u.indirect_csd.submit;
+		cpu->indirect_handle = u.indirect_csd.indirect;
+		cpu->indirect_offset = u.indirect_csd.offset;
+		cpu->wg_size = u.indirect_csd.wg_size;
+		memcpy(cpu->wg_uniform_offsets,
+		    u.indirect_csd.wg_uniform_offsets,
+		    sizeof(cpu->wg_uniform_offsets));
+		cpu->ncsd_bufs = u.indirect_csd.submit.bo_handle_count;
+		cpu->csd_handles = mallocarray(cpu->ncsd_bufs,
+		    sizeof(*cpu->csd_handles), M_DEVBUF, M_WAITOK);
+		error = copyin((void *)(uintptr_t)
+		    u.indirect_csd.submit.bo_handles, cpu->csd_handles,
+		    cpu->ncsd_bufs * sizeof(*cpu->csd_handles));
+		if (error != 0)
+			return (error);
+		cpu->csd_bufs = mallocarray(cpu->ncsd_bufs,
+		    sizeof(*cpu->csd_bufs), M_DEVBUF, M_WAITOK | M_ZERO);
 		return (0);
 	case V3D_DRM_EXT_ID_CPU_TIMESTAMP_QUERY:
 		error = copyin((void *)(uintptr_t)addr, &u.ts_query,
@@ -3049,6 +3390,19 @@ v3d_cpu_ext_validate(uint64_t addr, uint32_t id)
 		    u.ts_query.count > V3D_SYNCOBJ_MAX ||
 		    u.ts_query.offsets == 0 || u.ts_query.syncs == 0)
 			return (EINVAL);
+		cpu->op = id;
+		cpu->count = u.ts_query.count;
+		cpu->offsets = mallocarray(cpu->count, sizeof(*cpu->offsets),
+		    M_DEVBUF, M_WAITOK);
+		error = copyin((void *)(uintptr_t)u.ts_query.offsets,
+		    cpu->offsets, cpu->count * sizeof(*cpu->offsets));
+		if (error != 0)
+			return (error);
+		error = v3d_syncobj_array(client, u.ts_query.syncs, cpu->count,
+		    &cpu->syncs);
+		if (error != 0)
+			return (error);
+		cpu->nsyncs = cpu->count;
 		return (0);
 	case V3D_DRM_EXT_ID_CPU_RESET_TIMESTAMP_QUERY:
 		error = copyin((void *)(uintptr_t)addr, &u.reset_ts,
@@ -3059,6 +3413,14 @@ v3d_cpu_ext_validate(uint64_t addr, uint32_t id)
 		    u.reset_ts.count > V3D_SYNCOBJ_MAX ||
 		    u.reset_ts.syncs == 0)
 			return (EINVAL);
+		cpu->op = id;
+		cpu->offset = u.reset_ts.offset;
+		cpu->count = u.reset_ts.count;
+		error = v3d_syncobj_array(client, u.reset_ts.syncs, cpu->count,
+		    &cpu->syncs);
+		if (error != 0)
+			return (error);
+		cpu->nsyncs = cpu->count;
 		return (0);
 	case V3D_DRM_EXT_ID_CPU_COPY_TIMESTAMP_QUERY:
 		error = copyin((void *)(uintptr_t)addr, &u.copy_ts,
@@ -3067,10 +3429,26 @@ v3d_cpu_ext_validate(uint64_t addr, uint32_t id)
 			return (error);
 		if (u.copy_ts.pad != 0 || u.copy_ts.count == 0 ||
 		    u.copy_ts.count > V3D_SYNCOBJ_MAX ||
-		    u.copy_ts.offsets == 0 || u.copy_ts.syncs == 0 ||
-		    u.copy_ts.do_64bit > 1 || u.copy_ts.do_partial > 1 ||
-		    u.copy_ts.availability_bit > 1)
+		    u.copy_ts.offsets == 0 || u.copy_ts.syncs == 0)
 			return (EINVAL);
+		cpu->op = id;
+		cpu->do_64bit = u.copy_ts.do_64bit != 0;
+		cpu->do_partial = u.copy_ts.do_partial != 0;
+		cpu->availability_bit = u.copy_ts.availability_bit != 0;
+		cpu->offset = u.copy_ts.offset;
+		cpu->stride = u.copy_ts.stride;
+		cpu->count = u.copy_ts.count;
+		cpu->offsets = mallocarray(cpu->count, sizeof(*cpu->offsets),
+		    M_DEVBUF, M_WAITOK);
+		error = copyin((void *)(uintptr_t)u.copy_ts.offsets,
+		    cpu->offsets, cpu->count * sizeof(*cpu->offsets));
+		if (error != 0)
+			return (error);
+		error = v3d_syncobj_array(client, u.copy_ts.syncs, cpu->count,
+		    &cpu->syncs);
+		if (error != 0)
+			return (error);
+		cpu->nsyncs = cpu->count;
 		return (0);
 	case V3D_DRM_EXT_ID_CPU_RESET_PERFORMANCE_QUERY:
 		error = copyin((void *)(uintptr_t)addr, &u.reset_perf,
@@ -3082,6 +3460,7 @@ v3d_cpu_ext_validate(uint64_t addr, uint32_t id)
 		    u.reset_perf.nperfmons == 0 || u.reset_perf.syncs == 0 ||
 		    u.reset_perf.kperfmon_ids == 0)
 			return (EINVAL);
+		cpu->op = id;
 		return (0);
 	case V3D_DRM_EXT_ID_CPU_COPY_PERFORMANCE_QUERY:
 		error = copyin((void *)(uintptr_t)addr, &u.copy_perf,
@@ -3092,10 +3471,12 @@ v3d_cpu_ext_validate(uint64_t addr, uint32_t id)
 		    u.copy_perf.count > V3D_SYNCOBJ_MAX ||
 		    u.copy_perf.nperfmons == 0 ||
 		    u.copy_perf.kperfmon_ids == 0 ||
-		    u.copy_perf.syncs == 0 ||
-		    u.copy_perf.do_64bit > 1 || u.copy_perf.do_partial > 1 ||
-		    u.copy_perf.availability_bit > 1)
+		    u.copy_perf.syncs == 0)
 			return (EINVAL);
+		cpu->op = id;
+		cpu->do_64bit = u.copy_perf.do_64bit != 0;
+		cpu->do_partial = u.copy_perf.do_partial != 0;
+		cpu->availability_bit = u.copy_perf.availability_bit != 0;
 		return (0);
 	default:
 		return (EINVAL);
@@ -3103,8 +3484,8 @@ v3d_cpu_ext_validate(uint64_t addr, uint32_t id)
 }
 
 static int
-v3d_cpu_ext_parse(uint64_t extensions, struct v3d_multi_sync_info *ms,
-    uint32_t *cpu_op)
+v3d_cpu_ext_parse(struct v3d_client *client, uint64_t extensions,
+    struct v3d_multi_sync_info *ms, struct v3d_cpu_job_info *cpu)
 {
 	struct v3d_drm_extension ext;
 	uint64_t next;
@@ -3112,7 +3493,7 @@ v3d_cpu_ext_parse(uint64_t extensions, struct v3d_multi_sync_info *ms,
 	int error;
 
 	memset(ms, 0, sizeof(*ms));
-	*cpu_op = 0;
+	memset(cpu, 0, sizeof(*cpu));
 	next = extensions;
 	for (n = 0; next != 0; n++) {
 		if (n >= 16) {
@@ -3138,14 +3519,13 @@ v3d_cpu_ext_parse(uint64_t extensions, struct v3d_multi_sync_info *ms,
 		case V3D_DRM_EXT_ID_CPU_COPY_TIMESTAMP_QUERY:
 		case V3D_DRM_EXT_ID_CPU_RESET_PERFORMANCE_QUERY:
 		case V3D_DRM_EXT_ID_CPU_COPY_PERFORMANCE_QUERY:
-			if (*cpu_op != 0) {
+			if (cpu->op != 0) {
 				error = EINVAL;
 				goto fail;
 			}
-			error = v3d_cpu_ext_validate(next, ext.id);
+			error = v3d_cpu_ext_load(client, next, ext.id, cpu);
 			if (error != 0)
 				goto fail;
-			*cpu_op = ext.id;
 			break;
 		default:
 			error = EINVAL;
@@ -3156,6 +3536,7 @@ v3d_cpu_ext_parse(uint64_t extensions, struct v3d_multi_sync_info *ms,
 	return (0);
 
 fail:
+	v3d_cpu_job_free(cpu);
 	v3d_multi_sync_free(ms);
 	return (error);
 }
@@ -3170,6 +3551,7 @@ v3d_job_discard(struct v3d_job *job)
 	for (i = 0; i < job->nin_ext; i++)
 		v3d_fence_put(job->in_ext[i]);
 	v3d_fence_put(job->fence);
+	v3d_cpu_job_free(&job->cpu);
 	free(job->in_ext, M_DEVBUF);
 	free(job->bufs, M_DEVBUF);
 	free(job, M_DEVBUF);
@@ -3236,6 +3618,19 @@ v3d_job_queue(struct v3d_job *job, const uint32_t *handles,
 		if (job->bufs[i] == NULL)
 			return (ENOENT);
 	}
+	if (job->type == V3D_JOB_CPU &&
+	    job->cpu.op == V3D_DRM_EXT_ID_CPU_INDIRECT_CSD) {
+		job->cpu.indirect_buf = v3d_handle_find(&client->handles,
+		    job->cpu.indirect_handle);
+		if (job->cpu.indirect_buf == NULL)
+			return (ENOENT);
+		for (i = 0; i < job->cpu.ncsd_bufs; i++) {
+			job->cpu.csd_bufs[i] = v3d_handle_find(&client->handles,
+			    job->cpu.csd_handles[i]);
+			if (job->cpu.csd_bufs[i] == NULL)
+				return (ENOENT);
+		}
+	}
 	if (ms->present) {
 		job->nin_ext = ms->nin;
 		for (i = 0; i < ms->nin; i++) {
@@ -3262,6 +3657,15 @@ v3d_job_queue(struct v3d_job *job, const uint32_t *handles,
 
 	for (i = 0; i < job->nbufs; i++) {
 		buf = job->bufs[i];
+		buf->refs++;
+		v3d_buf_set_fence(buf, job->fence);
+	}
+	if (job->cpu.indirect_buf != NULL) {
+		job->cpu.indirect_buf->refs++;
+		v3d_buf_set_fence(job->cpu.indirect_buf, job->fence);
+	}
+	for (i = 0; i < job->cpu.ncsd_bufs; i++) {
+		buf = job->cpu.csd_bufs[i];
 		buf->refs++;
 		v3d_buf_set_fence(buf, job->fence);
 	}
@@ -3467,10 +3871,11 @@ static int
 v3d_drm_submit_cpu(struct v3d_client *client, struct v3d_drm_submit_cpu *arg)
 {
 	struct v3d_multi_sync_info ms;
+	struct v3d_cpu_job_info cpu;
 	struct v3d_syncobj **out_objs;
 	struct v3d_softc *sc;
 	struct v3d_job *job;
-	uint32_t *handles, cpu_op;
+	uint32_t *handles;
 	int error;
 
 	if ((arg->flags & ~V3D_DRM_SUBMIT_EXTENSION) != 0 ||
@@ -3480,20 +3885,27 @@ v3d_drm_submit_cpu(struct v3d_client *client, struct v3d_drm_submit_cpu *arg)
 		return (EINVAL);
 
 	if ((arg->flags & V3D_DRM_SUBMIT_EXTENSION) != 0) {
-		error = v3d_cpu_ext_parse(arg->extensions, &ms, &cpu_op);
+		error = v3d_cpu_ext_parse(client, arg->extensions, &ms, &cpu);
 		if (error != 0)
 			return (error);
-		/*
-		 * Reject CPU sub-ops (indirect CSD, timestamp and performance
-		 * queries): their UAPI structs are defined in v3d.c above, but
-		 * execution is not implemented or verified on BCM2712 hardware.
-		 */
-		if (cpu_op != 0) {
+		if (cpu.op == V3D_DRM_EXT_ID_CPU_RESET_PERFORMANCE_QUERY ||
+		    cpu.op == V3D_DRM_EXT_ID_CPU_COPY_PERFORMANCE_QUERY) {
+			v3d_cpu_job_free(&cpu);
 			v3d_multi_sync_free(&ms);
 			return (EOPNOTSUPP);
 		}
+		if ((cpu.op == V3D_DRM_EXT_ID_CPU_TIMESTAMP_QUERY ||
+		    cpu.op == V3D_DRM_EXT_ID_CPU_RESET_TIMESTAMP_QUERY ||
+		    cpu.op == V3D_DRM_EXT_ID_CPU_COPY_TIMESTAMP_QUERY ||
+		    cpu.op == V3D_DRM_EXT_ID_CPU_INDIRECT_CSD) &&
+		    arg->bo_handle_count == 0) {
+			v3d_cpu_job_free(&cpu);
+			v3d_multi_sync_free(&ms);
+			return (EINVAL);
+		}
 	} else {
 		memset(&ms, 0, sizeof(ms));
+		memset(&cpu, 0, sizeof(cpu));
 	}
 
 	sc = client->sc;
@@ -3506,6 +3918,7 @@ v3d_drm_submit_cpu(struct v3d_client *client, struct v3d_drm_submit_cpu *arg)
 	job->type = V3D_JOB_CPU;
 	job->client = client;
 	job->args.cpu = *arg;
+	job->cpu = cpu;
 	job->nbufs = arg->bo_handle_count;
 	job->bufs = job->nbufs != 0 ? mallocarray(job->nbufs,
 	    sizeof(*job->bufs), M_DEVBUF, M_WAITOK) : NULL;
