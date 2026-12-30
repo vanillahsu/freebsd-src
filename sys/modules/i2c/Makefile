@@ -17,6 +17,7 @@ SUBDIR = \
 	isl12xx \
 	jedec_dimm \
 	max44009 \
+	mcp23008 \
 	mux \
 	nxprtc \
 	pcf8574 \
@@ -27,7 +28,11 @@ SUBDIR = \
 	smbus \
 
 .if !empty(OPT_FDT)
-SUBDIR += hym8563 \
+SUBDIR += gt911 \
+	  hym8563 \
+	  lis3dh \
+	  ltr303 \
+	  reterm_stm32 \
 	  rs5c372a \
 	  rv3032 \
 	  rx8803 \

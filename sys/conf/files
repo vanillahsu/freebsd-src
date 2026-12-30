@@ -1860,6 +1860,7 @@ dev/ida/ida.c			optional ida
 dev/ida/ida_disk.c		optional ida
 dev/ida/ida_pci.c		optional ida pci
 dev/iicbus/acpi_iicbus.c	optional acpi iicbus | acpi compat_linuxkpi
+dev/iicbus/gt911.c		optional gt911 iicbus fdt evdev
 dev/iicbus/icee.c		optional icee
 dev/iicbus/if_ic.c		optional ic
 dev/iicbus/iic.c		optional iic
@@ -1885,6 +1886,7 @@ dev/iicbus/mux/ltc430x.c	optional ltc430x
 dev/iicbus/mux/pca954x.c	optional pca954x iicbus iicmux
 dev/iicbus/ofw_iicbus.c		optional fdt iicbus
 dev/iicbus/ofw_iicbus_if.m	optional fdt iicbus
+dev/iicbus/reterm_stm32.c	optional reterm_stm32 iicbus fdt backlight
 dev/iicbus/rtc/ds1307.c		optional ds1307
 dev/iicbus/rtc/ds13rtc.c	optional ds13rtc | ds133x | ds1374
 dev/iicbus/rtc/ds1672.c		optional ds1672
@@ -1904,9 +1906,12 @@ dev/iicbus/sensor/camsensor_if.m	optional imx219 | imx519 | rp1_csi
 dev/iicbus/sensor/htu21.c	optional htu21
 dev/iicbus/sensor/imx219.c	optional imx219 iicbus fdt regulator
 dev/iicbus/sensor/imx519.c	optional imx519 iicbus fdt regulator
+dev/iicbus/sensor/lis3dh.c	optional lis3dh iicbus fdt
 dev/iicbus/sensor/lm75.c	optional lm75
+dev/iicbus/sensor/ltr303.c	optional ltr303 iicbus fdt
 dev/iicbus/sensor/max44009.c	optional max44009
 dev/iicbus/sensor/w83793g.c	optional w83793g
+dev/iicbus/gpio/mcp23008.c	optional mcp23008
 dev/iicbus/gpio/pcf8574.c	optional pcf8574
 dev/iicbus/gpio/tca64xx.c	optional tca64xx fdt gpio
 dev/iicbus/pmic/fan53555.c	optional fan53555 fdt | tcs4525 fdt

@@ -1,0 +1,137 @@
+/*
+ * Device Tree overlay for the Seeed Studio reTerminal (CM4 / BCM2711).
+ *
+ * Based on boot-rpi4/bcm2711-rpi-cm4.dtb and Seeed's reTerminal-overlay.dts.
+ * Enables the two on-board I2C buses used by reTerminal peripherals:
+ *   - i2c1 (GPIO 2/3, 300 kHz): LIS331DLH accelerometer (0x19),
+ *     MCP23008 GPIO expander (0x20), LTR-303 ambient light sensor (0x29),
+ *     and MIPI DSI bridge / backlight MCU (0x45).
+ *   - i2c3 (GPIO 4/5, 100 kHz): PCF8563 real-time clock (0x51).
+ *
+ * FreeBSD kernel modules and opt-in tunables:
+ *   - nxprtc: RTC pcf8563@51 (i2c3)
+ *       kldload nxprtc   (or nxprtc_load="YES" in /boot/loader.conf)
+ *   - mcp23008: GPIO expander mcp23008@20 (i2c1); newer board revisions
+ *       using nxp,pca9554 use tca64xx instead.
+ *   - ltr303: ambient light sensor ltr303@29 (i2c1), opt-in:
+ *       hw.ltr303.enable=1
+ *   - lis3dh: accelerometer lis331dlh@19 (i2c1), opt-in:
+ *       hw.lis3dh.enable=1
+ *   - reterm_stm32: MIPI DSI bridge / backlight MCU at 0x45 (or 0x56),
+ *       opt-in: hw.reterm_stm32.enable=1
+ *       (writes remain guarded by RETERM_STM32_HW_VERIFIED=0 until the
+ *        firmware register map is verified on hardware)
+ *   - gt911: Goodix GT911 capacitive touchscreen (optional direct i2c1),
+ *       opt-in: hw.gt911.enable=1
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "raspberrypi,4-compute-module", "brcm,bcm2711";
+
+	fragment@0 {
+		target = <&i2c1>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			clock-frequency = <300000>;
+			status = "okay";
+
+			lis331dlh@19 {
+				compatible = "st,lis331dlh";
+				reg = <0x19>;
+				status = "okay";
+			};
+
+			/*
+			 * MCP23008 I2C GPIO expander.
+			 * Interrupt line is wired to BCM GPIO 6 (falling edge).
+			 * Add interrupt-parent = <&gpio>, interrupts = <6 2>
+			 * (and interrupt-controller / #interrupt-cells = <2>)
+			 * once a FreeBSD driver consumes it.
+			 *
+			 * Expected reTerminal peripheral roles (exact pin numbers:
+			 * verify against board schematic / revision before use):
+			 *   - Front panel user buttons: F1, F2, F3, and O (green) button
+			 *   - Status LEDs: USR (green), STA (green / red)
+			 *   - Buzzer output
+			 *
+			 * Hardware revision note:
+			 *   Some newer reTerminal revisions replace MCP23008 with an
+			 *   NXP PCA9554-compatible expander at 0x20. For those boards,
+			 *   replace compatible above with "nxp,pca9554" and load the
+			 *   FreeBSD tca64xx driver instead of mcp23008.
+			 */
+			mcp23008@20 {
+				compatible = "microchip,mcp23008";
+				reg = <0x20>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				status = "okay";
+			};
+
+			ltr303@29 {
+				compatible = "liteon,ltr303";
+				reg = <0x29>;
+				status = "okay";
+			};
+
+			/*
+			 * MIPI DSI bridge / panel controller.
+			 * Older reTerminal revisions use STM32G030 at 0x45;
+			 * newer hardware revisions use address 0x56.
+			 */
+			mipi_dsi@45 {
+				compatible = "i2c_dsi,ili9881x";
+				reg = <0x45>;
+				status = "okay";
+			};
+
+			/*
+			 * Optional Goodix GT911 capacitive touchscreen (0x5d or 0x14).
+			 *
+			 * Enable ONLY if Phase 0 `retermsens --scan` detects a GT911
+			 * directly on i2c1. On some reTerminal revisions the touch
+			 * controller is bridged behind the STM32 MCU instead.
+			 * Also set hw.gt911.enable=1 in /boot/loader.conf.
+			 *
+			 * Orientation properties:
+			 *   The panel's native resolution is 720x1280 (portrait).
+			 *   For landscape use, enable touchscreen-swapped-x-y (which
+			 *   swaps the X/Y bounds reported to evdev) and combine with
+			 *   touchscreen-inverted-x and/or touchscreen-inverted-y to
+			 *   match the chosen display rotation. Per touchscreen.yaml,
+			 *   axis inversion is applied before swapping X and Y.
+			 *
+			 * Example node:
+			 *   gt911@5d {
+			 *       compatible = "goodix,gt911";
+			 *       reg = <0x5d>;   // or <0x14> depending on strap pin
+			 *       touchscreen-size-x = <720>;
+			 *       touchscreen-size-y = <1280>;
+			 *       touchscreen-inverted-x;
+			 *       touchscreen-inverted-y;
+			 *       touchscreen-swapped-x-y;
+			 *       status = "okay";
+			 *   };
+			 */
+		};
+	};
+
+	fragment@1 {
+		target = <&i2c3>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			clock-frequency = <100000>;
+			status = "okay";
+
+			pcf8563@51 {
+				compatible = "nxp,pcf8563";
+				reg = <0x51>;
+				status = "okay";
+			};
+		};
+	};
+};

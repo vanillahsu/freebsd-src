@@ -87,7 +87,8 @@
 
 enum chip_type{
 	TCA6416_TYPE = 1,
-	TCA6408_TYPE
+	TCA6408_TYPE,
+	PCA9554_TYPE
 };
 
 struct tca64xx_softc {
@@ -153,6 +154,7 @@ DRIVER_MODULE(tca64xx, iicbus, tca64xx_driver, 0, 0);
 MODULE_VERSION(tca64xx, 1);
 
 static struct ofw_compat_data compat_data[] = {
+	{"nxp,pca9554",	PCA9554_TYPE},
 	{"nxp,pca9555",	TCA6416_TYPE},
 	{"ti,tca6408",	TCA6408_TYPE},
 	{"ti,tca6416",	TCA6416_TYPE},
@@ -221,6 +223,9 @@ tca64xx_probe(device_t dev)
 	case TCA6408_TYPE:
 		device_set_desc(dev, "TCA6408 I/O expander");
 		break;
+	case PCA9554_TYPE:
+		device_set_desc(dev, "PCA9554 I/O expander");
+		break;
 	default:
 		return (ENXIO);
 	}
@@ -246,6 +251,7 @@ tca64xx_attach(device_t dev)
 		sc->num_pins = TCA6416_NUM_PINS;
 		break;
 	case TCA6408_TYPE:
+	case PCA9554_TYPE:
 		sc->in_port_reg = TCA6408_IN_PORT_REG;
 		sc->out_port_reg = TCA6408_OUT_PORT_REG;
 		sc->polarity_inv_reg = TCA6408_POLARITY_INV_REG;
@@ -275,6 +281,7 @@ tca64xx_attach(device_t dev)
 		tca6416_regdump_setup(dev);
 		break;
 	case TCA6408_TYPE:
+	case PCA9554_TYPE:
 		tca6408_regdump_setup(dev);
 		break;
 	default:
