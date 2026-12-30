@@ -7,13 +7,17 @@
 | 文件 | 涵蓋範圍 | 狀態 | 備註 |
 |---|---|---|---|
 | [graphics-vc6-v3d-iommu.md](graphics-vc6-v3d-iommu.md) | BCM2712 IOMMU、V3D 7.1 3D 加速、VC6 / HVS / HDMI KMS 顯示管線與 `bcm2712_hdmi_audio` 協作 | Draft（待審閱與拍板 ABI） | 工程量最大，前置基線 `v3d` 自我測試已於實機通過 |
-| [v3dv-vulkan.md](v3dv-vulkan.md) | 在 `v3d(4)` 上 bring up Mesa `v3dv`（Vulkan）：`SUBMIT_TFU` / `SUBMIT_CSD` / `SUBMIT_CPU`、`multi_sync`、cache flush 與 syncobj 缺口及 Phase 1–4 計畫 | Phase 1 完成；Phase 2 `hw.v3d.csd`/`multisync` 預設關閉已實作 | 測試 `drmcsd` 於 2026-12-30 在實機通過，兩者開啟時桌面數分鐘無 GPU 錯誤；待長時間測試與 Phase 3 |
+| [v3dv-vulkan.md](v3dv-vulkan.md) | 在 `v3d(4)` 上 bring up Mesa `v3dv`（Vulkan）：`SUBMIT_TFU` / `SUBMIT_CSD` / `SUBMIT_CPU`、`multi_sync`、cache flush 與 syncobj 缺口及 Phase 1–4 計畫 | `desktop-12`（`5388ddd067d`）實機驗證通過（compute／查詢子集） | CSD、multisync、TFU、mipmap、CPU timestamp query 與 indirect CSD 已於 Pi 5 實機通過；perf query 仍回傳 `EOPNOTSUPP`（見 [v3d-perfmon.md](v3d-perfmon.md)）；Vulkan graphics／WSI 待實機驗證 |
+| [v3d-perfmon.md](v3d-perfmon.md) | `v3d(4)` DRM 效能計數器（`PERFMON_CREATE`/`DESTROY`/`GET_VALUES`）、job `perfmon_id` 綁定與 CPU queue 效能查詢介面 | 規劃中（尚未實作） | `V3D_DRM_PARAM_PERFMON` 回傳 `0`，CPU perf query 回傳 `EOPNOTSUPP`；UAPI 結構已對齊 Mesa 26.3.3 |
+| [rpi-kms-next.md](rpi-kms-next.md) | `rpi_kms` 後續演進：硬體游標（cursor plane）、modeset／hotplug 與 atomic 路線圖 | Draft（工程規劃） | 盤點目前最小化 DRM KMS（固定開機模式、60 Hz 軟體 timer、無 cursor plane／hotplug）之能力與限制 |
 | [rp1-i2s.md](rp1-i2s.md) | RP1 `snps,designware-i2s` 與 FreeBSD `sound(4)` 整合、時脈樹、DMA/polling 路徑、pinmux 與 DT overlay | 播放已實作，QEMU 驗證，待實機 | 風險低、獨立性高，可與主線驗證並行推進 |
-| [rp1-pio.md](rp1-pio.md) | RP1 `raspberrypi,rp1-pio` 韌體 mailbox IPC、`/dev/pio*` ioctl 介面與核心消費者 | Draft（待審閱） | 依賴官方 DT/overlay 與實機驗證 |
+| [rp1-pio.md](rp1-pio.md) | RP1 `raspberrypi,rp1-pio` 韌體 mailbox IPC、`/dev/pio*` ioctl 介面與核心消費者 | Phase 1 安全骨架已入樹（預設關閉） | `rp1_pio.c`、`rp1_mbox.c` 與 `rp1_firmware.c` Phase 1 安全骨架已入樹（預設關閉）；待官方 DT／暫存器與實機驗證 |
+| [rp1-mbox.md](rp1-mbox.md) | RP1 Mailbox / Firmware 傳輸層設計規格（`rp1_mbox` / `rp1_firmware`）：Cortex-M3 通訊通道、MSI-X 中斷與 `rp1_fw_call()` RPC | Phase 1 安全骨架已入樹（預設關閉） | 與 `bcm2835_firmware` 匯流排域獨立；`rp1_mbox.c` / `rp1_firmware.c` 安全骨架已入樹，暫存器配置與 RPC 格式待實機驗證 |
 | [bhyve-vgicv2.md](bhyve-vgicv2.md) | FreeBSD arm64 `vmm` / `bhyve` 新增 `vgic_v2.c` 後端以支援 Pi 5（GIC-400） | 已實作，實機測試通過 | 可先於 QEMU 開發驗證，須評估 upstream vs out-of-tree 策略 |
 | [ab-update.md](ab-update.md) | 整套系統的 A/B 線上更新:分割區、`tryboot`、試用與退回,參考 Nerves | `tryboot` 已在實機證實，更新、試用、退回在虛擬機與實機成功 | 板子上測 `config.user.txt` 的 `include` 與關機途中當住 |
 | [rpi-hevc-dec.md](rpi-hevc-dec.md) | BCM2712 4K60 HEVC 硬體解碼器（`brcm,bcm2712-hevc-dec`）：原生 `/dev/hevc0` ioctl、獨立 `bcm2712_iommu.ko` 與 `hevctest` smoke test | 基礎已實作，編譯驗證通過，待實機 | `RPI5`/`RPI5-NODEBUG` `rc=0`（`bcm2712_iommu.ko` + `rpi_hevc.ko`），`hevctest` 交叉編譯零警告；預設 `enable=0`，待實機驗證 |
 | [pisp-be.md](pisp-be.md) | BCM2712 PiSP BE ISP（`raspberrypi,pispbe`）：共用 `iommu2`、原生 `/dev/pisp0` ioctl、`bcm2835_firmware` clock ID `7`、`rp1_csi` 與 `v3d_dmabuf` 零複製整合及 Phase 0–3 計畫 | Phase 1 `rpi_pisp.ko` 骨架完成（預設關閉） | 預設 `hw.rpi_pisp.enable=0`；`pisptest` 已於軟體模型通過，實機驗證待補 |
+| [iommu-hevc-pisp-bringup.md](iommu-hevc-pisp-bringup.md) | BCM2712 `bcm2712_iommu`、`rpi_hevc` 與 `rpi_pisp` 實機 bring-up 檢查清單：啟動順序、共用 4 GiB `iommu2` aperture、編譯期防護解除條件與回退原則 | Bring-Up 清單（待實機） | 三者目前皆預設 `enable=0` 且暫存器寫入與任務送出皆以編譯期巨集封鎖 |
 | [rp1-dsi.md](rp1-dsi.md) | RP1 MIPI DSI 顯示面板（`raspberrypi,rp1dsi`）：`MIPICFG` 互斥契約、`rp1_clk` MIPI 時脈缺口、面板／背光／觸控 I2C 與 `rpi_kms` 整合及 Phase 0–3 計畫 | Draft（待審閱與實體 DSI 面板） | CAM/DISP 0/1 與 `rp1_csi` 互斥；`RP1_PLL_VIDEO*` / `DSI_BYTECLOCK` 尚未實作 |
 | [reterminal-dsi.md](reterminal-dsi.md) | Seeed reTerminal（CM4 / BCM2711）內建 5" 720×1280 MIPI-DSI（`ILI9881C/D`）、`STM32G030F6`（`0x45`/`0x56`）背光橋接與 `Goodix GT911` 觸控之 Phase 0–3 bring-up 規格 | Draft（Phase 0 overlay、`mcp23008`、`retermsens` 已完成） | 待實機掃描 `i2c1`/`i2c3` 並確認 STM32 韌體暫存器表 |
 | [hailo-enhancements.md](hailo-enhancements.md) | Hailo-8（`hailo`）後續強化規格：錯誤計數 sysctl、DMA 時間戳記、連續記憶體池、`v3d_dmabuf` 零複製與實機驗證計畫 | Draft（`fw_timeouts`/`fw_errors`/`reset_count` 已實作） | 維持 root-only 與單一 DMA 擁有者安全模型 |

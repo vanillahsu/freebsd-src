@@ -139,8 +139,12 @@ for K in RPI5 RPI5-NODEBUG; do cp "$A/sys/$K/modules$SRC/sys/modules/rpi_kms/rpi
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname wheel -cJf "$W/rpi5-kms-test.txz" -C "$W/packk" kms
 if [ "$WITH_VULKAN" = 1 ]; then
 	echo "== vulkan package"
+	VKL=$(echo "$R"/packages-desktop/All/vulkan-loader-*.pkg)
+	[ -f "$VKL" ] || { echo "missing $R/packages-desktop/All/vulkan-loader-*.pkg" >&2; exit 1; }
+	mkdir -p "$W/vulkan-loader"
+	tar xf "$VKL" -C "$W/vulkan-loader" '/usr/local/*'
 	V=$W/packv/vulkan; VL=$W/stage-vulkan$P
-	mkdir -p "$V/lib/wayland" "$V/share/vulkan/icd.d"
+	mkdir -p "$V/bin" "$V/lib/wayland" "$V/share/vulkan/icd.d"
 	cp -L "$VL/lib/libvulkan_broadcom.so" "$V/lib/libvulkan_broadcom.so"
 	"$O/usr/bin/llvm-objcopy" --strip-unneeded "$V/lib/libvulkan_broadcom.so"
 	cp -L "$L/lib/libdrm.so.2" "$V/lib/wayland/libdrm.so.2"
@@ -151,6 +155,13 @@ if [ "$WITH_VULKAN" = 1 ]; then
 	sed 's|"library_path"[[:space:]]*:[[:space:]]*"[^"]*"|"library_path": "../../../lib/libvulkan_broadcom.so"|' \
 	    "$VL/share/vulkan/icd.d/broadcom_icd.aarch64.json" \
 	    > "$V/share/vulkan/icd.d/broadcom_icd.aarch64.json"
+	VKCC="$R/tools-xbin/clang -target aarch64-unknown-freebsd16.0 --sysroot=$O -B$R/tools-xbin --ld-path=$R/tools-xbin/ld.lld -O2 -Wall -Wextra -Werror"
+	$VKCC -I"$W/src/mesa-26.3.3/include" -o "$V/bin/vkgfxtest" "$T/vkgfxtest.c" \
+	    -L"$W/vulkan-loader/usr/local/lib" -lvulkan
+	$VKCC -I"$W/src/mesa-26.3.3/include" -I"$Y/usr/local/include" -I"$W" \
+	    -o "$V/bin/vkwsi" "$T/vkwsi.c" "$W/xdg-shell.c" \
+	    -L"$W/vulkan-loader/usr/local/lib" -L"$Y/usr/local/lib" \
+	    -lvulkan -lwayland-client -Wl,-rpath-link,"$Y/usr/local/lib"
 	COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname wheel -cJf "$W/rpi5-vulkan-test.txz" -C "$W/packv" vulkan
 fi
 ls -l "$W"/rpi5-*-test.txz
