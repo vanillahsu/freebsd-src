@@ -33,6 +33,8 @@
 | Wayland 視窗裡的 OpenGL ES(`gpu-run wlgles`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),`labwc`,一般使用者。V3D 7.1.10.2 在 800×600 視窗、1920×1080 全螢幕與 10-bit 顏色都是每秒 60 張,最長間隔 18 ms,像素檢查全部通過,GPU 沒有失敗的工作或重置。執行中改變視窗大小見下一列 |
 | 桌面版 OpenGL(`gpu-run wlgl`,2026-12-27) | 同上,經由官方套件 `libglvnd` 1.7.0。V3D 7.1.10.2 回報 OpenGL 3.1,包含固定管線與 `glBegin`:800×600 視窗、1920×1080 全螢幕與 10-bit 顏色都是每秒 60 張(第一次執行有一次停頓 332 ms,原因不明,重測時沒有再出現),像素檢查全部通過,GPU 沒有失敗的工作或重置。30 秒內改變視窗大小 250 次,仍是每秒 60 張,最長間隔 18 ms |
 | 桌面程式自動用 GPU(不加 `gpu-run`,2026-12-27) | `RPI5-NODEBUG`(`kernel.dma`),`labwc` 0.20.3,一般使用者。`wlgl`(OpenGL 3.1)與 `wlgles`(OpenGL ES 3.0)都由 V3D 7.1.10.2 繪圖,像素檢查全部通過,每秒 59 到 60 張;從 `labwc` 選單開的終端機也一樣。第一次執行 `wlgl` 有一次停頓 179 ms,後兩次最長間隔 17 ms;先前第一次執行也停頓過,原因不明。只用自己的測試程式測過,還沒有測實際的應用程式 |
+| A/B 更新 desktop-8(`ba223d50021`,2026-12-30) | `RPI5-NODEBUG`。更新後自動確認並成為預設系統。Hailo-8 重新載入韌體 4.24.0 正常,約 42 °C;GPU 的 `computetest`、`rendertest`、`triangletest` 各一輪全部通過,沒有失敗的工作、重設或 MMU 錯誤;Wi-Fi 的 `link_rate` 讀到 `866`;閒置降頻輪詢可運作,但延遲變長,不建議開啟(見「傳輸速度」) |
+| HEVC 解碼器與 IOMMU 驅動(`rpi_hevc`、`bcm2712_iommu`,2026-12-30) | `RPI5-NODEBUG`,只測載入、讀取與卸載,**還不能解碼影片**。`rpi_hevc` 預設停用;設 `hw.rpi_hevc.enable=1` 後狀態為 `ready`,韌體回報時脈約 910 MHz,`/dev/hevc0` 出現;兩種設定都能正常卸載。設 `hw.bcm2712_iommu.enable=1` 後讀取三個 IOMMU 的暫存器沒有當機:`CTRL` 都是 0(關閉),`ADDR_CAP` 都是 `0xfff`。沒有寫入 IOMMU,也沒有讀取解碼器與快取控制器的暫存器 |
 
 ## 建置
 
@@ -408,7 +410,7 @@ service rpi5_wifi start
 | `hw.cywfm.bus_hs=1`(50 MHz) | 11.6 MB/s | 8.5 MB/s |
 | `hw.cywfm.poll_ms=1` | 14.0 MB/s | 13.1 MB/s |
 
-四項全開後,兩個方向各傳 4 GB 仿隨機資料,SHA-256 都正確,傳送平均 13.4 MB/s。`poll_ms=1` 閒置時約用掉單一核心的 3.5%。另有選用的閒置降頻輪詢 `hw.cywfm.poll_idle_ms`(預設 `0` 關閉,範圍 1–1000 ms;連續約 50 ms 無 TX/RX/事件/等待中控制命令時改睡 `poll_idle_ms`,有工作立刻切回 `poll_ms`,累計次數見 `hw.cywfm.poll_idle_sleeps`)。代價是對方回應超過約 50 ms 時,接收最多會再晚 `poll_idle_ms`。*此項僅通過 `RPI5`/`RPI5-NODEBUG` 編譯驗證,尚未在 Pi 5 實機測試。*
+四項全開後,兩個方向各傳 4 GB 仿隨機資料,SHA-256 都正確,傳送平均 13.4 MB/s。`poll_ms=1` 閒置時約用掉單一核心的 3.5%。另有選用的閒置降頻輪詢 `hw.cywfm.poll_idle_ms`(預設 `0` 關閉,範圍 1–1000 ms;連續約 50 ms 無 TX/RX/事件/等待中控制命令時改睡 `poll_idle_ms`,有工作立刻切回 `poll_ms`,累計次數見 `hw.cywfm.poll_idle_sleeps`)。代價是對方回應超過約 50 ms 時,接收最多會再晚 `poll_idle_ms`。**建議維持 `0`。** 2026-12-30 在實機(5 GHz,映像的預設設定)以 `0` 和 `100` 交替各測 3 次,每次對路由器 ping 30 次:`0` 沒有掉包,最長約 10 ms;`100` 掉 4 個(1、3、0),三次最長都在 30 到 38 ms。只看掉包數,差別還可能是巧合;延遲變長的原因還沒找到,驅動的接收錯誤與丟棄計數都是 0。
 
 2026-12-26 之後的映像已經開啟這四項。在其他系統上要固定使用,在 `/boot/loader.conf.local` 加上這四行。前三項只在載入模組時讀取,`poll_ms` 可以隨時用 `sysctl` 改:
 
@@ -419,7 +421,7 @@ hw.cywfm.bus_hs="1"
 hw.cywfm.poll_ms="1"
 ```
 
-- `ifconfig` 顯示的 `63M` 是 FreeBSD `net80211` 舊式 7-bit `dot11rate` 的上限(最大 `127` = `63.5 Mbit/s`,且 `net80211` 目前沒有 kbit/s setter),不是實際連線速率。`hw.cywfm.link_rate` 已改為保留未截斷的 `WLC_GET_RATE` 韌體原始值(單位 500 kbit/s,例如 `866` 代表 433 Mbit/s)。*此項僅通過 `RPI5`/`RPI5-NODEBUG` 編譯驗證,尚未在 Pi 5 實機測試。*
+- `ifconfig` 顯示的 `63M` 是 FreeBSD `net80211` 舊式 7-bit `dot11rate` 的上限(最大 `127` = `63.5 Mbit/s`,且 `net80211` 目前沒有 kbit/s setter),不是實際連線速率。`hw.cywfm.link_rate` 已改為保留未截斷的 `WLC_GET_RATE` 韌體原始值(單位 500 kbit/s,例如 `866` 代表 433 Mbit/s)。2026-12-30 在實機的 5 GHz 連線讀到 `866`。
 - 2.4 GHz(第 8 頻道,20 MHz 頻寬)用同樣四項設定,2026-12-26 測兩輪,每輪雙向各傳 3 次 100 MB,資料量都正確:第一輪平均接收 3.9、傳送 4.9 MB/s,約 8 分鐘後第二輪平均接收 5.5、傳送 5.8 MB/s。
 - 2.4 GHz 關掉藍牙共存(`btc_mode` 設為 0)沒有差別:平均接收 5.5、傳送 6.0 MB/s。
 - 同一天 5 GHz(第 44 頻道)兩輪接收平均都是 13.6 到 13.7 MB/s,傳送則不穩定,6 次在 6.1 到 10.7 MB/s 之間,比前一天的 13.1 MB/s 慢,兩輪各有 5 次和 3 次重傳逾時。原因未確定,也還沒用舊模組對照。
@@ -742,7 +744,7 @@ sysctl dev.hailo.0
 | `temperature`、`temperature1` | 兩個溫度感測器 |
 | `load` | 寫入 1 重新載入韌體 |
 | `interrupts`、`lost_msi` | 中斷次數;`lost_msi` 不是 0 表示晶片有回應但 MSI 沒送到,是 PCIe 中斷的問題 |
-| `fw_timeouts`、`fw_errors`、`reset_count` | 韌體等待逾時次數、韌體回傳錯誤次數、對晶片發送軟重設的次數(2026-12-30 新增,僅編譯驗證) |
+| `fw_timeouts`、`fw_errors`、`reset_count` | 韌體等待逾時次數、韌體回傳錯誤次數、對晶片發送軟重設的次數(2026-12-30 新增)。同日在實機寫入 `load=1` 後,`reset_count` 從 0 變成 1,另外兩項維持 0;逾時與錯誤的計數還沒有在實機觸發過 |
 | `notifications` | 韌體送出的通知數。驅動保留最後一則,給開啟 `/dev/hailo0` 的程式讀取 |
 | `channels` | 晶片上正在執行的 DMA 通道,每個位元代表一個;沒有模型在執行時應為 0 |
 | `transfers` | 程式啟動過的 DMA 傳輸數 |
