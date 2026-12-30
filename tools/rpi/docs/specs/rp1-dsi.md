@@ -52,17 +52,71 @@
 
 ## 2. 時脈樹與周邊依賴
 
-### 2.1 `rp1_clk` MIPI 時脈需求
+### 2.1 `rp1_clk` MIPI 時脈需求與實作規劃
 
 對照 [rp1_clk.c](../../../../sys/arm64/broadcom/bcm2712/rp1_clk.c) 與 [raspberrypi,rp1-clocks.h](../../../../sys/contrib/device-tree/include/dt-bindings/clock/raspberrypi,rp1-clocks.h)：
 
 | 時脈 ID | 名稱 | `rp1_clk.c` 現況 | 備註 |
 | --- | --- | --- | --- |
-| `RP1_CLK_MIPI0_CFG`（`22`） | `rp1_clk_mipi0_cfg` | **已實作**（`ctrl = 0x0c4`、`div = 0x0c8`、`div_max = 0xff`，來源 `rp1_xosc`） | 設定暫存器存取所需的 config clock（`25 MHz`） |
-| `RP1_CLK_MIPI1_CFG`（`23`） | `rp1_clk_mipi1_cfg` | **已實作**（`ctrl = 0x0d4`、`div = 0x0d8`、`div_max = 0xff`，來源 `rp1_xosc`） | 同上，供 Slot 1 使用 |
+| `RP1_CLK_MIPI0_CFG`（`22`） | `rp1_clk_mipi0_cfg` | **已實作**（`ctrl = 0x0c4`、`div = 0x0c8`、`div_max = 0xff`，`frac = 0`，來源 `rp1_xosc`） | 設定暫存器存取所需的 config clock（`25 MHz`） |
+| `RP1_CLK_MIPI1_CFG`（`23`） | `rp1_clk_mipi1_cfg` | **已實作**（`ctrl = 0x0d4`、`div = 0x0d8`、`div_max = 0xff`，`frac = 0`，來源 `rp1_xosc`） | 同上，供 Slot 1 使用 |
 | `RP1_PLL_VIDEO_CORE`（`2`）、`RP1_PLL_VIDEO`（`5`）、`RP1_PLL_VIDEO_SEC`（`11`）、`RP1_PLL_VIDEO_PRI_PH`（`43`） | Video PLL 家族 | **未實作** | 供 pixel / DPI clock 分頻使用（`43` 僅 RP1B0） |
 | `RP1_CLK_DPI`（`40`）、`RP1_CLK_MIPI0_DPI`（`41`）、`RP1_CLK_MIPI1_DPI`（`42`） | DPI / MIPI pixel clock | **未實作** | 依面板 timing 動態設定 |
 | `RP1_CLK_MIPI0_DSI_BYTECLOCK`（`45`）、`RP1_CLK_MIPI1_DSI_BYTECLOCK`（`46`） | DSI byte clock | **未實作** | 標頭註明由 DSI 驅動管理 |
+
+以下依 [rp1_clk.c](../../../../sys/arm64/broadcom/bcm2712/rp1_clk.c) 現有框架列出補齊時的具體實作要點；標註「待核對」的常數與暫存器偏移量尚未出現在本倉庫，實作前須對照 Linux `clk-rp1.c` 與 Pi 5 實機確認。
+
+#### (1) `RP1_PLL_VIDEO*`（Video PLL 家族）
+
+`rp1_clk.c` 已具備通用的 `rp1_pll_clknode_class`（支援 `RP1_PLL_TYPE_CORE`、`RP1_PLL_TYPE_PRI`、`RP1_PLL_TYPE_SEC`），目前僅定義 `PLL_SYS`（`0x8000`）與 `PLL_AUDIO`（`0xc000`）：
+
+- **節點與基底位址**：新增 `PLL_VIDEO` 基底偏移量（**待核對**，須與 `PLL_SYS` / `PLL_AUDIO` 同一組 RP1 PLL 暫存器佈局比對），並依既有 `RP1_PLL_BASE` 巨集註冊：
+  - `RP1_PLL_VIDEO_CORE`（`RP1_PLL_TYPE_CORE`，父時脈 `rp1_xosc`）
+  - `RP1_PLL_VIDEO`（`RP1_PLL_TYPE_PRI`，父時脈 `rp1_pll_video_core`）
+  - `RP1_PLL_VIDEO_SEC`（`RP1_PLL_TYPE_SEC`，父時脈 `rp1_pll_video_core`）
+  - `RP1_PLL_VIDEO_PRI_PH`（僅 RP1B0）：比照 `rp1_pll_sys_pri_ph` 以 `struct clk_fixed_def` 定義固定 `/2` 分頻（`.mult = 1, .div = 2`，父時脈 `rp1_pll_video`）；須確認是否依晶片 stepping 條件註冊，避免舊版矽片誤掛。
+- **泛化 `PLL_AUDIO` 特化邏輯**：
+  - `rp1_pll_recalc()` 目前僅對 `sc->base == PLL_AUDIO` 檢查 `PLL_CS_LOCK`（未鎖定時回傳 `*freq = 0`）；若韌體開機後未啟動 Video PLL，`RP1_PLL_VIDEO_CORE` 亦須納入相同檢查，避免讀到殘留 `FBDIV` 而誤算頻率。
+  - `rp1_pll_set_freq()` 目前只允許 `sc->type == RP1_PLL_TYPE_SEC` 與 `sc->base == PLL_AUDIO` 變更頻率，其餘視為系統共用唯讀；須擴充允許 `sc->base == PLL_VIDEO` 呼叫 `rp1_pll_set_core()` 與 `rp1_pll_set_pri()`。
+  - `rp1_pll_set_core()` 的輸出上限常數（目前硬寫 `PLL_AUDIO_MAX = 1600000000UL`）與逾時訊息（`"audio PLL doesn't lock\n"`）應改為 per-PLL 設定或依 `sc->base` 區分；VCO 允許範圍、鎖定逾時與 `PLL_PWR_DSMPD` 分數模式設定須待核對。
+  - `rp1_pll_set_pri()` 已保證 `div1 >= div2`（各 `1..7`），`rp1_pll_set_sec()` 已限制 `PLL_SEC_DIV_MIN..PLL_SEC_DIV_MAX`（`8..19`）並維持 `PLL_SEC_RST` 10 個輸出週期後解除 reset，可直接沿用。
+
+#### (2) `RP1_CLK_DPI` 與 `RP1_CLK_MIPI{0,1}_DPI`（分頻器與 mux 規劃）
+
+`rp1_periph_clknode_class` 已支援 `ctrl`（`CLK_CTRL_ENABLE = 1 << 11`、`CLK_CTRL_SRC_AUX = 1 << 0`、`CLK_CTRL_AUXSRC_SHIFT = 5`）、整數分頻 `div`（`ctrl + 0x4`）與 16-bit 小數分頻 `frac`（高 16 bits `[31:16]`，由 `rp1_periph_recalc()` 與 `rp1_periph_set_freq()` 的 Q16 計算處理）：
+
+- **暫存器與父時脈表（待核對）**：`RP1_CLK_DPI`、`RP1_CLK_MIPI0_DPI`、`RP1_CLK_MIPI1_DPI` 的 `ctrl` / `div` / `frac` 偏移量、`div_max` 以及 `CLK_CTRL_AUXSRC` 對應的父時脈索引陣列（通常涵蓋 `RP1_PLL_VIDEO`、`RP1_PLL_VIDEO_SEC` 與對應槽位的 `RP1_CLK_MIPI{0,1}_DSI_BYTECLOCK`）目前尚未列入 `rp1_periphs[]`，實作前須依官方驅動與 DTB 核對。
+- **無 glitchless 切換限制**：`rp1_periph_write_mux()` 在 `sc->sel == 0` 時會先清除 `CLK_CTRL_ENABLE` 停時脈、更新 `AUXSRC`、`DELAY(1)` 後再恢復致能。切換父時脈前，`rp1_periph_set_freq()` 已會在 `old_div < best_div` 時先行寫入較大的除數，避免切換瞬間超頻。
+- **分頻策略與 `frac` 支援**：
+  - 若目標硬體的 `MIPI{0,1}_DPI` 具備 `frac` 暫存器（`sc->frac != 0`），可透過既有 `div_q16` 路徑支援非整數分頻，並搭配 `CLK_SET_ROUND_DOWN` / `CLK_SET_ROUND_UP` / `CLK_SET_DRYRUN` 控制誤差方向。
+  - 若僅支援整數分頻（`sc->frac == 0`），`rp1_periph_set_freq()` 會以 `howmany(pfreq, *fout)` 夾在 `div_max` 內求除數；此時需由 `RP1_PLL_VIDEO` 或 `DSI_BYTECLOCK` 提供可整除（或誤差在面板容許範圍內）的來源頻率。
+- **共用 PLL 考量**：若未來同時啟用 Slot 0 與 Slot 1 的 DSI 面板（或並行 DPI 輸出），應確認三者是否共用 `RP1_PLL_VIDEO`；若共用，任一輸出變更 `RP1_PLL_VIDEO_CORE` 頻率可能連帶影響另一組輸出，規劃上應比照 `rp1_i2s_set_freq()` 註明衝突條件，或優先由各自獨立的 `DSI_BYTECLOCK` 分頻驅動。
+
+#### (3) `RP1_CLK_MIPI{0,1}_DSI_BYTECLOCK`（分頻與啟停時序規劃）
+
+[raspberrypi,rp1-clocks.h](../../../../sys/contrib/device-tree/include/dt-bindings/clock/raspberrypi,rp1-clocks.h) 已註明 `45`/`46` 為 *MIPI clocks managed by the DSI driver*，亦即它們是由 DSI D-PHY HS lane 時脈回灌給 `rp1_clk` 的動態時脈，而非一般 `rp1_clk` `ctrl`/`div` 暫存器節點：
+
+- **分工模型**：建議由 `rp1_dsi.c` 在初始化 D-PHY 時對外註冊（或透過介面回報）`RP1_CLK_MIPI{0,1}_DSI_BYTECLOCK` 的頻率與啟停狀態，讓 `rp1_clk.c` 內的 `RP1_CLK_MIPI{0,1}_DPI` 能將其視為有效父時脈來源；在 `rp1_dsi` 尚未 attach 前，`rp1_periph_init()` 既有的 `parents[idx] == NULL` 防護機制可避免停在未實作的父時脈上。
+- **頻率與除數換算（以 video mode、2-lane 為基準）**：
+  - 假設面板 pixel clock 為 `f_pix`、色深為 `bpp`（例如 RGB888 = `24`、RGB565 = `16`）、lane 數為 `N_lanes`（初期 `2`）：
+  - 理論最小 lane bit rate：`f_bit >= f_pix * bpp / N_lanes`（實際需依 burst / non-burst 模式與 blanking overhead 預留餘裕）。
+  - 對應 byte clock：`f_byte = f_bit / 8`。
+  - 當 `MIPI{0,1}_DPI` 選用 `DSI_BYTECLOCK` 為來源時，所需分頻比約為 `f_byte / f_pix`（例如 2-lane RGB888 且無額外超頻時，理論比值為 `24 / (2 * 8) = 1.5`，需確認 `MIPI{0,1}_DPI` 是否必須依賴小數分頻或提高 `f_bit` 至整數倍）。
+- **建議啟停順序（Enable / Disable Sequence）**：
+  1. **啟用**：先確認 `RP1_CLK_MIPI{0,1}_CFG`（`25 MHz`）已致能，並清除 `MIPICFG_CFG_SEL_CSI` 取得連接器所有權。
+  2. 設定並啟動 D-PHY PLL 至目標 `f_bit`，等待 D-PHY lock 後確保 `DSI_BYTECLOCK` 已穩定輸出。
+  3. 在 `CLK_CTRL_ENABLE` 關閉狀態下設定 `MIPI{0,1}_DPI` 的父時脈 mux 與 `div`（及 `frac`，若有），等待切換完成後再致能 `CLK_CTRL_ENABLE`，最後才開啟 scanout / video stream。
+  4. **停用（反向）**：停止 scanout / video stream → 清除 `MIPI{0,1}_DPI` 的 `CLK_CTRL_ENABLE` → 視需要將 mux 切回常駐來源（如 `rp1_xosc` 或停用態）→ 關閉 D-PHY PLL。
+
+#### (4) 實機必須驗證項目（需 Pi 5 + 實體 DSI 面板）
+
+以下項目無法在無硬體或無面板環境中單靠編譯驗證，必須在 Raspberry Pi 5 接上實體 DSI 面板後確認：
+
+- **`PLL_VIDEO` 與 `DPI` / `MIPI{0,1}_DPI` 暫存器佈局**：以 `bootverbose`（對照 [rp1_clk.c](../../../../sys/arm64/broadcom/bcm2712/rp1_clk.c) attach dump）與 Linux `clk-rp1.c` 核對 `PLL_VIDEO` 基底位址、各 `ctrl`/`div`/`frac` 偏移量、`div_max` 與 `AUXSRC` 索引對應。
+- **Video PLL 啟動與鎖定行為**：確認韌體開機後是否停用 `RP1_PLL_VIDEO`、沿用 `PLL_PWR` / `PLL_CS_REFDIV_1` 序列是否能穩定鎖定（`PLL_CS_LOCK`）、實際 VCO 上下限與逾時時間。
+- **RP1 stepping 差異**：確認目標板卡是否具備 `RP1_PLL_VIDEO_PRI_PH`（`43`，RP1B0 only），以及舊版 stepping 未註冊或存取該暫存器時的行為。
+- **D-PHY `DSI_BYTECLOCK` 與 DPI 分頻同步**：驗證 `MIPI{0,1}_DPI` 以 `DSI_BYTECLOCK` 作為父時脈時，實際輸出頻率、整數／小數分頻精度是否滿足面板 timing，且 mux 切換（非 glitchless）不造成 FIFO underrun、黑屏或閃爍。
+- **雙槽獨立性與共時脈影響**：確認調整 Slot 1 的 `RP1_CLK_MIPI1_DPI` / `DSI_BYTECLOCK` 不會干擾 Slot 0 的 `RP1_CLK_MIPI0_CFG` 或 `rp1_csi0` 擷取，並評估未來雙輸出共用 `RP1_PLL_VIDEO` 時的誤差與衝突。
 
 ### 2.2 面板、背光與觸控的 I2C 依賴
 
