@@ -95,7 +95,7 @@ struct v3d_drm_syncobj_destroy {
 struct v3d_drm_syncobj_handle {
 	uint32_t	handle;
 	uint32_t	flags;
-#define	V3D_DRM_SYNCOBJ_SYNC_FILE	0x01	/* Has to be set */
+#define	V3D_DRM_SYNCOBJ_SYNC_FILE	0x01	/* 0 = syncobj fd, 1 = sync file */
 	int32_t		fd;
 	uint32_t	pad;		/* 0 */
 };

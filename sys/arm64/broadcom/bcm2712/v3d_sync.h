@@ -62,6 +62,10 @@ int	v3d_syncobj_wait(struct v3d_syncobj **objs, uint32_t n, bool all,
 int	v3d_sync_file_create(struct thread *td, struct v3d_fence *fence,
 	    const char *name, int *fdp);
 int	v3d_sync_file_get(struct thread *td, int fd, struct v3d_fence **fencep);
+int	v3d_syncobj_file_create(struct thread *td, struct v3d_syncobj *obj,
+	    int *fdp);
+int	v3d_syncobj_file_get(struct thread *td, int fd,
+	    struct v3d_syncobj **objp);
 bool	v3d_sync_file_open(void);
 
 #endif /* !_V3D_SYNC_H_ */

@@ -174,7 +174,9 @@ test_ident(int fd)
 	for (i = V3D_DRM_PARAM_TFU; i <= V3D_DRM_PARAM_SUPER_PAGES; i++) {
 		if (i == V3D_DRM_PARAM_CACHE_FLUSH)
 			error |= val[i] != 1;
-		else if (i == V3D_DRM_PARAM_CSD || i == V3D_DRM_PARAM_MULTISYNC)
+		else if (i == V3D_DRM_PARAM_TFU || i == V3D_DRM_PARAM_CSD ||
+		    i == V3D_DRM_PARAM_MULTISYNC ||
+		    i == V3D_DRM_PARAM_CPU_QUEUE)
 			error |= val[i] > 1;
 		else
 			error |= val[i] != 0;

@@ -457,6 +457,74 @@ v3d_sync_file_get(struct thread *td, int fd, struct v3d_fence **fencep)
 	return (error);
 }
 
+static fo_close_t	v3d_syncobj_file_close;
+
+static const struct fileops v3d_syncobj_fileops = {
+	.fo_read =	invfo_rdwr,
+	.fo_write =	invfo_rdwr,
+	.fo_truncate =	invfo_truncate,
+	.fo_ioctl =	invfo_ioctl,
+	.fo_poll =	invfo_poll,
+	.fo_kqfilter =	invfo_kqfilter,
+	.fo_stat =	v3d_sync_stat,
+	.fo_close =	v3d_syncobj_file_close,
+	.fo_chmod =	invfo_chmod,
+	.fo_chown =	invfo_chown,
+	.fo_sendfile =	invfo_sendfile,
+	.fo_fill_kinfo = v3d_sync_fill_kinfo,
+	.fo_cmp =	file_kcmp_generic,
+	.fo_flags =	DFLAG_PASSABLE,
+};
+
+int
+v3d_syncobj_file_create(struct thread *td, struct v3d_syncobj *obj, int *fdp)
+{
+	struct file *fp;
+	int error;
+
+	error = falloc(td, &fp, fdp, O_CLOEXEC);
+	if (error != 0)
+		return (error);
+	v3d_syncobj_ref(obj);
+	mtx_lock(&v3d_sync_mtx);
+	v3d_sync_files++;
+	mtx_unlock(&v3d_sync_mtx);
+	finit(fp, FREAD | FWRITE, DTYPE_DEV, obj, &v3d_syncobj_fileops);
+	fdrop(fp, td);
+	return (0);
+}
+
+/* The syncobj of the descriptor, with a new reference */
+int
+v3d_syncobj_file_get(struct thread *td, int fd, struct v3d_syncobj **objp)
+{
+	struct file *fp;
+	int error;
+
+	error = fget(td, fd, &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	if (fp->f_ops == &v3d_syncobj_fileops)
+		*objp = v3d_syncobj_ref(fp->f_data);
+	else
+		error = EINVAL;
+	fdrop(fp, td);
+	return (error);
+}
+
+static int
+v3d_syncobj_file_close(struct file *fp, struct thread *td)
+{
+	struct v3d_syncobj *obj;
+
+	obj = fp->f_data;
+	v3d_syncobj_put(obj);
+	mtx_lock(&v3d_sync_mtx);
+	v3d_sync_files--;
+	mtx_unlock(&v3d_sync_mtx);
+	return (0);
+}
+
 /* As long as there is one, this code is needed. */
 bool
 v3d_sync_file_open(void)
