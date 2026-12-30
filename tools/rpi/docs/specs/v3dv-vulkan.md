@@ -1,7 +1,7 @@
 # Mesa `v3dv`（Vulkan）在 Raspberry Pi 5 `v3d(4)` 上的 Bring-Up 規格
 
 > 日期：2026-12-29；2026-12-30 更新 Phase 2 的測試結果。
-> 狀態：Phase 1 的 ABI 定義已完成（`v3d_drm.h`、`v3d_reg.h`）；Phase 2 的 `hw.v3d.multisync`（含 `V3D_DRM_SUBMIT_EXTENSION`）與 `hw.v3d.csd`（等待時放開 `sc->lock`）已接進 `v3d.c`，預設關閉（`0`）；正式測試 `drmcsd` 已加入，2026-12-30 於實機（`12855c98d2e`，`RPI5-NODEBUG`）通過，並在兩者開啟時使用桌面數分鐘沒有 GPU 錯誤，尚未長時間測試。Phase 3 的 TFU 已接線（預設 `hw.v3d.tfu=0`），輸出與 mipmap 於 2026-12-30 在實機（`ad05ec80608`，`RPI5-NODEBUG`）通過；CPU 佇列的計時查詢與間接運算已實作，尚未在 Pi 5 實機驗證（測試程式：`drmcpu`），效能查詢仍不支援（回傳 `EOPNOTSUPP`）；Phase 4 的 `WITH_VULKAN=1` 建置與打包已完成，同日於實機通過基本測試（緩衝區與圖片的複製、填滿、清除，以及運算著色器）；圖形管線、視窗顯示與長時間執行尚未測試。
+> 狀態：Phase 1 的 ABI 定義已完成（`v3d_drm.h`、`v3d_reg.h`）；Phase 2 的 `hw.v3d.multisync`（含 `V3D_DRM_SUBMIT_EXTENSION`）與 `hw.v3d.csd`（等待時放開 `sc->lock`）已接進 `v3d.c`，預設關閉（`0`）；正式測試 `drmcsd` 已加入，2026-12-30 於實機（`12855c98d2e`，`RPI5-NODEBUG`）通過，並在兩者開啟時使用桌面數分鐘沒有 GPU 錯誤，尚未長時間測試。Phase 3 的 TFU 已接線（預設 `hw.v3d.tfu=0`），輸出與 mipmap 於 2026-12-30 在實機（`ad05ec80608`，`RPI5-NODEBUG`）通過；CPU 佇列的計時查詢與間接運算同日在實機（`5388ddd067d`，`RPI5-NODEBUG`）通過 `drmcpu` 與 `v3dv` 測試，效能查詢仍不支援（回傳 `EOPNOTSUPP`）；Phase 4 的 `WITH_VULKAN=1` 建置與打包已完成，同日於實機通過基本測試（緩衝區與圖片的複製、填滿、清除，以及運算著色器）；圖形管線、視窗顯示與長時間執行尚未測試。
 > 前置文件：[v3d-mesa-interface.md](v3d-mesa-interface.md)（GLES 離屏與 K1 顯示已於實機通過）。
 > 依據：`src/sys/arm64/broadcom/bcm2712/v3d.c`、`v3d_drm.h`、`v3d_reg.h`、`v3d_sync.h`、`v3d_sync.c`、`src/tools/rpi/mesa-rpi5/build.sh`；以及 Linux `drivers/gpu/drm/v3d/`（`v3d_regs.h`、`uapi/drm/v3d_drm.h`）與 Mesa `v3dv_device.c` 的公開規格。標註「未實機查證」者須於實作前以 Linux 原始碼或實機確認。
 
@@ -20,7 +20,7 @@
 | `SUBMIT_CSD` | `DRM_V3D_SUBMIT_CSD` (`0x47`, offset `0x07`) | **已接線 `V3D_DRM_SUBMIT_CSD` 至 `v3d_worker`（`hw.v3d.csd` 預設 `0`）**，等待時放鎖並於完成後呼叫 `v3d_cache_clean()` | `drmcsd` 已於實機通過（見 3.1）；`coef[4]` 尚未處理，待長時間測試 |
 | `multi_sync` | `V3D_PARAM_SUPPORTS_MULTISYNC` (`11`) / `DRM_V3D_EXT_ID_MULTI_SYNC` (`0x01`) | **已接線至 `v3d.c`（`hw.v3d.multisync` 預設 `0`）**；支援 `V3D_DRM_SUBMIT_EXTENSION` 與動態 `in_ext` / `out_syncs` | `drmcsd` 已於實機通過（見 3.2），待長時間測試 |
 | `SUBMIT_TFU` | `DRM_V3D_SUBMIT_TFU` (`0x46`, offset `0x06`) | **已接線至 `v3d_worker`（`hw.v3d.tfu` 預設 `0`）**；支援 `V3D_HUB_INT_TFUC` 等待與 `v3d_cache_clean()` | 2026-12-30 於實機通過：raster 複製逐點正確、OpenGL ES mipmap 與計算值最多差 2；待長時間測試 |
-| `SUBMIT_CPU` | `DRM_V3D_SUBMIT_CPU` (`0x4b`, offset `0x0b`) / `V3D_PARAM_SUPPORTS_CPU_QUEUE` (`12`) | **已實作計時查詢與間接運算（`hw.v3d.cpu_queue` 預設 `0`）**；效能查詢仍回傳 `EOPNOTSUPP` | 已實作，尚未在 Pi 5 實機驗證（測試程式：`drmcpu`）；效能查詢仍不支援 |
+| `SUBMIT_CPU` | `DRM_V3D_SUBMIT_CPU` (`0x4b`, offset `0x0b`) / `V3D_PARAM_SUPPORTS_CPU_QUEUE` (`12`) | **已實作計時查詢與間接運算（`hw.v3d.cpu_queue` 預設 `0`）**；效能查詢仍回傳 `EOPNOTSUPP` | 2026-12-30 於實機通過（`drmcpu` 與 `v3dv` 的間接運算、計時查詢）；效能查詢仍不支援 |
 | `timeline syncobj` | `DRM_CAP_SYNCOBJ_TIMELINE` (`0x14`) | 回傳 `0` | **不需要**（`v3dv` 主動關閉並自行模擬） |
 | `perfmon` | `V3D_PARAM_SUPPORTS_PERFMON` (`10`) | 回傳 `0` | 可選，非 `v3dv` 啟動必要條件 |
 
@@ -103,8 +103,8 @@
 |---|---|---|---|
 | **Phase 1：ABI 與 syncobj（已完成）** | `v3d_drm.h` 已新增 `SUBMIT_TFU`（含 `v71.ioc`）、`SUBMIT_CSD`（`extensions` 位移 72、含 `flags`）、`SUBMIT_CPU`（24 bytes）、`extension`、`multi_sync`、`sem` 與 `_Static_assert`（與 Mesa 26.3.3 一致）；`v3d.c` 既有 `SYNCOBJ_RESET` / `SIGNAL` 已可用，`HANDLE_TO_FD` / `FD_TO_HANDLE` 也已支援 `flags == 0`。 | `v3d_drm.h`、`v3d_sync.c`、`v3d.c` | `v3dtest` 新增 ioctl ABI / syncobj 單元測試（軟體模型 + VM） |
 | **Phase 2：`SUBMIT_CSD` 非同步 + cache flush + `multi_sync`（已實作，預設關閉）** | 已重構 `struct v3d_job` 支援 job type 與動態 in/out syncs，實作 `extension` / `DRM_V3D_EXT_ID_MULTI_SYNC`（`hw.v3d.multisync=0` 預設拒絕 `V3D_DRM_SUBMIT_EXTENSION`），並將非同步 `V3D_DRM_SUBMIT_CSD`（`hw.v3d.csd=0`）接入 `v3d_worker`（等待時放開 `sc->lock`、完成後 `v3d_cache_clean()`）。 | `v3d.c`、`v3d_drm.h`、`v3dtest/drmcsd.c` | `drmcsd`、`drmjob`、`drmtest` 於軟體模型（兩個設定的四種組合）與實機（兩者皆開啟）通過；桌面數分鐘無 GPU 錯誤；待長時間測試 |
-| **Phase 3：`SUBMIT_TFU` + `SUBMIT_CPU`（部分已實作，預設關閉）** | `V3D_DRM_SUBMIT_TFU` 已接線（`hw.v3d.tfu=0`），含 `V3D_HUB_INT_TFUC` 等待與 `v3d_cache_clean()`；`V3D_DRM_SUBMIT_CPU`（`hw.v3d.cpu_queue=0`）的計時查詢與間接運算已實作，尚未在 Pi 5 實機驗證；效能查詢仍回傳 `EOPNOTSUPP`。 | `v3d_reg.h`、`v3d.c`、`v3dtest/drmtfu.c`、`v3dtest/drmcpu.c` | `drmtfu` 與 TFU 輸出、mipmap 於實機通過（2026-12-30）；待長時間測試與於實機執行 `drmcpu` |
-| **Phase 4：Mesa `v3dv` 交叉編譯與實機驗證（建置與打包已完成，實機基本測試通過）** | `mesa-rpi5/build.sh` 已支援 opt-in `WITH_VULKAN=1` 獨立建置 `-Dvulkan-drivers=broadcom`（含 `CLOCK_MONOTONIC_RAW` patch，不需要額外工具）並打包 `rpi5-vulkan-test.txz`。 | `src/tools/rpi/mesa-rpi5/build.sh`、`mesa-26.3.3-freebsd-clock-monotonic-raw.patch` | 不經 loader 直接載入驅動的小測試於實機通過（2026-12-30：填滿、複製、清除、圖片來回、運算著色器）；待執行 `vulkaninfo`、圖形管線與 WSI 測試 |
+| **Phase 3：`SUBMIT_TFU` + `SUBMIT_CPU`（部分已實作，預設關閉）** | `V3D_DRM_SUBMIT_TFU` 已接線（`hw.v3d.tfu=0`），含 `V3D_HUB_INT_TFUC` 等待與 `v3d_cache_clean()`；`V3D_DRM_SUBMIT_CPU`（`hw.v3d.cpu_queue=0`）的計時查詢與間接運算已實作；效能查詢仍回傳 `EOPNOTSUPP`。 | `v3d_reg.h`、`v3d.c`、`v3dtest/drmtfu.c`、`v3dtest/drmcpu.c` | `drmtfu`、`drmcpu`、TFU 輸出、mipmap，以及 `v3dv` 的間接運算與計時查詢於實機通過（2026-12-30）；待長時間測試 |
+| **Phase 4：Mesa `v3dv` 交叉編譯與實機驗證（建置與打包已完成，實機基本測試通過）** | `mesa-rpi5/build.sh` 已支援 opt-in `WITH_VULKAN=1` 獨立建置 `-Dvulkan-drivers=broadcom`（含 `CLOCK_MONOTONIC_RAW` patch，不需要額外工具）並打包 `rpi5-vulkan-test.txz`。 | `src/tools/rpi/mesa-rpi5/build.sh`、`mesa-26.3.3-freebsd-clock-monotonic-raw.patch` | 不經 loader 直接載入驅動的小測試於實機通過（2026-12-30：填滿、複製、清除、圖片來回、運算著色器、間接運算、計時查詢）；待執行 `vulkaninfo`、圖形管線與 WSI 測試 |
 
 ## 5. 風險與未查證的 V3D 7.1.10 暫存器細節
 

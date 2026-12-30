@@ -136,7 +136,7 @@
 | `has_csd` | `V3D_DRM_PARAM_CSD` (`8`) | `v3d_csd_enable != 0 ? 1 : 0` | `hw.v3d.csd=0` 預設回傳 `EOPNOTSUPP`；開啟後呼叫 `v3d_drm_submit_csd()` | **已實作，預設關閉**（`hw.v3d.csd`，`CTLFLAG_RDTUN`；拒絕非零 `coef[0..3]`） |
 | `has_cache_flush` | `V3D_DRM_PARAM_CACHE_FLUSH` (`9`) | `arg->value = 1;` | 每個 job 前後皆執行 cache invalidate/clean | **已滿足** |
 | `has_multisync` | `V3D_DRM_PARAM_MULTISYNC` (`11`) | `v3d_multisync_enable != 0 ? 1 : 0` | 依 `hw.v3d.multisync` 決定是否解析 `V3D_DRM_SUBMIT_EXTENSION` | **已實作，預設關閉**（`hw.v3d.multisync`，`CTLFLAG_RDTUN`） |
-| `has_cpu_queue` | `V3D_DRM_PARAM_CPU_QUEUE` (`12`) | `v3d_cpu_queue_enable != 0 ? 1 : 0` | `hw.v3d.cpu_queue=0` 預設回傳 `EOPNOTSUPP`；開啟後呼叫 `v3d_drm_submit_cpu()` | **計時查詢與間接運算已實作，尚未在 Pi 5 實機驗證**（測試程式：`drmcpu`）；效能查詢仍不支援 |
+| `has_cpu_queue` | `V3D_DRM_PARAM_CPU_QUEUE` (`12`) | `v3d_cpu_queue_enable != 0 ? 1 : 0` | `hw.v3d.cpu_queue=0` 預設回傳 `EOPNOTSUPP`；開啟後呼叫 `v3d_drm_submit_cpu()` | **計時查詢與間接運算已實作，預設關閉**（`hw.v3d.cpu_queue`，2026-12-30 於實機通過 `drmcpu` 與 `v3dv` 測試）；效能查詢仍不支援 |
 
 其他 `v3dv` 啟動相關能力對照（`v3d.c` 之 `v3d_drm_get_cap()` / `v3d_drm_get_param()` / `v3d_drm_syncobj_convert()`）：
 
@@ -145,7 +145,7 @@
 - `V3D_DRM_PARAM_GLOBAL_RESETS` (`15`) / `V3D_DRM_PARAM_CONTEXT_RESETS` (`16`)：已實作。
 - **`syncobj` fd 互轉（已實作）**：`v3d_drm_syncobj_convert()` 已同時支援 `V3D_DRM_SYNCOBJ_SYNC_FILE`（`0x01`）與 `flags == 0` 的 `OPAQUE_FD`（每次匯入皆配置新 handle）。
 
-> 結論：**`hw.v3d.cpu_queue=1` 的計時查詢與間接運算已實作，尚未在 Pi 5 實機驗證（效能查詢仍回傳 `EOPNOTSUPP`）；`hw.v3d.tfu=1` 已於 2026-12-30 在 Pi 5 實機驗證輸出與 mipmap，尚未長時間測試。**
+> 結論：**`hw.v3d.cpu_queue=1` 的計時查詢與間接運算（效能查詢仍回傳 `EOPNOTSUPP`），以及 `hw.v3d.tfu=1` 的輸出與 mipmap，都已於 2026-12-30 在 Pi 5 實機驗證，尚未長時間測試。**
 
 ---
 

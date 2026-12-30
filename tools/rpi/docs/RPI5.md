@@ -36,6 +36,7 @@
 | A/B 更新 desktop-8(`ba223d50021`,2026-12-30) | `RPI5-NODEBUG`。更新後自動確認並成為預設系統。Hailo-8 重新載入韌體 4.24.0 正常,約 42 °C;GPU 的 `computetest`、`rendertest`、`triangletest` 各一輪全部通過,沒有失敗的工作、重設或 MMU 錯誤;Wi-Fi 的 `link_rate` 讀到 `866`;閒置降頻輪詢可運作,但延遲變長,不建議開啟(見「傳輸速度」) |
 | A/B 更新 desktop-9(`12855c98d2e`,2026-12-30) | `RPI5-NODEBUG`。更新後自動確認並成為預設系統。預設設定下 GPU 沒有失敗的工作、重設或 MMU 錯誤。開啟 `hw.v3d.csd` 與 `hw.v3d.multisync` 後,`drmcsd`、`drmjob`、`drmtest` 各一輪全部通過;同樣的設定接著使用桌面數分鐘,GPU 多完成 1,483 個工作,沒有新的錯誤或重設。還沒有長時間測試 |
 | A/B 更新 desktop-11(`ad05ec80608`,2026-12-30) | `RPI5-NODEBUG`。更新後自動確認並成為預設系統。開啟 `hw.v3d.csd`、`hw.v3d.multisync`、`hw.v3d.tfu` 與 `hw.v3d.cpu_queue` 後:TFU 複製圖片逐點正確(最大 1920×1080);OpenGL ES 產生的 mipmap 與計算值最多差 2,1024×512 由 10 個工作減為 1 個;Vulkan 1.3(Mesa `v3dv`,V3D 7.1.10.2)的填滿、複製與清除、經 TFU 上傳圖片後讀回、運算著色器都正確。這些測試沒有失敗的工作、重設或 MMU 錯誤;`drmtfu`、`drmcsd`、`drmjob`、`drmtest` 也全部通過。同樣的設定接著使用桌面,GPU 多完成 1,103 個工作,沒有新的錯誤或重設。還沒有測 Vulkan 的繪圖與視窗顯示,也沒有長時間測試 |
+| A/B 更新 desktop-12(`5388ddd067d`,2026-12-30) | `RPI5-NODEBUG`。更新後自動確認並成為預設系統。四個 GPU 設定都開啟後,Vulkan 的間接運算(5 種大小,含數量為 0,以及連續 200 次不同大小)結果都正確,和直接運算一致;計時查詢的三種複製方式(等待、可用狀態、部分結果)都正確。這些測試與重跑的 TFU、mipmap、`v3dv` 基本測試共 320 個工作,沒有失敗、重設或 MMU 錯誤。`drmcpu` 在設定全關與全開時都通過,`drmtfu`、`drmcsd`、`drmjob`、`drmtest` 也全部通過。還沒有測 Vulkan 的繪圖與視窗顯示,也沒有長時間測試 |
 | HEVC 解碼器與 IOMMU 驅動(`rpi_hevc`、`bcm2712_iommu`,2026-12-30) | `RPI5-NODEBUG`,只測載入、讀取與卸載,**還不能解碼影片**。`rpi_hevc` 預設停用;設 `hw.rpi_hevc.enable=1` 後狀態為 `ready`,韌體回報時脈約 910 MHz,`/dev/hevc0` 出現;兩種設定都能正常卸載。設 `hw.bcm2712_iommu.enable=1` 後讀取三個 IOMMU 的暫存器沒有當機:`CTRL` 都是 0(關閉),`ADDR_CAP` 都是 `0xfff`。沒有寫入 IOMMU,也沒有讀取解碼器與快取控制器的暫存器 |
 
 ## 建置
@@ -271,7 +272,7 @@ mount -ur /
 | `hw.v3d.csd` | 0 | render node 接受運算工作(`SUBMIT_CSD`)。Vulkan 需要,桌面不需要 |
 | `hw.v3d.multisync` | 0 | render node 的工作可以等待與通知多個 syncobj。Vulkan 需要,桌面不需要 |
 | `hw.v3d.tfu` | 0 | render node 接受 TFU 工作(複製與轉換圖片、產生 mipmap)。Vulkan 需要;開啟後桌面的 OpenGL 也會使用 |
-| `hw.v3d.cpu_queue` | 0 | render node 接受 CPU queue 工作（計時查詢與間接運算已實作，尚未在 Pi 5 實機驗證；效能查詢仍回傳 `EOPNOTSUPP`） |
+| `hw.v3d.cpu_queue` | 0 | render node 接受 CPU queue 工作(計時查詢與間接運算,2026-12-30 於實機通過;效能查詢仍回傳 `EOPNOTSUPP`) |
 | `hw.v3d.boost` | 1 | GPU 有工作時要求最高時脈(960 MHz),閒置 1 秒後降回。設為 0 則只跟著 CPU 升降 |
 | `hw.v3d.step_delay` | 50 | 開關 GPU 時每一步之前停多久(ms) |
 | `hw.rpi_kms.enable` | 0 | 載入 `rpi_kms` 時建立顯示裝置 `/dev/dri/card1`,只有 root 可用 |
@@ -626,7 +627,7 @@ dmesg | grep v3d
 - 緩衝區可以用描述子(PRIME)分享給其他程式與 `rpi_kms`,已在實機搭配 `rpi_kms` 使用。
 - 運算工作(`SUBMIT_CSD`)與 multisync 已實作,預設關閉。載入 `v3d` 前設定 `hw.v3d.csd=1`、`hw.v3d.multisync=1` 才會開啟;Mesa 的 OpenGL 驅動偵測到後也可能使用它們。
 - TFU 已實作,預設關閉,載入前設定 `hw.v3d.tfu=1` 才會開啟。
-- CPU queue(`hw.v3d.cpu_queue`):計時查詢(`TIMESTAMP_QUERY`、`RESET_TIMESTAMP_QUERY`、`COPY_TIMESTAMP_QUERY`)與間接運算(`INDIRECT_CSD`)已實作,尚未在 Pi 5 實機驗證;效能查詢仍回傳 `EOPNOTSUPP`。
+- CPU queue(`hw.v3d.cpu_queue`):計時查詢(`TIMESTAMP_QUERY`、`RESET_TIMESTAMP_QUERY`、`COPY_TIMESTAMP_QUERY`)與間接運算(`INDIRECT_CSD`)已實作,2026-12-30 於實機通過,尚未長時間測試;效能查詢仍回傳 `EOPNOTSUPP`。
 - Vulkan(Mesa `v3dv`,以 `WITH_VULKAN=1` 建置)需要上述四個設定都開啟。映像裡沒有附 Vulkan 驅動。
 - 還沒有的功能會如實回報為不支援:timeline syncobj。
 - libdrm 在 FreeBSD 上只認 PCI 裝置,需要套用 `libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch`。它讀取 `hw.dri.0.busid` 與 `hw.dri.0.compatible`。
@@ -634,7 +635,7 @@ dmesg | grep v3d
 - 緩衝區部分於 2026-12-26 在實機(`RPI5-NODEBUG`)全部通過;修補後的 libdrm 找到 `/axi/v3d@2000000`。
 - 工作與同步部分於 2026-12-26 在實機(`RPI5-NODEBUG`)全部通過,包括 binner 補記憶體、工作停住與存取錯誤位址;40 個小工作平均各 36 µs。
 - 運算工作與 multisync 於 2026-12-30 在實機(`RPI5-NODEBUG`,兩個設定都開啟)全部通過:100 輪運算的結果都正確,存取錯誤位址後能恢復,繪圖與運算工作各等待 3 個、通知 3 個 syncobj。
-- TFU 與 Vulkan 於 2026-12-30 在實機(`RPI5-NODEBUG`,四個設定都開啟)通過基本測試,見「實機測試結果」的 desktop-11。比對輸出用的三個小程式沒有放進原始碼。
+- TFU 與 Vulkan 於 2026-12-30 在實機(`RPI5-NODEBUG`,四個設定都開啟)通過基本測試,見「實機測試結果」的 desktop-11 與 desktop-12。比對輸出用的四個小程式沒有放進原始碼。
 - 2026-12-26 的測試中,`/dev/v3d0` 有一次讀取被 MMU 擋下,工作卻回報成功:推測是 hub 的中斷比工作結束晚處理。現在工作結束時會直接讀取 hub 的狀態,次數在 `dev.v3d.0.late_faults`。2026-12-27 在實機重測三輪全部通過(含 150 次連續的錯誤讀取),但 `late_faults` 都是 0,所以推測的原因還沒有在實機得到證實。
 - 規劃與介面細節:[specs/v3d-mesa-interface.md](specs/v3d-mesa-interface.md)。
 
