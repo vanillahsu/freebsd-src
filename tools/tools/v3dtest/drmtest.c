@@ -171,9 +171,15 @@ test_ident(int fd)
 	    (uintmax_t)val[0], (uintmax_t)val[1], (uintmax_t)val[2],
 	    (uintmax_t)val[3], (uintmax_t)val[4], (uintmax_t)val[5],
 	    (uintmax_t)val[6]);
-	for (i = V3D_DRM_PARAM_TFU; i <= V3D_DRM_PARAM_SUPER_PAGES; i++)
-		error |= val[i] != (i == V3D_DRM_PARAM_CACHE_FLUSH);
-	check(error == 0, "the only optional feature is the cache flush");
+	for (i = V3D_DRM_PARAM_TFU; i <= V3D_DRM_PARAM_SUPER_PAGES; i++) {
+		if (i == V3D_DRM_PARAM_CACHE_FLUSH)
+			error |= val[i] != 1;
+		else if (i == V3D_DRM_PARAM_CSD || i == V3D_DRM_PARAM_MULTISYNC)
+			error |= val[i] > 1;
+		else
+			error |= val[i] != 0;
+	}
+	check(error == 0, "optional features match supported set");
 	check(get_param(fd, nitems(val), &val[0]) == EINVAL,
 	    "unknown parameter");
 	memset(&p, 0, sizeof(p));

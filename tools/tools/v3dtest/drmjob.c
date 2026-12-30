@@ -661,9 +661,12 @@ test_arguments(int fd)
 {
 	struct v3d_drm_submit_cl s;
 	struct frame f;
-	uint32_t empty;
-	u_int done;
+	uint64_t multisync;
+	uint32_t empty, out;
+	u_int bad, done;
+	int error;
 
+	multisync = param(fd, V3D_DRM_PARAM_MULTISYNC);
 	frame_init(&f, fd, 64, 64, 1);
 	empty = sync_create(fd, 0);
 	done = counter("jobs") + counter("failed_jobs");
@@ -673,7 +676,10 @@ test_arguments(int fd)
 	check(req(fd, V3D_DRM_SUBMIT_CL, &s) == (want),			\
 	    "job with a wrong " #field);				\
 } while (0)
-	WRONG(flags, 2, EINVAL);
+	if (multisync == 0)
+		WRONG(flags, V3D_DRM_SUBMIT_EXTENSION, EINVAL);
+	WRONG(flags, 4, EINVAL);
+	WRONG(extensions, 16, EINVAL);
 	WRONG(pad, 1, EINVAL);
 	WRONG(perfmon_id, 1, EINVAL);
 	WRONG(bcl_end, 0, EINVAL);
@@ -689,6 +695,22 @@ test_arguments(int fd)
 #undef WRONG
 	check(done == counter("jobs") + counter("failed_jobs") &&
 	    buf_wait(fd, &f.image, 0) == 0, "none of them has run");
+	if (multisync != 0) {
+		f.handles[1] = f.tiles.handle;
+		s = f.submit;
+		s.flags = V3D_DRM_SUBMIT_EXTENSION;
+		s.extensions = 0;
+		out = sync_create(fd, 0);
+		s.out_sync = out;
+		error = req(fd, V3D_DRM_SUBMIT_CL, &s);
+		if (error == 0)
+			error = sync_wait(fd, &out, 1, INT64_MAX, 0, NULL);
+		bad = frame_check(&f);
+		check(error == 0 && bad == 0,
+		    "job with extension flag and no extensions: %d, %u wrong",
+		    error, bad);
+		sync_destroy(fd, out);
+	}
 	sync_destroy(fd, empty);
 	frame_free(&f, true);
 }

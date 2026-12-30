@@ -7,7 +7,7 @@
 | 文件 | 涵蓋範圍 | 狀態 | 備註 |
 |---|---|---|---|
 | [graphics-vc6-v3d-iommu.md](graphics-vc6-v3d-iommu.md) | BCM2712 IOMMU、V3D 7.1 3D 加速、VC6 / HVS / HDMI KMS 顯示管線與 `bcm2712_hdmi_audio` 協作 | Draft（待審閱與拍板 ABI） | 工程量最大，前置基線 `v3d` 自我測試已於實機通過 |
-| [v3dv-vulkan.md](v3dv-vulkan.md) | 在 `v3d(4)` 上 bring up Mesa `v3dv`（Vulkan）：`SUBMIT_TFU` / `SUBMIT_CSD` / `SUBMIT_CPU`、`multi_sync`、cache flush 與 syncobj 缺口及 Phase 1–4 計畫 | Spec Complete；Phase 1 ABI/helper 編譯通過 | `v3d_drm.h`/`v3d_reg.h`/`v3d_sync.{h,c}` 擴充已通過 `RPI5`/`RPI5-NODEBUG` `rc=0` 零警告，尚未接線 `v3d.c` |
+| [v3dv-vulkan.md](v3dv-vulkan.md) | 在 `v3d(4)` 上 bring up Mesa `v3dv`（Vulkan）：`SUBMIT_TFU` / `SUBMIT_CSD` / `SUBMIT_CPU`、`multi_sync`、cache flush 與 syncobj 缺口及 Phase 1–4 計畫 | Phase 1 完成；Phase 2 `hw.v3d.csd`/`multisync` 預設關閉已實作 | 已修 `V3D_DRM_SUBMIT_EXTENSION` 與 CSD 等待放鎖；待補正式測試與重測桌面 |
 | [rp1-i2s.md](rp1-i2s.md) | RP1 `snps,designware-i2s` 與 FreeBSD `sound(4)` 整合、時脈樹、DMA/polling 路徑、pinmux 與 DT overlay | 播放已實作，QEMU 驗證，待實機 | 風險低、獨立性高，可與主線驗證並行推進 |
 | [rp1-pio.md](rp1-pio.md) | RP1 `raspberrypi,rp1-pio` 韌體 mailbox IPC、`/dev/pio*` ioctl 介面與核心消費者 | Draft（待審閱） | 依賴官方 DT/overlay 與實機驗證 |
 | [bhyve-vgicv2.md](bhyve-vgicv2.md) | FreeBSD arm64 `vmm` / `bhyve` 新增 `vgic_v2.c` 後端以支援 Pi 5（GIC-400） | 已實作，實機測試通過 | 可先於 QEMU 開發驗證，須評估 upstream vs out-of-tree 策略 |

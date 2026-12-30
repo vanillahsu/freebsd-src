@@ -221,15 +221,34 @@ struct v3d_client {
 };
 
 /* A job of a render node */
+enum v3d_job_type {
+	V3D_JOB_CL = 0,
+	V3D_JOB_CSD = 1,
+};
+
 struct v3d_job {
 	TAILQ_ENTRY(v3d_job)	link;
+	enum v3d_job_type	type;
 	struct v3d_client	*client;
-	struct v3d_drm_submit_cl args;
+	union {
+		struct v3d_drm_submit_cl cl;
+		struct v3d_drm_submit_csd csd;
+	} args;
 	struct v3d_fence	*in[2];	/* To wait for, or NULL */
+	struct v3d_fence	**in_ext; /* From multi_sync, or NULL */
+	u_int			nin_ext;
 	struct v3d_fence	*fence;	/* Signalled at the end */
 	struct v3d_buf		**bufs;
 	u_int			nbufs;
 	struct v3d_buf		*spill;	/* More memory for the binner */
+};
+
+struct v3d_multi_sync_info {
+	bool			present;
+	uint32_t		*in_handles;
+	u_int			nin;
+	uint32_t		*out_handles;
+	u_int			nout;
 };
 
 struct v3d_softc {
@@ -325,6 +344,14 @@ SYSCTL_UINT(_hw_v3d, OID_AUTO, render_mem, CTLFLAG_RDTUN, &v3d_render_mem, 0,
 static int v3d_boost = 1;
 SYSCTL_INT(_hw_v3d, OID_AUTO, boost, CTLFLAG_RWTUN, &v3d_boost, 0,
     "Request the maximum clock rate while there are jobs of the render node");
+
+static int v3d_csd_enable = 0;
+SYSCTL_INT(_hw_v3d, OID_AUTO, csd, CTLFLAG_RDTUN, &v3d_csd_enable, 0,
+    "Enable V3D_DRM_SUBMIT_CSD and report V3D_DRM_PARAM_CSD");
+
+static int v3d_multisync_enable = 0;
+SYSCTL_INT(_hw_v3d, OID_AUTO, multisync, CTLFLAG_RDTUN, &v3d_multisync_enable,
+    0, "Enable V3D_DRM_EXT_ID_MULTI_SYNC and report V3D_DRM_PARAM_MULTISYNC");
 
 static u_int v3d_step_delay = V3D_STEP_DELAY;
 SYSCTL_UINT(_hw_v3d, OID_AUTO, step_delay, CTLFLAG_RDTUN, &v3d_step_delay, 0,
@@ -2164,10 +2191,14 @@ v3d_drm_get_param(struct v3d_client *client, struct v3d_drm_get_param *arg)
 	case V3D_DRM_PARAM_CACHE_FLUSH:
 		arg->value = 1;
 		break;
-	case V3D_DRM_PARAM_TFU:
 	case V3D_DRM_PARAM_CSD:
-	case V3D_DRM_PARAM_PERFMON:
+		arg->value = v3d_csd_enable != 0 ? 1 : 0;
+		break;
 	case V3D_DRM_PARAM_MULTISYNC:
+		arg->value = v3d_multisync_enable != 0 ? 1 : 0;
+		break;
+	case V3D_DRM_PARAM_TFU:
+	case V3D_DRM_PARAM_PERFMON:
 	case V3D_DRM_PARAM_CPU_QUEUE:
 	case V3D_DRM_PARAM_MAX_PERF_COUNTERS:
 	case V3D_DRM_PARAM_SUPER_PAGES:
@@ -2304,7 +2335,16 @@ v3d_queue_next(struct v3d_softc *sc)
 			if (job->in[i] != NULL && !v3d_fence_done(job->in[i]))
 				break;
 		}
-		if (i == nitems(job->in))
+		if (i != nitems(job->in)) {
+			job->client->blocked = true;
+			continue;
+		}
+		for (i = 0; i < job->nin_ext; i++) {
+			if (job->in_ext[i] != NULL &&
+			    !v3d_fence_done(job->in_ext[i]))
+				break;
+		}
+		if (i == job->nin_ext)
 			return (job);
 		job->client->blocked = true;
 	}
@@ -2401,7 +2441,7 @@ v3d_job_run_cl(struct v3d_softc *sc, struct v3d_job *job, int thread)
 	u_int faults, resets;
 	int error;
 
-	args = &job->args;
+	args = &job->args.cl;
 	faults = v3d_job_prepare(sc);
 	resets = sc->resets;
 	if (thread == 0) {
@@ -2454,10 +2494,85 @@ v3d_job_run_cl(struct v3d_softc *sc, struct v3d_job *job, int thread)
 }
 
 static int
-v3d_job_exec(struct v3d_softc *sc, struct v3d_job *job)
+v3d_job_wait_csd(struct v3d_softc *sc, u_int faults, u_int resets)
 {
+	sbintime_t end, last;
+	uint32_t batches, old_batches;
 	int error;
 
+	sx_assert(&sc->lock, SA_UNLOCKED);
+
+	last = sbinuptime() + V3D_JOB_MAX_TIME;
+	end = sbinuptime() + V3D_HANG_TIMEOUT;
+	old_batches = UINT32_MAX;
+	error = 0;
+	mtx_lock(&sc->irq_mtx);
+	while (error == 0) {
+		if (sc->resets != resets || !sc->irq_on) {
+			error = EIO;
+			break;
+		}
+		if ((sc->core_sts & V3D_CORE_INT_CSDDONE) != 0)
+			break;
+		if (sc->faults != faults)
+			end = MIN(end, sbinuptime() + V3D_FAULT_TIMEOUT);
+		if (msleep_sbt(&sc->core_sts, &sc->irq_mtx, 0, "v3dcsd", end,
+		    0, C_ABSOLUTE) != EWOULDBLOCK || !sc->irq_on ||
+		    (sc->core_sts & V3D_CORE_INT_CSDDONE) != 0)
+			continue;
+		batches = v3d_read(sc, V3D_CORE, V3D_CSD_CURRENT_CFG(4));
+		if (sc->faults != faults || batches == old_batches ||
+		    sbinuptime() >= last)
+			error = ETIMEDOUT;
+		old_batches = batches;
+		end = sbinuptime() + V3D_HANG_TIMEOUT;
+	}
+	mtx_unlock(&sc->irq_mtx);
+	return (error);
+}
+
+static int
+v3d_job_run_csd(struct v3d_softc *sc, struct v3d_job *job,
+    struct v3d_fault *fault)
+{
+	u_int faults, resets;
+	int error, i;
+
+	faults = v3d_job_prepare(sc);
+	resets = sc->resets;
+	for (i = 1; i < 7; i++)
+		v3d_write(sc, V3D_CORE, V3D_CSD_QUEUED_CFG(i),
+		    job->args.csd.cfg[i]);
+	v3d_write(sc, V3D_CORE, V3D_CSD_QUEUED_CFG(7), 0);
+	v3d_write(sc, V3D_CORE, V3D_CSD_QUEUED_CFG(0), job->args.csd.cfg[0]);
+
+	sc->busy = true;
+	sx_xunlock(&sc->lock);
+	error = v3d_job_wait_csd(sc, faults, resets);
+	sx_xlock(&sc->lock);
+	sc->busy = false;
+	wakeup(&sc->busy);
+
+	if (sc->state != V3D_READY || sc->resets != resets)
+		return (EIO);
+	if (error == 0)
+		error = v3d_cache_clean(sc);
+	v3d_fault_poll(sc);
+	mtx_lock(&sc->irq_mtx);
+	if (sc->faults != faults)
+		error = EFAULT;
+	*fault = sc->fault;
+	mtx_unlock(&sc->irq_mtx);
+	return (error);
+}
+
+static int
+v3d_job_exec(struct v3d_softc *sc, struct v3d_job *job)
+{
+	struct v3d_fault fault;
+	int error;
+
+	memset(&fault, 0, sizeof(fault));
 	if (sc->state != V3D_READY)
 		return (EIO);
 	error = v3d_client_map(sc, job->client);
@@ -2465,7 +2580,22 @@ v3d_job_exec(struct v3d_softc *sc, struct v3d_job *job)
 		(void)v3d_recover(sc);
 		return (EIO);
 	}
-	if (job->args.bcl_start != job->args.bcl_end)
+	if (job->type == V3D_JOB_CSD) {
+		u_int resets = sc->resets;
+
+		error = v3d_job_run_csd(sc, job, &fault);
+		if (error != 0 && sc->state == V3D_READY &&
+		    sc->resets == resets) {
+			if (ppsratecheck(&sc->job_time, &sc->job_pps, 5))
+				device_printf(sc->dev, "CSD failed: %d, "
+				    "fault %#x at %#jx\n", error, fault.sts,
+				    (uintmax_t)fault.addr);
+			job->client->resets++;
+			(void)v3d_recover(sc);
+		}
+		return (error);
+	}
+	if (job->args.cl.bcl_start != job->args.cl.bcl_end)
 		error = v3d_job_run_cl(sc, job, 0);
 	if (error == 0)
 		error = v3d_job_run_cl(sc, job, 1);
@@ -2493,11 +2623,14 @@ v3d_job_finish(struct v3d_job *job, int error)
 	v3d_fence_put(job->fence);
 	for (i = 0; i < nitems(job->in); i++)
 		v3d_fence_put(job->in[i]);
+	for (i = 0; i < job->nin_ext; i++)
+		v3d_fence_put(job->in_ext[i]);
 	v3d_bufs_put(client, job->bufs, job->nbufs);
 	while ((buf = job->spill) != NULL) {
 		job->spill = buf->next;
 		v3d_bufs_put(client, &buf, 1);
 	}
+	free(job->in_ext, M_DEVBUF);
 	free(job->bufs, M_DEVBUF);
 	free(job, M_DEVBUF);
 	client->njobs--;
@@ -2577,14 +2710,130 @@ v3d_job_add_in(struct v3d_job *job, int i, uint32_t handle)
 	return (job->in[i] != NULL ? 0 : EINVAL);
 }
 
+static void
+v3d_multi_sync_free(struct v3d_multi_sync_info *ms)
+{
+	free(ms->in_handles, M_DEVBUF);
+	free(ms->out_handles, M_DEVBUF);
+	memset(ms, 0, sizeof(*ms));
+}
+
+static int
+v3d_copy_sems(uint64_t ptr, uint32_t count, uint32_t **handlesp)
+{
+	struct v3d_drm_sem *sems;
+	uint32_t *handles, i;
+	int error;
+
+	if (count == 0) {
+		*handlesp = NULL;
+		return (0);
+	}
+	if (count > V3D_SYNCOBJ_MAX)
+		return (EINVAL);
+	sems = mallocarray(count, sizeof(*sems), M_DEVBUF, M_WAITOK);
+	error = copyin((void *)(uintptr_t)ptr, sems, count * sizeof(*sems));
+	if (error != 0) {
+		free(sems, M_DEVBUF);
+		return (error);
+	}
+	handles = mallocarray(count, sizeof(*handles), M_DEVBUF, M_WAITOK);
+	for (i = 0; i < count; i++) {
+		if (sems[i].handle == 0 || sems[i].flags != 0 ||
+		    sems[i].point != 0 || sems[i].mbz[0] != 0 ||
+		    sems[i].mbz[1] != 0) {
+			free(handles, M_DEVBUF);
+			free(sems, M_DEVBUF);
+			return (EINVAL);
+		}
+		handles[i] = sems[i].handle;
+	}
+	free(sems, M_DEVBUF);
+	*handlesp = handles;
+	return (0);
+}
+
+static int
+v3d_ext_parse(uint64_t extensions, struct v3d_multi_sync_info *ms)
+{
+	struct v3d_drm_extension ext;
+	struct v3d_drm_multi_sync mext;
+	uint64_t next;
+	u_int n;
+	int error;
+
+	memset(ms, 0, sizeof(*ms));
+	if (extensions == 0)
+		return (0);
+	if (v3d_multisync_enable == 0)
+		return (EINVAL);
+
+	next = extensions;
+	for (n = 0; next != 0; n++) {
+		if (n >= 16) {
+			error = EINVAL;
+			goto fail;
+		}
+		error = copyin((void *)(uintptr_t)next, &ext, sizeof(ext));
+		if (error != 0)
+			goto fail;
+		if (ext.flags != 0 || ext.id != V3D_DRM_EXT_ID_MULTI_SYNC ||
+		    ms->present) {
+			error = EINVAL;
+			goto fail;
+		}
+		error = copyin((void *)(uintptr_t)next, &mext, sizeof(mext));
+		if (error != 0)
+			goto fail;
+		if (mext.pad != 0 || mext.wait_stage > V3D_DRM_QUEUE_CPU) {
+			error = EINVAL;
+			goto fail;
+		}
+		error = v3d_copy_sems(mext.in_syncs, mext.in_sync_count,
+		    &ms->in_handles);
+		if (error != 0)
+			goto fail;
+		ms->nin = mext.in_sync_count;
+		error = v3d_copy_sems(mext.out_syncs, mext.out_sync_count,
+		    &ms->out_handles);
+		if (error != 0)
+			goto fail;
+		ms->nout = mext.out_sync_count;
+		ms->present = true;
+		next = ext.next;
+	}
+	return (0);
+
+fail:
+	v3d_multi_sync_free(ms);
+	return (error);
+}
+
+static void
+v3d_job_discard(struct v3d_job *job)
+{
+	u_int i;
+
+	for (i = 0; i < nitems(job->in); i++)
+		v3d_fence_put(job->in[i]);
+	for (i = 0; i < job->nin_ext; i++)
+		v3d_fence_put(job->in_ext[i]);
+	v3d_fence_put(job->fence);
+	free(job->in_ext, M_DEVBUF);
+	free(job->bufs, M_DEVBUF);
+	free(job, M_DEVBUF);
+}
+
 /* Fills in the job and queues it.  All or nothing. */
 static int
-v3d_job_queue(struct v3d_job *job, const uint32_t *handles)
+v3d_job_queue(struct v3d_job *job, const uint32_t *handles,
+    const struct v3d_multi_sync_info *ms, struct v3d_syncobj **out_objs)
 {
-	struct v3d_syncobj *out;
+	struct v3d_syncobj *obj, *out;
 	struct v3d_client *client;
 	struct v3d_softc *sc;
 	struct v3d_buf *buf;
+	uint32_t out_handle;
 	u_int i;
 	int error;
 
@@ -2603,19 +2852,46 @@ v3d_job_queue(struct v3d_job *job, const uint32_t *handles)
 		return (ENXIO);
 
 	out = NULL;
-	if (job->args.out_sync != 0) {
-		out = v3d_handle_find(&client->syncobjs, job->args.out_sync);
-		if (out == NULL)
-			return (ENOENT);
+	if (ms->present) {
+		for (i = 0; i < ms->nout; i++) {
+			out_objs[i] = v3d_handle_find(&client->syncobjs,
+			    ms->out_handles[i]);
+			if (out_objs[i] == NULL)
+				return (ENOENT);
+		}
+	} else {
+		out_handle = job->type == V3D_JOB_CSD ?
+		    job->args.csd.out_sync : job->args.cl.out_sync;
+		if (out_handle != 0) {
+			out = v3d_handle_find(&client->syncobjs, out_handle);
+			if (out == NULL)
+				return (ENOENT);
+		}
 	}
 	for (i = 0; i < job->nbufs; i++) {
 		job->bufs[i] = v3d_handle_find(&client->handles, handles[i]);
 		if (job->bufs[i] == NULL)
 			return (ENOENT);
 	}
-	error = v3d_job_add_in(job, 0, job->args.in_sync_bcl);
-	if (error == 0)
-		error = v3d_job_add_in(job, 1, job->args.in_sync_rcl);
+	if (ms->present) {
+		job->nin_ext = ms->nin;
+		for (i = 0; i < ms->nin; i++) {
+			obj = v3d_handle_find(&client->syncobjs,
+			    ms->in_handles[i]);
+			if (obj == NULL)
+				return (ENOENT);
+			job->in_ext[i] = v3d_syncobj_get(obj);
+			if (job->in_ext[i] == NULL)
+				return (EINVAL);
+		}
+	} else if (job->type == V3D_JOB_CSD) {
+		error = v3d_job_add_in(job, 0, job->args.csd.in_sync);
+	} else {
+		error = v3d_job_add_in(job, 0, job->args.cl.in_sync_bcl);
+		if (error == 0)
+			error = v3d_job_add_in(job, 1,
+			    job->args.cl.in_sync_rcl);
+	}
 	if (error != 0)
 		return (error);
 
@@ -2624,8 +2900,12 @@ v3d_job_queue(struct v3d_job *job, const uint32_t *handles)
 		buf->refs++;
 		v3d_buf_set_fence(buf, job->fence);
 	}
-	if (out != NULL)
+	if (ms->present) {
+		for (i = 0; i < ms->nout; i++)
+			v3d_syncobj_set(out_objs[i], job->fence);
+	} else if (out != NULL) {
 		v3d_syncobj_set(out, job->fence);
+	}
 	client->njobs++;
 	TAILQ_INSERT_TAIL(&sc->queue, job, link);
 	wakeup(&sc->queue);
@@ -2635,44 +2915,122 @@ v3d_job_queue(struct v3d_job *job, const uint32_t *handles)
 static int
 v3d_drm_submit_cl(struct v3d_client *client, struct v3d_drm_submit_cl *arg)
 {
+	struct v3d_multi_sync_info ms;
+	struct v3d_syncobj **out_objs;
 	struct v3d_softc *sc;
 	struct v3d_job *job;
 	uint32_t *handles;
-	int error, i;
+	int error;
 
 	/* The list of the renderer cannot be empty. */
-	if ((arg->flags & ~V3D_DRM_SUBMIT_FLUSH_CACHE) != 0 ||
+	if ((arg->flags & ~(V3D_DRM_SUBMIT_FLUSH_CACHE |
+	    (v3d_multisync_enable ? V3D_DRM_SUBMIT_EXTENSION : 0))) != 0 ||
+	    ((arg->flags & V3D_DRM_SUBMIT_EXTENSION) == 0 &&
+	    arg->extensions != 0) ||
 	    arg->perfmon_id != 0 || arg->pad != 0 ||
 	    arg->bcl_end < arg->bcl_start || arg->rcl_end <= arg->rcl_start ||
 	    arg->bo_handle_count == 0 ||
 	    arg->bo_handle_count > V3D_JOB_MAX_BUFS)
 		return (EINVAL);
 
+	if ((arg->flags & V3D_DRM_SUBMIT_EXTENSION) != 0)
+		error = v3d_ext_parse(arg->extensions, &ms);
+	else {
+		memset(&ms, 0, sizeof(ms));
+		error = 0;
+	}
+	if (error != 0)
+		return (error);
+
 	sc = client->sc;
 	handles = mallocarray(arg->bo_handle_count, sizeof(*handles), M_DEVBUF,
 	    M_WAITOK);
+	out_objs = ms.nout != 0 ? mallocarray(ms.nout, sizeof(*out_objs),
+	    M_DEVBUF, M_WAITOK) : NULL;
 	job = malloc(sizeof(*job), M_DEVBUF, M_WAITOK | M_ZERO);
+	job->type = V3D_JOB_CL;
 	job->client = client;
-	job->args = *arg;
+	job->args.cl = *arg;
 	job->nbufs = arg->bo_handle_count;
 	job->bufs = mallocarray(job->nbufs, sizeof(*job->bufs), M_DEVBUF,
 	    M_WAITOK);
+	job->in_ext = ms.nin != 0 ? mallocarray(ms.nin, sizeof(*job->in_ext),
+	    M_DEVBUF, M_WAITOK | M_ZERO) : NULL;
 	job->fence = v3d_fence_create();
 	error = copyin((void *)(uintptr_t)arg->bo_handles, handles,
 	    job->nbufs * sizeof(*handles));
 	if (error == 0) {
 		sx_xlock(&sc->lock);
-		error = v3d_job_queue(job, handles);
+		error = v3d_job_queue(job, handles, &ms, out_objs);
 		sx_xunlock(&sc->lock);
 	}
-	if (error != 0) {
-		for (i = 0; i < nitems(job->in); i++)
-			v3d_fence_put(job->in[i]);
-		v3d_fence_put(job->fence);
-		free(job->bufs, M_DEVBUF);
-		free(job, M_DEVBUF);
-	}
+	if (error != 0)
+		v3d_job_discard(job);
+	free(out_objs, M_DEVBUF);
 	free(handles, M_DEVBUF);
+	v3d_multi_sync_free(&ms);
+	return (error);
+}
+
+static int
+v3d_drm_submit_csd(struct v3d_client *client, struct v3d_drm_submit_csd *arg)
+{
+	struct v3d_multi_sync_info ms;
+	struct v3d_syncobj **out_objs;
+	struct v3d_softc *sc;
+	struct v3d_job *job;
+	uint32_t *handles;
+	int error, i;
+
+	if ((arg->flags & ~(v3d_multisync_enable ?
+	    V3D_DRM_SUBMIT_EXTENSION : 0)) != 0 ||
+	    ((arg->flags & V3D_DRM_SUBMIT_EXTENSION) == 0 &&
+	    arg->extensions != 0) ||
+	    arg->perfmon_id != 0 || arg->pad != 0 ||
+	    arg->bo_handle_count == 0 ||
+	    arg->bo_handle_count > V3D_JOB_MAX_BUFS || arg->cfg[4] == 0)
+		return (EINVAL);
+	for (i = 0; i < 3; i++) {
+		if (arg->cfg[i] >> 16 == 0)
+			return (EINVAL);
+	}
+
+	if ((arg->flags & V3D_DRM_SUBMIT_EXTENSION) != 0)
+		error = v3d_ext_parse(arg->extensions, &ms);
+	else {
+		memset(&ms, 0, sizeof(ms));
+		error = 0;
+	}
+	if (error != 0)
+		return (error);
+
+	sc = client->sc;
+	handles = mallocarray(arg->bo_handle_count, sizeof(*handles), M_DEVBUF,
+	    M_WAITOK);
+	out_objs = ms.nout != 0 ? mallocarray(ms.nout, sizeof(*out_objs),
+	    M_DEVBUF, M_WAITOK) : NULL;
+	job = malloc(sizeof(*job), M_DEVBUF, M_WAITOK | M_ZERO);
+	job->type = V3D_JOB_CSD;
+	job->client = client;
+	job->args.csd = *arg;
+	job->nbufs = arg->bo_handle_count;
+	job->bufs = mallocarray(job->nbufs, sizeof(*job->bufs), M_DEVBUF,
+	    M_WAITOK);
+	job->in_ext = ms.nin != 0 ? mallocarray(ms.nin, sizeof(*job->in_ext),
+	    M_DEVBUF, M_WAITOK | M_ZERO) : NULL;
+	job->fence = v3d_fence_create();
+	error = copyin((void *)(uintptr_t)arg->bo_handles, handles,
+	    job->nbufs * sizeof(*handles));
+	if (error == 0) {
+		sx_xlock(&sc->lock);
+		error = v3d_job_queue(job, handles, &ms, out_objs);
+		sx_xunlock(&sc->lock);
+	}
+	if (error != 0)
+		v3d_job_discard(job);
+	free(out_objs, M_DEVBUF);
+	free(handles, M_DEVBUF);
+	v3d_multi_sync_free(&ms);
 	return (error);
 }
 
@@ -2968,6 +3326,14 @@ v3d_render_ioctl(struct cdev *cdev, u_long cmd, caddr_t data, int fflag,
 	if (cmd == V3D_DRM_SUBMIT_CL)
 		return (v3d_drm_submit_cl(client,
 		    (struct v3d_drm_submit_cl *)data));
+	if (cmd == V3D_DRM_SUBMIT_CSD) {
+		if (v3d_csd_enable == 0)
+			return (EOPNOTSUPP);
+		return (v3d_drm_submit_csd(client,
+		    (struct v3d_drm_submit_csd *)data));
+	}
+	if (cmd == V3D_DRM_SUBMIT_TFU || cmd == V3D_DRM_SUBMIT_CPU)
+		return (EOPNOTSUPP);
 	if (cmd == V3D_DRM_PRIME_TO_FD)
 		return (v3d_drm_prime_to_fd(client,
 		    (struct v3d_drm_prime_handle *)data, td));

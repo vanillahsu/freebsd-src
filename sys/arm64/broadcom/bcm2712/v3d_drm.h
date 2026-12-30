@@ -186,6 +186,7 @@ struct v3d_drm_submit_cl {
 	uint32_t	bo_handle_count;
 	uint32_t	flags;
 #define	V3D_DRM_SUBMIT_FLUSH_CACHE	0x01	/* This is always done. */
+#define	V3D_DRM_SUBMIT_EXTENSION	0x02	/* Has extensions chain. */
 	uint32_t	perfmon_id;	/* 0 */
 	uint32_t	pad;		/* 0 */
 	uint64_t	extensions;	/* 0 */
