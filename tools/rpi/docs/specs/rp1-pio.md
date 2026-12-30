@@ -5,7 +5,7 @@
 - **預計檔案**：
   - `src/sys/arm64/broadcom/bcm2712/rp1_mbox.c` / `rp1_fw.c`（若尚無獨立 RP1 firmware IPC 層，需先建立）
   - `src/sys/arm64/broadcom/bcm2712/rp1_pio.c` 與公開標頭 `rp1_pio.h`
-- **狀態**：Draft Spec（僅規劃，尚未修改程式碼）
+- **狀態**：Phase 1 安全骨架已加入原始碼樹（[rp1_pio.c](../../../../sys/arm64/broadcom/bcm2712/rp1_pio.c)、[rp1_pio_ioctl.h](../../../../sys/arm64/broadcom/bcm2712/rp1_pio_ioctl.h)，預設 `hw.rp1_pio.enable=0`、`RP1_PIO_HW_VERIFIED=0`）；目前僅 `PIO_IOC_GET_INFO` 可用，其餘操作皆回傳 `EOPNOTSUPP`
 
 ---
 
@@ -15,7 +15,7 @@
 
 - `rp1.c` 已將 BAR 1（`RP1_PERIPH_BASE = 0x40000000u`）掛載為 `simplebus`，並提供 61 條 MSI-X 中斷。
 - `rp1_gpio.c` 的 `rp1_funcs[]` 表中，**GPIO 0–27 的 func 7 已內建 `"pio"`**，可直接透過 `fdt_pinctrl` 把腳位切換給 PIO 使用。
-- **目前樹內尚無 `rp1_mbox` / `rp1_firmware` / `rp1_pio` 驅動，亦無 `rp1-common.dtsi` 中的 PIO 與 mailbox 節點**。
+- 目前樹內已加入 `rp1_pio.c` 與 `rp1_pio_ioctl.h` 安全骨架（僅 `PIO_IOC_GET_INFO` 回傳成功，其餘 ioctl 回傳 `EOPNOTSUPP`）；**尚無 `rp1_mbox` / `rp1_firmware` 驅動，亦無 `rp1-common.dtsi` 中的 PIO 與 mailbox 節點**。
 - **與 VideoCore mailbox（`bcm2835_firmware.h`）不同**：RP1 PIO 透過 **RP1 晶片內部 Cortex-M3 韌體** 與專用的 RP1 mailbox/RPC 通道通訊，而非 BCM2712 的 `bcm2835-mbox`。
 
 ---
