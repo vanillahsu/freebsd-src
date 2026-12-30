@@ -35,9 +35,12 @@
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/module.h>
+#include <sys/rman.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/taskqueue.h>
+
+#include <machine/resource.h>
 
 #ifdef FDT
 #include <dev/ofw/ofw_bus.h>
@@ -84,6 +87,10 @@ struct gt911_softc {
 	struct sysctl_ctx_list	sc_sysctl_ctx;
 	struct evdev_dev	*sc_evdev;
 	struct timeout_task	sc_poll_task;
+	struct task		sc_irq_task;
+	struct resource		*sc_irq_res;
+	void			*sc_irq_cookie;
+	int			sc_irq_rid;
 
 	uint16_t		sc_addr;
 	uint16_t		sc_fw_ver;
@@ -94,6 +101,7 @@ struct gt911_softc {
 	uint32_t		sc_errors;
 
 	bool			sc_enabled;
+	bool			sc_use_irq;
 	bool			sc_polling;
 	bool			sc_detaching;
 	bool			sc_invert_x;
@@ -166,28 +174,23 @@ gt911_write_u8(struct gt911_softc *sc, uint16_t reg, uint8_t val)
 }
 
 static void
-gt911_poll_task(void *arg, int pending __unused)
+gt911_read_report(struct gt911_softc *sc)
 {
-	struct gt911_softc *sc = arg;
 	uint8_t pts[GT911_MAX_POINTS * GT911_POINT_SIZE];
 	uint8_t status;
 	uint32_t i, npoints, x, y;
 	int err, id;
 
-	sx_xlock(&sc->sc_lock);
-	if (!sc->sc_polling || sc->sc_detaching) {
-		sx_xunlock(&sc->sc_lock);
-		return;
-	}
+	sx_assert(&sc->sc_lock, SA_XLOCKED);
 
 	err = gt911_read_reg(sc, GT911_REG_STATUS, &status, 1);
 	if (err != 0) {
 		sc->sc_errors++;
-		goto rearm;
+		return;
 	}
 
 	if ((status & GT911_STATUS_READY) == 0)
-		goto rearm;
+		return;
 
 	npoints = status & GT911_STATUS_COUNT_MASK;
 	if (npoints > GT911_MAX_POINTS)
@@ -199,7 +202,7 @@ gt911_poll_task(void *arg, int pending __unused)
 		if (err != 0) {
 			sc->sc_errors++;
 			(void)gt911_write_u8(sc, GT911_REG_STATUS, 0);
-			goto rearm;
+			return;
 		}
 	}
 
@@ -242,9 +245,41 @@ gt911_poll_task(void *arg, int pending __unused)
 	}
 	/* EVDEV_FLAG_MT_AUTOREL releases any active slots not pushed above. */
 	evdev_sync(sc->sc_evdev);
+}
 
-rearm:
-	if (sc->sc_polling && !sc->sc_detaching) {
+static void
+gt911_irq_task(void *arg, int pending __unused)
+{
+	struct gt911_softc *sc = arg;
+
+	sx_xlock(&sc->sc_lock);
+	if (sc->sc_polling && !sc->sc_detaching)
+		gt911_read_report(sc);
+	sx_xunlock(&sc->sc_lock);
+}
+
+static void
+gt911_intr(void *arg)
+{
+	struct gt911_softc *sc = arg;
+
+	taskqueue_enqueue(taskqueue_thread, &sc->sc_irq_task);
+}
+
+static void
+gt911_poll_task(void *arg, int pending __unused)
+{
+	struct gt911_softc *sc = arg;
+
+	sx_xlock(&sc->sc_lock);
+	if (!sc->sc_polling || sc->sc_detaching) {
+		sx_xunlock(&sc->sc_lock);
+		return;
+	}
+
+	gt911_read_report(sc);
+
+	if (!sc->sc_use_irq && sc->sc_polling && !sc->sc_detaching) {
 		taskqueue_enqueue_timeout(taskqueue_thread, &sc->sc_poll_task,
 		    sc->sc_poll_ticks);
 	}
@@ -262,8 +297,13 @@ gt911_ev_open(struct evdev_dev *evdev)
 		return (ENXIO);
 	}
 	sc->sc_polling = true;
-	taskqueue_enqueue_timeout(taskqueue_thread, &sc->sc_poll_task,
-	    sc->sc_poll_ticks);
+	if (sc->sc_use_irq) {
+		/* Clear any latched touch report without arming periodic poll. */
+		taskqueue_enqueue(taskqueue_thread, &sc->sc_irq_task);
+	} else {
+		taskqueue_enqueue_timeout(taskqueue_thread, &sc->sc_poll_task,
+		    sc->sc_poll_ticks);
+	}
 	sx_xunlock(&sc->sc_lock);
 
 	return (0);
@@ -278,8 +318,13 @@ gt911_ev_close(struct evdev_dev *evdev)
 	sc->sc_polling = false;
 	sx_xunlock(&sc->sc_lock);
 
-	(void)taskqueue_cancel_timeout(taskqueue_thread, &sc->sc_poll_task,
-	    NULL);
+	if (sc->sc_use_irq) {
+		(void)taskqueue_cancel(taskqueue_thread, &sc->sc_irq_task,
+		    NULL);
+	} else {
+		(void)taskqueue_cancel_timeout(taskqueue_thread,
+		    &sc->sc_poll_task, NULL);
+	}
 
 	return (0);
 }
@@ -295,6 +340,9 @@ gt911_init_sysctls(struct gt911_softc *sc)
 	SYSCTL_ADD_BOOL(&sc->sc_sysctl_ctx, SYSCTL_CHILDREN(root), OID_AUTO,
 	    "enabled", CTLFLAG_RD, &sc->sc_enabled, 0,
 	    "Whether polling and I2C access are active");
+	SYSCTL_ADD_BOOL(&sc->sc_sysctl_ctx, SYSCTL_CHILDREN(root), OID_AUTO,
+	    "use_irq", CTLFLAG_RD, &sc->sc_use_irq, 0,
+	    "Whether interrupt-driven reporting is active");
 	SYSCTL_ADD_STRING(&sc->sc_sysctl_ctx, SYSCTL_CHILDREN(root), OID_AUTO,
 	    "product_id", CTLFLAG_RD, sc->sc_product_id, 0,
 	    "GT911 product ID string");
@@ -360,6 +408,7 @@ gt911_attach(device_t dev)
 		sc->sc_poll_ticks = 1;
 
 	sx_init(&sc->sc_lock, device_get_nameunit(dev));
+	TASK_INIT(&sc->sc_irq_task, 0, gt911_irq_task, sc);
 	TIMEOUT_TASK_INIT(taskqueue_thread, &sc->sc_poll_task, 0,
 	    gt911_poll_task, sc);
 
@@ -461,11 +510,32 @@ gt911_attach(device_t dev)
 		goto fail;
 	}
 
+	sc->sc_irq_rid = 0;
+	sc->sc_irq_res = bus_alloc_resource_any(dev, SYS_RES_IRQ,
+	    &sc->sc_irq_rid, RF_ACTIVE | RF_SHAREABLE);
+	if (sc->sc_irq_res != NULL) {
+		err = bus_setup_intr(dev, sc->sc_irq_res,
+		    INTR_TYPE_MISC | INTR_MPSAFE, NULL, gt911_intr, sc,
+		    &sc->sc_irq_cookie);
+		if (err != 0) {
+			device_printf(dev,
+			    "bus_setup_intr failed (%d), falling back to polling\n",
+			    err);
+			bus_release_resource(dev, SYS_RES_IRQ, sc->sc_irq_rid,
+			    sc->sc_irq_res);
+			sc->sc_irq_res = NULL;
+			sc->sc_irq_cookie = NULL;
+		} else {
+			sc->sc_use_irq = true;
+		}
+	}
+
 	sc->sc_enabled = true;
 	device_printf(dev,
-	    "product ID '%s', fw 0x%04x, %ux%u (inv_x=%d inv_y=%d swap_xy=%d)\n",
+	    "product ID '%s', fw 0x%04x, %ux%u (inv_x=%d inv_y=%d swap_xy=%d mode=%s)\n",
 	    sc->sc_product_id, sc->sc_fw_ver, sc->sc_max_x, sc->sc_max_y,
-	    sc->sc_invert_x, sc->sc_invert_y, sc->sc_swap_xy);
+	    sc->sc_invert_x, sc->sc_invert_y, sc->sc_swap_xy,
+	    sc->sc_use_irq ? "irq" : "poll");
 	return (0);
 
 fail:
@@ -486,6 +556,18 @@ gt911_detach(device_t dev)
 	sc->sc_polling = false;
 	sx_xunlock(&sc->sc_lock);
 
+	if (sc->sc_irq_cookie != NULL) {
+		(void)bus_teardown_intr(dev, sc->sc_irq_res,
+		    sc->sc_irq_cookie);
+		sc->sc_irq_cookie = NULL;
+	}
+	if (sc->sc_irq_res != NULL) {
+		(void)bus_release_resource(dev, SYS_RES_IRQ, sc->sc_irq_rid,
+		    sc->sc_irq_res);
+		sc->sc_irq_res = NULL;
+	}
+
+	taskqueue_drain(taskqueue_thread, &sc->sc_irq_task);
 	taskqueue_drain_timeout(taskqueue_thread, &sc->sc_poll_task);
 
 	if (sc->sc_evdev != NULL) {

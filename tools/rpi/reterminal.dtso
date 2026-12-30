@@ -104,10 +104,21 @@
 			 *   match the chosen display rotation. Per touchscreen.yaml,
 			 *   axis inversion is applied before swapping X and Y.
 			 *
+			 * Note: bcm2835_bsc currently does not implement
+			 * bus_alloc_resource / interrupt forwarding for child
+			 * iicbus devices, so gt911 runs in polling mode
+			 * (mode=poll) even if an interrupts property is set.
+			 * If interrupt forwarding is added later, use an
+			 * edge-triggered interrupt (e.g. IRQ_TYPE_EDGE_FALLING
+			 * = 2) because gt911_intr() defers I2C reads to a
+			 * taskqueue without masking a level-triggered line.
+			 *
 			 * Example node:
 			 *   gt911@5d {
 			 *       compatible = "goodix,gt911";
 			 *       reg = <0x5d>;   // or <0x14> depending on strap pin
+			 *       // interrupt-parent = <&gpio>;
+			 *       // interrupts = <XX 2>; // edge-triggered falling
 			 *       touchscreen-size-x = <720>;
 			 *       touchscreen-size-y = <1280>;
 			 *       touchscreen-inverted-x;
