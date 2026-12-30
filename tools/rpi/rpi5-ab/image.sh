@@ -171,7 +171,13 @@ size=$(wc -c < "$work/ufs.img" | tr -d ' ')
 sha256=$(shasum -a 256 "$work/ufs.img" | cut -d' ' -f1)
 EOF
 	cat "$work/signers" >> "$p/VERSION"
-	gzip -6 -n -c "$work/ufs.img" > "$p/system.ufs.gz"
+	if command -v zstd > /dev/null 2>&1; then
+		zstd -q -T0 -3 -c "$work/ufs.img" > "$p/system.ufs.zst" ||
+		    die "zstd failed"
+	else
+		gzip -6 -n -c "$work/ufs.img" > "$p/system.ufs.gz" ||
+		    die "gzip failed"
+	fi
 	(cd "$p" && find . -type f ! -name SUMS | LC_ALL=C sort |
 	    while read -r f; do shasum -a 256 "$f"; done) > "$work/SUMS"
 	mv "$work/SUMS" "$p/SUMS"

@@ -178,24 +178,35 @@ install() {
 	mkdir -p $DB
 	new=$DB/new
 	rm -rf /data/rpi5-ab/new && mkdir $new || die "cannot write to $DB"
-	# First the list and its signature alone.  The list that was checked stays
-	# outside of the directory for the rest, which cannot replace it there.
-	unpack $new/first rpi5-ab-update/SUMS &&
-	    [ -z "$(find $new/first ! -type f ! -type d)" ] &&
-	    mv $new/first/rpi5-ab-update/SUMS $new/SUMS ||
-	    die "this is not a package for rpi5-ab"
-	unpack $new/sig rpi5-ab-update.sig 2> /dev/null
-	[ -z "$(find $new/sig ! -type f ! -type d)" ] || die "the package has special files"
-	signed $new/SUMS $new/sig/rpi5-ab-update.sig
+	# Extract metadata and optional signature in a single pass over the
+	# package, skipping the large system image so it is never duplicated
+	# on /data.
 	say "reading the package"
-	unpack $new/all rpi5-ab-update || die "cannot read $pkg, is /data full?"
-	[ -z "$(find $new/all ! -type f ! -type d)" ] || die "the package has special files"
+	mkdir -p $new/all &&
+	    tar xf "$pkg" -C $new/all --no-same-owner --no-same-permissions \
+	    --no-fflags --no-acls --no-xattrs \
+	    --exclude='rpi5-ab-update/system.ufs.*' ||
+	    die "cannot read $pkg, is /data full?"
+	[ -z "$(find $new/all ! -type f ! -type d)" ] ||
+	    die "the package has special files"
+	[ -f $new/all/rpi5-ab-update/SUMS ] ||
+	    die "this is not a package for rpi5-ab"
+	mv $new/all/rpi5-ab-update/SUMS $new/SUMS ||
+	    die "cannot read $pkg"
+	signed $new/SUMS $new/all/rpi5-ab-update.sig
 	cd $new/all/rpi5-ab-update 2> /dev/null || die "this is not a package for rpi5-ab"
-	(find . -type f ! -path ./SUMS | sort; echo) > $new/have
-	(sed 's/^[0-9a-f]*  //' $new/SUMS | sort; echo) | cmp -s - $new/have &&
-	    [ -z "$(find . -type d -empty)" ] && [ -f "$(echo system.ufs.*)" ] ||
+	img_entry=$(awk '
+	    $2 ~ /^\.\/system\.ufs\.(zst|gz)$/ { print; n++ }
+	    END { if (n != 1) exit 1 }' $new/SUMS) ||
 	    die "the package is not complete"
-	sha256sum -c --quiet $new/SUMS || die "the package is damaged"
+	img_sum=${img_entry%%  *}
+	img_file=${img_entry#*  ./}
+	(find . -type f; echo "./$img_file") | sort > $new/have
+	(sed 's/^[0-9a-f]*  //' $new/SUMS | sort) | cmp -s - $new/have &&
+	    [ -z "$(find . -type d -empty)" ] ||
+	    die "the package is not complete"
+	grep -v "  \./$img_file\$" $new/SUMS > $new/meta.sums
+	sha256sum -c --quiet $new/meta.sums || die "the package is damaged"
 	[ "$(value layout VERSION)" = 1 ] || die "this package needs another version"
 	id=$(value id VERSION) size=$(value size VERSION) sum=$(value sha256 VERSION)
 	case $id$size$sum in *[!0-9A-Za-z.-]*|"") die "the package has a bad VERSION" ;; esac
@@ -206,16 +217,32 @@ install() {
 	! mount -p | grep -qE "^/dev/(${sys}|${disk}s$fat)[[:space:]]" ||
 	    die "$sys or ${disk}s$fat is mounted"
 
+	# Verify the compressed image in the package before clearing pending
+	# or $other so a damaged package never disturbs the inactive system.
+	[ "$(tar -xOf "$pkg" "rpi5-ab-update/$img_file" | sha256 -q)" = \
+	    "$img_sum" ] || die "the package is damaged"
+
 	# From here on, the other system is not complete.
 	gone pending && gone $other || die "cannot write to $DB"
 	say "writing system $other to $sys"
-	case $(echo system.ufs.*) in
-	system.ufs.zst) zstd -dcq system.ufs.zst ;;
-	system.ufs.gz) gzip -dc system.ufs.gz ;;
-	esac | dd of=/dev/$sys bs=1m iflag=fullblock conv=fsync status=none ||
-	    die "cannot write to $sys"
+	case $img_file in
+	system.ufs.zst) decomp="zstd -dcq" ;;
+	system.ufs.gz) decomp="gzip -dc" ;;
+	*) die "unsupported image format: $img_file" ;;
+	esac
+	mkfifo $new/img.fifo || die "cannot create fifo"
+	sha256 -q < $new/img.fifo > $new/img.sha &
+	hash_pid=$!
+	tar -xOf "$pkg" "rpi5-ab-update/$img_file" |
+	    tee $new/img.fifo | $decomp |
+	    dd of=/dev/$sys bs=4m iflag=fullblock conv=fsync status=none
+	write_rc=$?
+	wait $hash_pid || die "cannot hash $img_file"
+	[ "$(cat $new/img.sha)" = "$img_sum" ] ||
+	    die "the package is damaged"
+	[ $write_rc = 0 ] || die "cannot write to $sys"
 	say "reading it back"
-	[ "$(dd if=/dev/$sys bs=1m count=$(((size + 1048575) / 1048576)) \
+	[ "$(dd if=/dev/$sys bs=4m count=$(((size + 4194303) / 4194304)) \
 	    status=none | head -c "$size" | sha256 -q)" = "$sum" ] ||
 	    die "$sys does not have what was written, is the SD card bad?"
 	unmount; mkdir -p $M

@@ -32,7 +32,6 @@ case $port in *[!0-9]*) usage ;; esac
 id=$(tar -xOf "$file" rpi5-ab-update/VERSION 2> /dev/null | sed -n 's/^id=//p')
 case $id in ""|*[!0-9A-Za-z.-]*) die "$file is not an update for rpi5-ab" ;; esac
 size=$(wc -c < "$file" | tr -d ' ')
-sum=$(shasum -a 256 "$file" | cut -d' ' -f1)
 
 # One connection for everything, so that a passphrase is asked for once.  The
 # path of a socket must be short.
@@ -160,7 +159,7 @@ if [ "$have" -gt 0 ]; then
 		state || die "cannot ask $host"	# there is more space now
 	fi
 fi
-# The update, what it unpacks, and something for the board
+# Keep space for the older rpi5-ab on the board, which unpacks the image too.
 [ $(($(get free) / 1024)) -gt $(((2 * size - have) / 1048576 + 50)) ] ||
     die "$host has not enough space: $(($(get free) / 1024)) MB free in $home"
 if [ "$have" -lt "$size" ]; then
@@ -171,10 +170,8 @@ if [ "$have" -lt "$size" ]; then
 	    die "the transfer broke, run this again to go on"
 	[ -t 2 ] && echo >&2
 fi
-[ "$(board "sha256 -q $home/$part")" = "$sum" ] || {
-	board "rm -f $home/$part"
-	die "the update did not arrive as it was sent, run this again"
-}
+# Skip a redundant full-file sha256 read-back here: rpi5-ab verifies SUMS,
+# the signature, the streamed image sha256, and the /dev/$sys read-back.
 
 say "installing $id, this takes some minutes"
 run="/usr/local/sbin/rpi5-ab install $home/$part && rm -f $home/$part && /usr/local/sbin/rpi5-ab try"
