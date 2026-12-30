@@ -72,7 +72,8 @@ SYSCTL_NODE(_hw, OID_AUTO, reterm_stm32, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "Seeed reTerminal STM32G030 I2C bridge");
 SYSCTL_INT(_hw_reterm_stm32, OID_AUTO, enable, CTLFLAG_RWTUN,
     &reterm_stm32_enable, 0,
-    "Enable reTerminal STM32G030 register access (default 0)");
+    "Enable reTerminal STM32G030 register access "
+    "(default 0; snapshotted at attach)");
 
 struct reterm_stm32_softc {
 	device_t		dev;
@@ -188,7 +189,10 @@ reterm_stm32_sysctl_state(SYSCTL_HANDLER_ARGS)
 	struct reterm_stm32_softc *sc = arg1;
 	const char *state;
 
-	state = (sc->enabled && reterm_stm32_enable != 0) ? "ready" : "disabled";
+	if (sc->enabled && reterm_stm32_enable != 0)
+		state = RETERM_STM32_HW_VERIFIED ? "ready" : "stub";
+	else
+		state = "disabled";
 	return (sysctl_handle_string(oidp, __DECONST(char *, state), 0, req));
 }
 
@@ -280,7 +284,7 @@ reterm_stm32_attach(device_t dev)
 	SYSCTL_ADD_PROC(&sc->sysctl_ctx, SYSCTL_CHILDREN(tree), OID_AUTO,
 	    "state", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    sc, 0, reterm_stm32_sysctl_state, "A",
-	    "Bridge state (disabled or ready)");
+	    "Bridge state (disabled, stub, or ready)");
 	SYSCTL_ADD_PROC(&sc->sysctl_ctx, SYSCTL_CHILDREN(tree), OID_AUTO,
 	    "addr", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    sc, 0, reterm_stm32_sysctl_addr, "A",
@@ -300,8 +304,9 @@ reterm_stm32_attach(device_t dev)
 		    sc->addr_7bit);
 	} else {
 		device_printf(dev,
-		    "addr 0x%02x (ready, hw_verified=%d)\n",
-		    sc->addr_7bit, RETERM_STM32_HW_VERIFIED);
+		    "addr 0x%02x (%s, hw_verified=%d)\n",
+		    sc->addr_7bit, RETERM_STM32_HW_VERIFIED ? "ready" : "stub",
+		    RETERM_STM32_HW_VERIFIED);
 	}
 
 	return (0);

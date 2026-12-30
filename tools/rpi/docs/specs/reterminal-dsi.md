@@ -1,7 +1,7 @@
 # Seeed reTerminal（CM4 / BCM2711）MIPI DSI 顯示與觸控 Bring-up 規格
 
 - **目標硬體**：Seeed Studio reTerminal（Raspberry Pi CM4 / BCM2711）內建 5 吋 IPS 觸控螢幕
-- **相關檔案**：[reterminal.dtso](../../reterminal.dtso)、[reterm_stm32.c](../../../../sys/dev/iicbus/reterm_stm32.c)（骨架，`backlight(9)`）、[gt911.c](../../../../sys/dev/iicbus/gt911.c)、[mcp23008.c](../../../../sys/dev/iicbus/gpio/mcp23008.c)、[tca64xx.c](../../../../sys/dev/iicbus/gpio/tca64xx.c)（`nxp,pca9554`）、[ltr303.c](../../../../sys/dev/iicbus/sensor/ltr303.c)、[lis3dh.c](../../../../sys/dev/iicbus/sensor/lis3dh.c)、[retermsens.c](../../../tools/retermsens/retermsens.c)；BCM2711 MIPI DSI / `ILI9881C/D` 尚未實作
+- **相關檔案**：[reterminal.dtso](../../reterminal.dtso)、[reterm_stm32.c](../../../../sys/dev/iicbus/reterm_stm32.c)（骨架，`backlight(9)`）、[gt911.c](../../../../sys/dev/iicbus/gt911.c)、[mcp23008.c](../../../../sys/dev/iicbus/gpio/mcp23008.c)、[tca64xx.c](../../../../sys/dev/iicbus/gpio/tca64xx.c)（`nxp,pca9554`）、[ltr303.c](../../../../sys/dev/iicbus/sensor/ltr303.c)、[lis3dh.c](../../../../sys/dev/iicbus/sensor/lis3dh.c)、[retermsens.c](../../../tools/retermsens/retermsens.c)；延伸規格見 [bcm2711-dsi.md](bcm2711-dsi.md) 與 [reterminal-stm32.md](reterminal-stm32.md)（BCM2711 MIPI DSI / `ILI9881C/D` 尚未實作）
 - **狀態**：Phase 0 overlay／感測器工具與 Phase 1/3 I2C 驅動骨架已加入原始碼樹（感測器、背光與觸控預設關閉），**尚無 reTerminal 實機驗證**
 
 ---
@@ -91,8 +91,8 @@ reTerminal 將 CM4 載板上的顯示、背光與觸控子系統透過內部 MIP
 
 在進入 Phase 1–3 實作前，必須於實機或參考設計上確認下列事項：
 
-- [ ] **`STM32G030F6` 韌體 v1.9+ 暫存器映射**：確認 `0x45` 與 `0x56` 兩種位址各自對應的韌體／bootloader 版本、暫存器定義（ID、背光範圍、LCD/觸控 reset 位元、觸控報文格式）是否相容。
-- [ ] **BCM2711 DSI 實作路徑（原生 vs VC4 KMS）**：拍板要撰寫最小原生 `brcm,bcm2711-dsi1` + fbdev 驅動，或導入／對接 VC4 KMS 顯示管線（以及與 `bcm2835_fbd` 的開機交接策略）。
+- [ ] **`STM32G030F6` 韌體 v1.9+ 暫存器映射**：確認 `0x45` 與 `0x56` 兩種位址各自對應的韌體／bootloader 版本、暫存器定義（ID、背光範圍、LCD/觸控 reset 位元、觸控報文格式）是否相容；解鎖條件與安全閘門見 [reterminal-stm32.md](reterminal-stm32.md)。
+- [ ] **BCM2711 DSI 實作路徑（原生 vs VC4 KMS）**：拍板要撰寫最小原生 `brcm,bcm2711-dsi1` + fbdev 驅動，或導入／對接 VC4 KMS 顯示管線（以及與 `bcm2835_fbd` 的開機交接策略）；權衡分析見 [bcm2711-dsi.md](bcm2711-dsi.md)。
 - [ ] **觸控晶片連線方式與中斷腳位（INT）**：確認實機觸控是直連 `i2c1`（`0x5d` 或 `0x14`）還是由 `STM32G030` 代理，並核對 INT / RST 的 BCM2711 GPIO 腳位編號與觸發準位。
 - [ ] **面板實際 IC 變體與方向**：確認實機面板是 `ILI9881C` 還是 `ILI9881D`，以及是否需要預設 90°/270° 旋轉（原生直向 `720×1280` vs 橫向 `1280×720` 使用情境）。
-- [ ] **`reterminal.dtso` 與 `retermsens` 歸屬**：確認這兩者應放在本 repo 的哪個目錄（以及是否需同步納入 `RPI4` / `RPI4-NODEBUG` 或獨立 kernel module）。
+- [x] **`reterminal.dtso` 與 `retermsens` 歸屬**：已納入原始碼樹（[reterminal.dtso](../../reterminal.dtso) 與 [retermsens.c](../../../tools/retermsens/retermsens.c)）；是否進一步編入 `RPI4` / `RPI4-NODEBUG` 核心設定檔或維持獨立模組，待實機驗證後再行決定。

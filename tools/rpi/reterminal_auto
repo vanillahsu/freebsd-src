@@ -1,0 +1,100 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+
+# Auto-backlight and auto-rotation daemon for Seeed reTerminal (CM4).
+#
+# reterminal_auto_enable="NO"				start at boot
+# reterminal_auto_script="/usr/local/bin/reterminal-auto.sh"
+# reterminal_auto_device=""				I2C device path (-d)
+# reterminal_auto_interval="500"			sensor poll interval (ms)
+# reterminal_auto_flags="-b"				extra flags (e.g. --lux-debounce 3)
+#
+# Auto-rotation (-r) requires a desktop session (wlr-randr/xrandr and
+# WAYLAND_DISPLAY/XDG_RUNTIME_DIR or DISPLAY) and should be started inside
+# the user's session instead of this system service.
+#
+# To try it once: service reterminal_auto onestart
+
+# PROVIDE: reterminal_auto
+# REQUIRE: DAEMON
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+case ":${PATH}:" in
+*:/usr/local/bin:*) ;;
+*) PATH="${PATH}:/usr/local/sbin:/usr/local/bin" ;;
+esac
+export PATH
+
+name=reterminal_auto
+rcvar=reterminal_auto_enable
+desc="Auto-backlight daemon for Seeed reTerminal"
+pidfile="/var/run/${name}.pid"
+start_cmd=reterminal_auto_start
+stop_cmd=reterminal_auto_stop
+status_cmd=reterminal_auto_status
+
+reterminal_auto_start()
+{
+	local rc_pid
+
+	rc_pid=$(check_pidfile "$pidfile" "$reterminal_auto_script" /bin/sh)
+	if [ -n "$rc_pid" ]; then
+		echo "${name} already running? (pid=${rc_pid})."
+		return 0
+	fi
+	if [ ! -x "$reterminal_auto_script" ]; then
+		warn "${reterminal_auto_script} is missing or not executable."
+		return 1
+	fi
+	set -- -i "$reterminal_auto_interval"
+	if [ -n "$reterminal_auto_device" ]; then
+		set -- "$@" -d "$reterminal_auto_device"
+	fi
+	# shellcheck disable=SC2086
+	/usr/sbin/daemon -f -T "$name" -p "$pidfile" \
+		"$reterminal_auto_script" "$@" $reterminal_auto_flags || return 1
+	sleep 1
+	rc_pid=$(check_pidfile "$pidfile" "$reterminal_auto_script" /bin/sh)
+	if [ -z "$rc_pid" ]; then
+		warn "${name} exited immediately; check syslog (-t ${name})."
+		rm -f "$pidfile"
+		return 1
+	fi
+}
+
+reterminal_auto_stop()
+{
+	local rc_pid
+
+	rc_pid=$(check_pidfile "$pidfile" "$reterminal_auto_script" /bin/sh)
+	if [ -z "$rc_pid" ]; then
+		echo "${name} not running? (check ${pidfile})."
+		return 0
+	fi
+	kill -TERM "$rc_pid" 2>/dev/null || true
+	wait_for_pids "$rc_pid"
+	rm -f "$pidfile"
+}
+
+reterminal_auto_status()
+{
+	local rc_pid
+
+	rc_pid=$(check_pidfile "$pidfile" "$reterminal_auto_script" /bin/sh)
+	if [ -n "$rc_pid" ]; then
+		echo "${name} is running as pid ${rc_pid}."
+		return 0
+	fi
+	echo "${name} is not running."
+	return 1
+}
+
+load_rc_config $name
+: ${reterminal_auto_enable:=NO}
+: ${reterminal_auto_script:=/usr/local/bin/reterminal-auto.sh}
+: ${reterminal_auto_device:=}
+: ${reterminal_auto_interval:=500}
+: ${reterminal_auto_flags:=-b}
+run_rc_command "$1"

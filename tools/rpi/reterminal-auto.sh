@@ -25,11 +25,14 @@ RETERMSENS=retermsens
 
 MIN_BRIGHT=10
 MAX_BRIGHT=100
+LUX_DEBOUNCE=2
 DEBOUNCE=3
 
 # Runtime state
 CUR_BAND=
 CUR_BRIGHT=
+PENDING_BAND=
+PENDING_BAND_COUNT=0
 CUR_ORIENT=
 PENDING_ORIENT=
 PENDING_COUNT=0
@@ -56,6 +59,7 @@ Options:
       --retermsens <bin>  Path to retermsens binary (default: $RETERMSENS)
       --min-bright <pct>  Minimum backlight percent, 1..100 (default: $MIN_BRIGHT)
       --max-bright <pct>  Maximum backlight percent, 1..100 (default: $MAX_BRIGHT)
+      --lux-debounce <n>  Consecutive samples before changing lux band, >= 1 (default: $LUX_DEBOUNCE)
       --debounce <n>      Consecutive samples before rotating, >= 1 (default: $DEBOUNCE)
       --stdin             Read sensor lines from stdin instead of retermsens
   -n, --dry-run           Print actions without executing backlight/randr commands
@@ -84,7 +88,7 @@ die() {
 }
 
 log() {
-	[ "$VERBOSE" -eq 1 ] && printf '%s: %s\n' "$PROG" "$*" >&2
+	[ "$VERBOSE" -eq 1 ] && printf '%s: %s\n' "$PROG" "$*" >&2 || true
 	return 0
 }
 
@@ -231,11 +235,11 @@ lux_to_band_hyst() {
 apply_backlight() {
 	pct=$1
 	if [ "$DRY_RUN" -eq 1 ]; then
-		printf '[dry-run] backlight %s\n' "$pct"
+		printf '[dry-run] backlight %s\n' "$pct" || true
 	else
 		log "running: backlight $pct"
 		if ! backlight "$pct"; then
-			printf '%s: backlight %s failed\n' "$PROG" "$pct" >&2
+			printf '%s: backlight %s failed\n' "$PROG" "$pct" >&2 || true
 		fi
 	fi
 }
@@ -251,10 +255,29 @@ handle_lux() {
 
 	new_band=$(lux_to_band_hyst "$lux_int" "$CUR_BAND")
 	if [ "$new_band" = "$CUR_BAND" ]; then
+		PENDING_BAND=
+		PENDING_BAND_COUNT=0
 		log "lux=$raw (band=$CUR_BAND unchanged)"
 		return
 	fi
 
+	# Apply the first valid reading immediately; debounce later transitions.
+	if [ -n "$CUR_BAND" ]; then
+		if [ "$new_band" = "$PENDING_BAND" ]; then
+			PENDING_BAND_COUNT=$((PENDING_BAND_COUNT + 1))
+		else
+			PENDING_BAND=$new_band
+			PENDING_BAND_COUNT=1
+		fi
+
+		log "lux=$raw -> band=$new_band (pending $PENDING_BAND_COUNT/$LUX_DEBOUNCE)"
+		if [ "$PENDING_BAND_COUNT" -lt "$LUX_DEBOUNCE" ]; then
+			return
+		fi
+	fi
+
+	PENDING_BAND=
+	PENDING_BAND_COUNT=0
 	CUR_BAND=$new_band
 	target=$(band_to_bright "$new_band")
 	pct=$(clamp_bright "$target")
@@ -282,11 +305,11 @@ apply_rotation() {
 		*) return ;;
 		esac
 		if [ "$DRY_RUN" -eq 1 ]; then
-			printf '[dry-run] wlr-randr --output %s --transform %s\n' "$OUTPUT" "$arg"
+			printf '[dry-run] wlr-randr --output %s --transform %s\n' "$OUTPUT" "$arg" || true
 		else
 			log "running: wlr-randr --output $OUTPUT --transform $arg"
 			if ! wlr-randr --output "$OUTPUT" --transform "$arg"; then
-				printf '%s: wlr-randr failed for %s\n' "$PROG" "$orient" >&2
+				printf '%s: wlr-randr failed for %s\n' "$PROG" "$orient" >&2 || true
 			fi
 		fi
 		;;
@@ -299,11 +322,11 @@ apply_rotation() {
 		*) return ;;
 		esac
 		if [ "$DRY_RUN" -eq 1 ]; then
-			printf '[dry-run] xrandr --output %s --rotate %s\n' "$OUTPUT" "$arg"
+			printf '[dry-run] xrandr --output %s --rotate %s\n' "$OUTPUT" "$arg" || true
 		else
 			log "running: xrandr --output $OUTPUT --rotate $arg"
 			if ! xrandr --output "$OUTPUT" --rotate "$arg"; then
-				printf '%s: xrandr failed for %s\n' "$PROG" "$orient" >&2
+				printf '%s: xrandr failed for %s\n' "$PROG" "$orient" >&2 || true
 			fi
 		fi
 		;;
@@ -441,6 +464,15 @@ while [ "$#" -gt 0 ]; do
 		MAX_BRIGHT=${1#*=}
 		shift
 		;;
+	--lux-debounce)
+		require_arg "$@"
+		LUX_DEBOUNCE=$2
+		shift 2
+		;;
+	--lux-debounce=*)
+		LUX_DEBOUNCE=${1#*=}
+		shift
+		;;
 	--debounce)
 		require_arg "$@"
 		DEBOUNCE=$2
@@ -494,6 +526,8 @@ is_uint "$MAX_BRIGHT" && [ "$MAX_BRIGHT" -ge 1 ] && [ "$MAX_BRIGHT" -le 100 ] ||
 	die "invalid max-bright '$MAX_BRIGHT' (must be 1..100)"
 [ "$MIN_BRIGHT" -le "$MAX_BRIGHT" ] ||
 	die "min-bright ($MIN_BRIGHT) must be <= max-bright ($MAX_BRIGHT)"
+is_uint "$LUX_DEBOUNCE" && [ "$LUX_DEBOUNCE" -ge 1 ] ||
+	die "invalid lux-debounce '$LUX_DEBOUNCE' (must be integer >= 1)"
 is_uint "$DEBOUNCE" && [ "$DEBOUNCE" -ge 1 ] ||
 	die "invalid debounce '$DEBOUNCE' (must be integer >= 1)"
 

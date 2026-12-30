@@ -103,7 +103,15 @@ sh reterminal-check.sh /path/to/retermsens
 ## 7. 輔助腳本
 
 - **[reterminal-io.sh](../reterminal-io.sh)**：包裝 `gpioctl(8)` 控制擴充器（`mcp23008` / `pca9554`）的按鍵、LED 與蜂鳴器，支援 `-n` / `--dry-run`。**預設腳位編號（`PIN_KEY_*`、`PIN_LED_*`、`PIN_BUZZER`）只是佔位值**，寫入輸出前請先對照實機線路圖／硬體批次核對並用環境變數覆寫。
-- **[reterminal-auto.sh](../reterminal-auto.sh)**：讀取 `retermsens --watch --quiet`，支援自動背光（`-b`，呼叫 `backlight(8)`）與自動旋轉（`-r`，呼叫 `wlr-randr`/`xrandr`），並提供 `-n` / `--dry-run`。**注意**：`reterm_stm32` 目前尚未驗證暫存器表，不會寫入背光硬體，因此自動背光目前不會有實際效果。
+- **[reterminal-auto.sh](../reterminal-auto.sh)**：讀取 `retermsens --watch --quiet`，支援自動背光（`-b`，呼叫 `backlight(8)`）與自動旋轉（`-r`，呼叫 `wlr-randr`/`xrandr`），並提供 `-n` / `--dry-run`。可用 `--lux-debounce <n>`（預設 `2`，需 `>= 1`）設定切換亮度區間前須連續符合的取樣次數，避免環境光臨界值抖動造成背光閃爍（首次有效讀值立即套用，後續切換才套用 debounce）。**注意**：在 `reterm_stm32.c` 的 `RETERM_STM32_HW_VERIFIED=0` 期間，驅動不會寫入背光硬體暫存器，因此 `reterminal-auto` 的自動背光目前不會有實際效果。
+- **[reterminal_auto](../reterminal_auto)**：FreeBSD `rc.d` 服務範本（配合 `reterminal-auto.sh` 背景常駐執行）。安裝至 `/usr/local/etc/rc.d/reterminal_auto` 後，可在 `/etc/rc.conf` 設定：
+  - `reterminal_auto_enable="YES"`（預設 `"NO"`）
+  - `reterminal_auto_script="/usr/local/bin/reterminal-auto.sh"`
+  - `reterminal_auto_device=""`（選填，對應 `-d` I2C 裝置路徑）
+  - `reterminal_auto_interval="500"`（取樣間隔 ms，對應 `-i`）
+  - `reterminal_auto_flags="-b"`（額外參數，例如 `"--lux-debounce 3"`）
+  - **注意**：自動旋轉（`-r`）需要 `wlr-randr`／`xrandr` 以及桌面工作階段環境變數（`WAYLAND_DISPLAY`、`XDG_RUNTIME_DIR` 或 `DISPLAY`），系統服務沒有這些環境變數，因此 `-r` 應在使用者的桌面工作階段內執行，不要加進 `reterminal_auto_flags`。
+  - 單次試跑：`service reterminal_auto onestart`（另支援 `stop` / `status`）。服務啟動時會將 `/usr/local/sbin:/usr/local/bin` 加入 `PATH` 並透過 `daemon -T reterminal_auto` 將錯誤訊息送到 syslog；若子程序啟動後立刻結束，會顯示警告並回傳非 0。同樣提醒：當 `RETERM_STM32_HW_VERIFIED=0` 時，自動背光不會對硬體產生實際效果。
   - 若 `0x5d` 與 `0x14` 皆無回應：代表觸控可能經由 STM32 MCU 橋接，**不要**啟用 `gt911` 直連節點。
 - [ ] **核對 GPIO 擴充器型號與接腳（`mcp23008` vs `pca9554`）**：
   - 確認 `0x20` 是 `microchip,mcp23008` 或新版 `nxp,pca9554`（後者需修改 `reterminal.dtso` 並改載入 `tca64xx`）。
