@@ -61,7 +61,7 @@ bcm2835_firmware
 目前 `HEVC_IOC_SUBMIT` 與 `HEVC_IOC_WAIT` 只做參數與緩衝區驗證並回傳 `req->error = EOPNOTSUPP`；中斷處理器尚未註冊（`bus_setup_intr` 受 guard 封鎖）。
 
 - [ ] **`ARG_IC_ICTRL` W1C 與獨立清除語意**：確認 `intc`（`0x1000840000`）的 `ARG_IC_ICTRL`（`0x0000`）中 `ACTIVE1_INT_SET`（bit 0）與 `ACTIVE2_INT_SET`（bit 4）究竟是 Write-1-to-Clear（W1C）還是需要寫入獨立 clear 暫存器；確認未驗證的 `ACTIVE2_EDGE_SET`（bit 5）、`ACTIVE2_EN_SET`（bit 6）位元位置，且 ACK 時僅寫回 `ictrl & ARG_IC_ICTRL_ALL_INT_MASK`，絕不回寫 `EDGE`/`EN`/保留位元。
-- [ ] **`MTX_SPIN` / threaded interrupt 鎖定**：目前 `rpi_hevc_intr()` 仍是 fast filter 骨架，但 `sc->mtx` 為 `MTX_DEF`，不可在 fast filter 中取得（且 `wakeup()` 也需注意同步安全性）。解除 guard 前必須改用專用的 `MTX_SPIN` 保護完成狀態，或改為 threaded `ithread` 處理中斷與 `wakeup(&sc->last_completed_seq)`，並在 debug kernel（`WITNESS`）下驗證無鎖定違規。
+- [ ] **threaded interrupt 鎖定**：`rpi_hevc_intr()` 已改為 threaded handler（`NULL` filter，`INTR_TYPE_MISC | INTR_MPSAFE`），可以安全取得 `sc->mtx`（`MTX_DEF`）並呼叫 `wakeup(&sc->last_completed_seq)`；解除 guard 前仍待在實機以 `WITNESS` 核心確認無鎖定違規。
 - [ ] **Clock gating 與暫存器偏移**：確認透過 `BCM2835_FIRMWARE_CLOCK_ID_HEVC`（ID 11）啟用後的實測頻率（`dev.rpi_hevc.0.clock_hz`）與軟重置（`rpi_hevc_hw_reset()`）後時脈是否穩定，並核對 `rpi_hevc_reg.h` 中所有 `[UNVERIFIED]` 項目（`RPI_PURBASE`、`RPI_HEVC_STATUS_PU_EXHAUSTED`、`RPI_HEVC_STATUS_COEFF_EXHAUSTED`）以及尚未定義的 Phase 1/2 暫存器偏移（如 `RPI_SLICEC`、`RPI_BFNUM`、`RPI_BFCONTROL`、`RPI_BFSTATUS`、`RPI_CFGB`、`RPI_PURST`、`RPI_COEFFRSTRIDE`、`RPI_BE_*`）。
 
 ### 2.3 `RPI_PISP_HW_SUBMIT_VERIFIED`（[rpi_pisp.c](../../../../sys/arm64/broadcom/bcm2712/rpi_pisp.c)）
@@ -70,7 +70,7 @@ bcm2835_firmware
 
 - [ ] **`pispbe` 暫存器基底與 IRQ 對應**：在目標 Pi 5（C0/D0 stepping）上核對 DTB 中的 `pisp_be@880000` MMIO 範圍（`0x1000880000`、`0x4000`）、`GIC_SPI 72`（level high）中斷號，以及 firmware clock ID 7（`BCM2835_FIRMWARE_CLOCK_ID_ISP`）的啟用與量測頻率（`dev.rpi_pisp.0.clock_hz`）。
 - [ ] **DMA descriptor ring 格式**：確認 PiSP-BE 的 job/config/tiles 緩衝區格式、對齊要求、descriptor ring 暫存器偏移與提交觸發序列，以及與 `rpi_hevc` 共用 `iommu2` 4 GiB aperture 時的 IOVA 配置策略。
-- [ ] **W1C 清除語意與中斷同步**：確認 IRQ status / ACK 暫存器偏移與 W1C / clear 語意，無 pending bit 時回傳 `FILTER_STRAY`，清除時僅寫回 masked pending bits；並比照 `rpi_hevc` 修正 `sc->mtx`（`MTX_DEF`）與 fast filter 的鎖定問題，改用專用 `MTX_SPIN` 或 threaded interrupt handler 後才可解除 guard。
+- [ ] **W1C 清除語意與中斷同步**：確認 IRQ status / ACK 暫存器偏移與 W1C / clear 語意，清除時僅寫回 masked pending bits；`rpi_pisp_intr()` 已改為 threaded handler（`NULL` filter，`INTR_TYPE_MISC | INTR_MPSAFE`），可以安全取得 `sc->mtx`（`MTX_DEF`）；解除 guard 前仍待在實機以 `WITNESS` 核心確認。
 
 ---
 

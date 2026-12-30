@@ -775,7 +775,7 @@ rpi_hevc_clk_enable(device_t dev, uint32_t *measured_hz)
 }
 
 #if RPI_HEVC_HW_SUBMIT_VERIFIED
-static int
+static void
 rpi_hevc_intr(void *arg)
 {
 	struct rpi_hevc_softc *sc;
@@ -785,10 +785,10 @@ rpi_hevc_intr(void *arg)
 	atomic_add_64(&sc->irq_count, 1);
 
 	if (sc->intc_res == NULL)
-		return (FILTER_STRAY);
+		return;
 	ictrl = bus_read_4(sc->intc_res, RPI_HEVC_INTC_ICTRL);
 	if ((ictrl & ARG_IC_ICTRL_ALL_INT_MASK) == 0)
-		return (FILTER_STRAY);
+		return;
 	/*
 	 * Acknowledge only the pending interrupt status bits (never write back
 	 * unrelated EDGE/EN/reserved bits).  Confirm exact W1C vs. clear-bit
@@ -798,18 +798,13 @@ rpi_hevc_intr(void *arg)
 	bus_write_4(sc->intc_res, RPI_HEVC_INTC_ICTRL,
 	    ictrl & ARG_IC_ICTRL_ALL_INT_MASK);
 	if ((ictrl & RPI_HEVC_INTC_PHASE2_INT) != 0) {
-		/*
-		 * Note: sc->mtx is MTX_DEF and cannot be acquired in a fast
-		 * interrupt filter.  Switch completion state protection to a
-		 * dedicated MTX_SPIN or move handling to a threaded ithread
-		 * before enabling RPI_HEVC_HW_SUBMIT_VERIFIED.
-		 */
+		mtx_lock(&sc->mtx);
 		sc->hw_busy = false;
 		sc->last_completed_seq = sc->next_job_seq;
 		atomic_add_64(&sc->jobs_completed, 1);
 		wakeup(&sc->last_completed_seq);
+		mtx_unlock(&sc->mtx);
 	}
-	return (FILTER_HANDLED);
 }
 #endif
 
@@ -912,7 +907,7 @@ rpi_hevc_attach(device_t dev)
 
 #if RPI_HEVC_HW_SUBMIT_VERIFIED
 	error = bus_setup_intr(dev, sc->irq_res, INTR_TYPE_MISC | INTR_MPSAFE,
-	    rpi_hevc_intr, NULL, sc, &sc->intrhand);
+	    NULL, rpi_hevc_intr, sc, &sc->intrhand);
 	if (error != 0) {
 		device_printf(dev, "cannot setup interrupt: %d\n", error);
 		sc->state = "irq_setup_failed";

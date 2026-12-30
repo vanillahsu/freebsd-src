@@ -281,6 +281,31 @@ _Static_assert(sizeof(struct v3d_drm_submit_csd) == 88,
 _Static_assert(sizeof(struct v3d_drm_submit_cpu) == 24,
     "v3d_drm_submit_cpu must be 24 bytes");
 
+#define	V3D_DRM_MAX_PERF_COUNTERS	32
+
+struct v3d_drm_perfmon_create {
+	uint32_t	id;		/* Returned */
+	uint32_t	ncounters;
+	uint8_t		counters[V3D_DRM_MAX_PERF_COUNTERS];
+};
+
+struct v3d_drm_perfmon_destroy {
+	uint32_t	id;
+};
+
+struct v3d_drm_perfmon_get_values {
+	uint32_t	id;
+	uint32_t	pad;		/* 0 */
+	uint64_t	values_ptr;	/* Array of ncounters uint64_t values */
+};
+
+_Static_assert(sizeof(struct v3d_drm_perfmon_create) == 40,
+    "v3d_drm_perfmon_create must be 40 bytes");
+_Static_assert(sizeof(struct v3d_drm_perfmon_destroy) == 4,
+    "v3d_drm_perfmon_destroy must be 4 bytes");
+_Static_assert(sizeof(struct v3d_drm_perfmon_get_values) == 16,
+    "v3d_drm_perfmon_get_values must be 16 bytes");
+
 /* Waits until no job uses the buffer. */
 struct v3d_drm_wait_bo {
 	uint32_t	handle;
@@ -364,6 +389,12 @@ struct v3d_drm_get_bo_offset {
 #define	V3D_DRM_GET_BO_OFFSET	_IOWR('d', 0x45, struct v3d_drm_get_bo_offset)
 #define	V3D_DRM_SUBMIT_TFU	_IOW('d', 0x46, struct v3d_drm_submit_tfu)
 #define	V3D_DRM_SUBMIT_CSD	_IOW('d', 0x47, struct v3d_drm_submit_csd)
+#define	V3D_DRM_PERFMON_CREATE						\
+	_IOWR('d', 0x48, struct v3d_drm_perfmon_create)
+#define	V3D_DRM_PERFMON_DESTROY						\
+	_IOWR('d', 0x49, struct v3d_drm_perfmon_destroy)
+#define	V3D_DRM_PERFMON_GET_VALUES					\
+	_IOWR('d', 0x4a, struct v3d_drm_perfmon_get_values)
 #define	V3D_DRM_SUBMIT_CPU	_IOW('d', 0x4b, struct v3d_drm_submit_cpu)
 
 #endif /* !_BCM2712_V3D_DRM_H_ */

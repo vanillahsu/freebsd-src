@@ -779,7 +779,7 @@ rpi_pisp_clk_enable(device_t dev, uint32_t *measured_hz)
 }
 
 #if RPI_PISP_HW_SUBMIT_VERIFIED
-static int
+static void
 rpi_pisp_intr(void *arg)
 {
 	struct rpi_pisp_softc *sc;
@@ -788,17 +788,15 @@ rpi_pisp_intr(void *arg)
 	atomic_add_64(&sc->irq_count, 1);
 
 	if (sc->mmio_res == NULL)
-		return (FILTER_STRAY);
+		return;
 	/*
 	 * Placeholder: before enabling RPI_PISP_HW_SUBMIT_VERIFIED:
 	 *  - Verify IRQ status/ACK register offsets and W1C/clear semantics;
-	 *    return FILTER_STRAY when no pending bit is set, and write back
-	 *    only the masked pending status bits when acknowledging.
-	 *  - Synchronize completion updates/wakeup with a dedicated MTX_SPIN
-	 *    or move handling into a threaded interrupt handler (sc->mtx is
-	 *    MTX_DEF and cannot be acquired in a fast filter).
+	 *    return early when no pending bit is set, and write back only the
+	 *    masked pending status bits when acknowledging.
+	 *  - Acquire sc->mtx (safe in this threaded interrupt handler) before
+	 *    updating completion state and calling wakeup(&sc->last_completed_seq).
 	 */
-	return (FILTER_STRAY);
 }
 #endif
 
@@ -892,7 +890,7 @@ rpi_pisp_attach(device_t dev)
 
 #if RPI_PISP_HW_SUBMIT_VERIFIED
 	error = bus_setup_intr(dev, sc->irq_res, INTR_TYPE_MISC | INTR_MPSAFE,
-	    rpi_pisp_intr, NULL, sc, &sc->intrhand);
+	    NULL, rpi_pisp_intr, sc, &sc->intrhand);
 	if (error != 0) {
 		device_printf(dev, "cannot setup interrupt: %d\n", error);
 		sc->state = "irq_setup_failed";
