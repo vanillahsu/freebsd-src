@@ -2,7 +2,7 @@
 
 - **目標硬體**：Raspberry Pi 5（BCM2712 + RP1 南橋）內部 Cortex-M3 韌體通訊通道
 - **相依消費端**：[rp1_pio.c](../../../../sys/arm64/broadcom/bcm2712/rp1_pio.c)（`raspberrypi,rp1-pio`，規格見 [rp1-pio.md](./rp1-pio.md)）
-- **狀態**：設計規格（原始碼樹內尚無 `rp1_mbox` / `rp1_firmware` 驅動；`rp1_pio.c` 目前以 `RP1_PIO_HW_VERIFIED = 0` 與 `hw.rp1_pio.enable = 0` 安全骨架存在）
+- **狀態**：Phase 1 安全骨架已入樹（預設關閉，`hw.rp1_mbox.enable=0`、`hw.rp1_firmware.enable=0`），尚不能通訊；`rp1_pio.c` 目前以 `RP1_PIO_HW_VERIFIED = 0` 與 `hw.rp1_pio.enable = 0` 安全骨架存在
 
 ---
 
@@ -19,7 +19,7 @@
 
 RP1 PIO 的指令記憶體（instruction RAM）與狀態機（SM）暫存器由 RP1 內部 Cortex-M3 韌體集中管理與序列化，因此必須建立專用的 `rp1_mbox`（低階 doorbell/register/IRQ 傳輸）與 `rp1_firmware`（高階 `rp1_fw_call()` RPC 介面）層。
 
-`rp1_mbox` / `rp1_firmware` 落地後，[rp1_pio.c](../../../../sys/arm64/broadcom/bcm2712/rp1_pio.c) 的 `MODULE_DEPEND` 應改為依賴 `rp1_firmware`，並移除對 `bcm2835_firmware` 的暫時依賴。
+`rp1_mbox` / `rp1_firmware` 落地後，[rp1_pio.c](../../../../sys/arm64/broadcom/bcm2712/rp1_pio.c) 的 `MODULE_DEPEND` 應改為依賴 `rp1_firmware`，並移除對 `bcm2835_firmware` 的暫時依賴（**尚未切換**）。
 
 ---
 
@@ -54,7 +54,7 @@ RP1 PIO 的指令記憶體（instruction RAM）與狀態機（SM）暫存器由 
 3. `RP1_ORDER_GPIO`（`raspberrypi,rp1-gpio`）
 4. `RP1_ORDER_OTHER`
 
-`rp1_mbox` / `rp1_firmware` 必須先於 `rp1_pio` 完成 attach。因 `mailbox@8000` 位於 RP1 `simplebus` 底下，可在 `rp1.c` 的 `RP1_ORDER_OTHER` 之前加入 `RP1_ORDER_MBOX`；但 `rp1_firmware` 位於裝置樹**根目錄**（不在 RP1 底下），在 `rp1.c` 加 `RP1_ORDER_FIRMWARE` 沒有作用。`rp1_firmware` 必須透過根層的 `newbus` 延後探測／`OF_xref` 查詢（等待 PCIe → RP1 → `rp1_mbox` 與共用 SRAM `shmem@ff00` 都完成 attach 後再建立 RPC 通道），`rp1_pio` 則在確認 `rp1_firmware` 已就緒後才啟用 `rp1_fw_call()`。
+`rp1_mbox` / `rp1_firmware` 必須先於 `rp1_pio` 完成 attach。因 `mailbox@8000` 位於 RP1 `simplebus` 底下，可在 `rp1.c` 的 `RP1_ORDER_OTHER` 之前加入 `RP1_ORDER_MBOX`；但 `rp1_firmware` 位於裝置樹**根目錄**（不在 RP1 底下），且帶有 `"simple-mfd"`，必須透過 `/boot/loader.conf` 預載（`rp1_mbox_load="YES"`、`rp1_firmware_load="YES"`）並使用 `EARLY_DRIVER_MODULE(..., BUS_PASS_BUS + BUS_PASS_ORDER_LATE)` 才能先於 `simple_mfd` 掛上（開機後 `kldload` 無法掛上）。卸載 `rp1_firmware` 後若再載入 `rp1_mbox`，`simple_mfd` 會佔走這個節點，須重新開機才能再掛上 `rp1_firmware`。另外，`rp1_firmware` 會比 `rp1_mbox` 更早 attach，**日後的通訊初始化不可放在 `attach`**，必須等待 PCIe → RP1 → `rp1_mbox` 與共用 SRAM `shmem@ff00` 就緒後再建立 RPC 通道。
 
 ---
 

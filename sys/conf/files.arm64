@@ -659,6 +659,8 @@ arm64/broadcom/bcm2712/rp1_pwm.c		optional soc_brcm_bcm2712 fdt pci pwm
 arm64/broadcom/bcm2712/rp1_uart.c		optional soc_brcm_bcm2712 fdt pci uart pl011
 arm64/broadcom/bcm2712/rpi_fan.c		optional soc_brcm_bcm2712 fdt pci pwm
 arm64/broadcom/bcm2712/bcm2712_iommu.c		optional bcm2712_iommu soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/rp1_firmware.c		optional rp1_firmware soc_brcm_bcm2712 fdt
+arm64/broadcom/bcm2712/rp1_mbox.c		optional rp1_mbox soc_brcm_bcm2712 fdt
 arm64/broadcom/bcm2712/rp1_pio.c		optional rp1_pio soc_brcm_bcm2712 fdt
 arm64/broadcom/bcm2712/rpi_hevc.c		optional rpi_hevc soc_brcm_bcm2712 fdt
 arm64/broadcom/bcm2712/rpi_pisp.c		optional rpi_pisp soc_brcm_bcm2712 fdt

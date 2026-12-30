@@ -424,6 +424,8 @@ SUBDIR=	\
 	unionfs \
 	${_usb} \
 	${_bcm2712_iommu} \
+	${_rp1_firmware} \
+	${_rp1_mbox} \
 	${_rp1_pio} \
 	${_rpi_hevc} \
 	${_rpi_pisp} \
@@ -715,6 +717,8 @@ _hailo=		hailo
 .if !empty(OPT_FDT)
 _bcm2712_iommu=	bcm2712_iommu
 _cywfm=		cywfm
+_rp1_firmware=	rp1_firmware
+_rp1_mbox=	rp1_mbox
 _rp1_pio=	rp1_pio
 _rpi_hevc=	rpi_hevc
 _rpi_pisp=	rpi_pisp
