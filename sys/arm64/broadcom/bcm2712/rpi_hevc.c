@@ -584,10 +584,10 @@ rpi_hevc_ioc_submit(struct rpi_hevc_client *client, struct hevc_submit *req)
 #if !RPI_HEVC_HW_SUBMIT_VERIFIED
 	/*
 	 * Full Phase 1/2 CABAC/DPB register offsets are not yet verified on
-	 * real Pi 5 silicon.  Return 0 with req->error = EOPNOTSUPP so ioctl
-	 * copies job_seq and error back to userland.
+	 * real Pi 5 silicon.  Do not advance last_completed_seq so
+	 * HEVC_IOC_WAIT reports EOPNOTSUPP instead of HEVC_JOB_STATUS_DONE,
+	 * and return 0 so ioctl copies job_seq and error back to userland.
 	 */
-	sc->last_completed_seq = req->job_seq;
 	req->error = EOPNOTSUPP;
 	mtx_unlock(&sc->mtx);
 	return (0);
@@ -615,22 +615,9 @@ static int
 rpi_hevc_ioc_wait(struct rpi_hevc_softc *sc, struct hevc_wait *req)
 {
 	struct timespec start;
-	uint64_t reset_gen;
-	uint32_t timeout_ms;
-	int error, ticks;
 
 	if (req->job_seq == 0)
 		return (EINVAL);
-
-	timeout_ms = req->timeout_ms;
-	if (timeout_ms == 0)
-		timeout_ms = HEVC_DEFAULT_TIMEOUT_MS;
-	if (timeout_ms > RPI_HEVC_MAX_TIMEOUT_MS)
-		timeout_ms = RPI_HEVC_MAX_TIMEOUT_MS;
-
-	ticks = (int)(((uint64_t)timeout_ms * hz + 999) / 1000);
-	if (ticks < 1)
-		ticks = 1;
 
 	getnanouptime(&start);
 	req->status = 0;
@@ -641,34 +628,61 @@ rpi_hevc_ioc_wait(struct rpi_hevc_softc *sc, struct hevc_wait *req)
 		mtx_unlock(&sc->mtx);
 		return (EINVAL);
 	}
-	reset_gen = sc->reset_gen;
-	while (req->job_seq > sc->last_completed_seq && !sc->dying) {
-		error = mtx_sleep(&sc->last_completed_seq, &sc->mtx, PCATCH,
-		    "hevcwait", ticks);
-		if (sc->reset_gen != reset_gen) {
-			req->status |= HEVC_JOB_STATUS_RESET;
-			req->error = ECANCELED;
-			break;
-		}
-		if (error == EWOULDBLOCK) {
-			atomic_add_64(&sc->timeouts, 1);
-			req->status |= HEVC_JOB_STATUS_TIMEOUT;
-			req->error = ETIMEDOUT;
-			break;
-		}
-		if (error != 0) {
-			req->error = error;
-			mtx_unlock(&sc->mtx);
-			req->elapsed_ns = rpi_hevc_elapsed_ns(&start);
-			return (error);
-		}
-	}
-	if (sc->dying && req->error == 0) {
-		req->error = ENXIO;
-	} else if (req->error == 0 && req->job_seq <= sc->last_completed_seq) {
-		req->status |= HEVC_JOB_STATUS_DONE;
-	}
+#if !RPI_HEVC_HW_SUBMIT_VERIFIED
+	/*
+	 * While hardware submit is disabled, every issued job_seq is rejected
+	 * with EOPNOTSUPP (never HEVC_JOB_STATUS_DONE).
+	 */
+	req->error = EOPNOTSUPP;
 	mtx_unlock(&sc->mtx);
+	req->elapsed_ns = rpi_hevc_elapsed_ns(&start);
+	return (0);
+#else
+	{
+		uint64_t reset_gen;
+		uint32_t timeout_ms;
+		int error, ticks;
+
+		timeout_ms = req->timeout_ms;
+		if (timeout_ms == 0)
+			timeout_ms = HEVC_DEFAULT_TIMEOUT_MS;
+		if (timeout_ms > RPI_HEVC_MAX_TIMEOUT_MS)
+			timeout_ms = RPI_HEVC_MAX_TIMEOUT_MS;
+
+		ticks = (int)(((uint64_t)timeout_ms * hz + 999) / 1000);
+		if (ticks < 1)
+			ticks = 1;
+
+		reset_gen = sc->reset_gen;
+		while (req->job_seq > sc->last_completed_seq && !sc->dying) {
+			error = mtx_sleep(&sc->last_completed_seq, &sc->mtx,
+			    PCATCH, "hevcwait", ticks);
+			if (sc->reset_gen != reset_gen) {
+				req->status |= HEVC_JOB_STATUS_RESET;
+				req->error = ECANCELED;
+				break;
+			}
+			if (error == EWOULDBLOCK) {
+				atomic_add_64(&sc->timeouts, 1);
+				req->status |= HEVC_JOB_STATUS_TIMEOUT;
+				req->error = ETIMEDOUT;
+				break;
+			}
+			if (error != 0) {
+				req->error = error;
+				mtx_unlock(&sc->mtx);
+				req->elapsed_ns = rpi_hevc_elapsed_ns(&start);
+				return (error);
+			}
+		}
+		if (sc->dying && req->error == 0) {
+			req->error = ENXIO;
+		} else if (req->error == 0 &&
+		    req->job_seq <= sc->last_completed_seq) {
+			req->status |= HEVC_JOB_STATUS_DONE;
+		}
+		mtx_unlock(&sc->mtx);
+	}
 
 	req->elapsed_ns = rpi_hevc_elapsed_ns(&start);
 	/*
@@ -679,6 +693,7 @@ rpi_hevc_ioc_wait(struct rpi_hevc_softc *sc, struct hevc_wait *req)
 	    HEVC_JOB_STATUS_RESET)) != 0)
 		return (0);
 	return (req->error);
+#endif
 }
 
 static int
