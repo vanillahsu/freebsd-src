@@ -7,7 +7,7 @@
 | 文件 | 涵蓋範圍 | 狀態 | 備註 |
 |---|---|---|---|
 | [graphics-vc6-v3d-iommu.md](graphics-vc6-v3d-iommu.md) | BCM2712 IOMMU、V3D 7.1 3D 加速、VC6 / HVS / HDMI KMS 顯示管線與 `bcm2712_hdmi_audio` 協作 | Draft（待審閱與拍板 ABI） | 工程量最大，前置基線 `v3d` 自我測試已於實機通過 |
-| [v3dv-vulkan.md](v3dv-vulkan.md) | 在 `v3d(4)` 上 bring up Mesa `v3dv`（Vulkan）：`SUBMIT_TFU` / `SUBMIT_CSD` / `SUBMIT_CPU`、`multi_sync`、cache flush 與 syncobj 缺口及 Phase 1–4 計畫 | `desktop-12`（`5388ddd067d`）實機驗證通過（compute／查詢子集） | CSD、multisync、TFU、mipmap、CPU timestamp query 與 indirect CSD 已於 Pi 5 實機通過；perf query 仍回傳 `EOPNOTSUPP`（見 [v3d-perfmon.md](v3d-perfmon.md)）；Vulkan graphics／WSI 待實機驗證 |
+| [v3dv-vulkan.md](v3dv-vulkan.md) | 在 `v3d(4)` 上 bring up Mesa `v3dv`（Vulkan）：`SUBMIT_TFU` / `SUBMIT_CSD` / `SUBMIT_CPU`、`multi_sync`、cache flush 與 syncobj 缺口及 Phase 1–4 計畫 | `desktop-12`（`5388ddd067d`）實機驗證通過（compute／查詢、render pass 清除、WSI） | CSD、multisync、TFU、mipmap、CPU timestamp query 與 indirect CSD 已於 Pi 5 實機通過；perf query 仍回傳 `EOPNOTSUPP`（見 [v3d-perfmon.md](v3d-perfmon.md)）；render pass 清除與 Wayland WSI 同日通過（螢幕顏色尚未目視確認）；圖形著色器與三角形、長時間執行待驗證 |
 | [v3d-perfmon.md](v3d-perfmon.md) | `v3d(4)` DRM 效能計數器（`PERFMON_CREATE`/`DESTROY`/`GET_VALUES`）、job `perfmon_id` 綁定與 CPU queue 效能查詢介面 | 規劃中（尚未實作） | `V3D_DRM_PARAM_PERFMON` 回傳 `0`，CPU perf query 回傳 `EOPNOTSUPP`；UAPI 結構已對齊 Mesa 26.3.3 |
 | [rpi-kms-next.md](rpi-kms-next.md) | `rpi_kms` 後續演進：硬體游標（cursor plane）、modeset／hotplug 與 atomic 路線圖 | Draft（工程規劃） | 盤點目前最小化 DRM KMS（固定開機模式、60 Hz 軟體 timer、無 cursor plane／hotplug）之能力與限制 |
 | [rp1-i2s.md](rp1-i2s.md) | RP1 `snps,designware-i2s` 與 FreeBSD `sound(4)` 整合、時脈樹、DMA/polling 路徑、pinmux 與 DT overlay | 播放已實作，QEMU 驗證，待實機 | 風險低、獨立性高，可與主線驗證並行推進 |
