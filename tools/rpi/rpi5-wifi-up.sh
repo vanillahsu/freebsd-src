@@ -7,6 +7,9 @@ sysctl net.route.algo.inet6.algo=radix6 > /dev/null
 kldstat -q -n cywfm.ko || kldload cywfm || exit 1
 ifconfig wlan0 > /dev/null 2>&1 ||
     ifconfig wlan0 create wlandev cywfm0 country TW || exit 1
+# A scan sometimes misses our access point.  net80211 answers the next ones
+# from the same results for 60 seconds, 10 is the smallest value it takes.
+ifconfig wlan0 scanvalid 10
 pgrep -x wpa_supplicant > /dev/null || wpa_supplicant -B -i wlan0 -c $conf
 n=0
 until ifconfig wlan0 | grep -q 'status: associated'; do
