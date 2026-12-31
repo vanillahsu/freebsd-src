@@ -654,7 +654,7 @@ cywfmAssocNewState(struct ieee80211vap *vap, int nstate)
 	uint8_t bssid[IEEE80211_ADDR_LEN];
 	bool leave, join, rejoin;
 	u_int leftAt;
-	int error;
+	int error = 0;
 
 	join = nstate == IEEE80211_S_AUTH;
 	cywfmJoinWaiting = false;
@@ -703,13 +703,16 @@ cywfmAssocNewState(struct ieee80211vap *vap, int nstate)
 		error = cywfmAssocSend(sc, &req);
 		explicit_bzero(&req, sizeof(req));
 		atomic_store_rel_int(&cywfmJoinRefused, error != 0);
-		/* The result may have come already. */
-		if (atomic_load_acq_int(&cywfmJoinEnd) == CYWFM_JOIN_OPEN)
-			taskqueue_enqueue_timeout(taskqueue_thread,
-			    &cywfmJoinTimeout,
-			    error != 0 ? 0 : CYWFM_JOIN_TIMEOUT_TICKS);
 	}
 	IEEE80211_LOCK(ic);
+	/*
+	 * The result may have come already, or a timeout of the firmware: then
+	 * cywfmAssocWait() has armed the shorter time.
+	 */
+	if (join && atomic_load_acq_int(&cywfmJoinEnd) == CYWFM_JOIN_OPEN &&
+	    (error != 0 || !cywfmJoinWaiting))
+		taskqueue_enqueue_timeout(taskqueue_thread, &cywfmJoinTimeout,
+		    error != 0 ? 0 : CYWFM_JOIN_TIMEOUT_TICKS);
 }
 
 /*
