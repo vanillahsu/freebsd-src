@@ -4,6 +4,6 @@
 
 KMOD=	rpi_kms
 SRCS=	rpi_kms.c
-SRCS+=	bus_if.h device_if.h
+SRCS+=	bus_if.h device_if.h ofw_bus_if.h
 
 .include <bsd.kmod.mk>

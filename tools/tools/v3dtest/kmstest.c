@@ -297,6 +297,81 @@ cap(int fd, uint64_t n)
 	return (req(fd, V3D_DRM_GET_CAP, &arg) == 0 ? arg.value : UINT64_MAX);
 }
 
+/* What is known about the display, which may be nothing */
+static void
+test_edid(int fd)
+{
+	struct kms_connector_set_property set;
+	struct kms_obj_get_properties props;
+	struct kms_get_property prop;
+	struct kms_connector conn;
+	struct kms_get_blob blob;
+	uint8_t edid[1024], sum;
+	uint64_t values[2];
+	uint32_t i, ids[2], len;
+	int error;
+
+	memset(&props, 0, sizeof(props));
+	props.obj_id = connector;
+	props.obj_type = KMS_OBJECT_CONNECTOR;
+	props.count_props = 2;
+	props.props_ptr = (uintptr_t)ids;
+	props.prop_values_ptr = (uintptr_t)values;
+	error = req(fd, KMS_OBJ_GETPROPERTIES, &props);
+	memset(&prop, 0, sizeof(prop));
+	if (error == 0 && props.count_props == 2) {
+		prop.prop_id = ids[1];
+		error = req(fd, KMS_GETPROPERTY, &prop);
+	}
+	check(error == 0 && strcmp(prop.name, "EDID") == 0 &&
+	    prop.flags == (KMS_PROP_BLOB | KMS_PROP_IMMUTABLE),
+	    "property %s", prop.name);
+	if (error != 0)
+		return;
+	set.connector_id = connector;
+	set.prop_id = ids[1];
+	set.value = 0;
+	check(req(fd, KMS_SETPROPERTY, &set) == EINVAL, "it cannot be set");
+	memset(&conn, 0, sizeof(conn));
+	conn.connector_id = connector;
+	if (req(fd, KMS_GETCONNECTOR, &conn) != 0)
+		err(1, "connector");
+
+	memset(&blob, 0, sizeof(blob));
+	check(req(fd, KMS_GETPROPBLOB, &blob) == ENOENT, "blob 0");
+	if (values[1] == 0) {
+		check(conn.mm_width == 0 && conn.mm_height == 0,
+		    "the display has no EDID, and no size");
+		return;
+	}
+	blob.blob_id = values[1] + 1;
+	check(req(fd, KMS_GETPROPBLOB, &blob) == ENOENT, "another blob");
+	blob.blob_id = values[1];
+	error = req(fd, KMS_GETPROPBLOB, &blob);
+	len = blob.length;
+	check(error == 0 && len != 0 && len % 128 == 0 && len <= sizeof(edid),
+	    "EDID with %u bytes", len);
+	if (error != 0 || len > sizeof(edid))
+		return;
+	memset(edid, 0x55, sizeof(edid));
+	blob.data = (uintptr_t)edid;
+	blob.length = len - 1;
+	error = req(fd, KMS_GETPROPBLOB, &blob);
+	check(error == 0 && blob.length == len && edid[0] == 0x55,
+	    "nothing is copied to a buffer with the wrong size");
+	blob.data = 0;
+	check(req(fd, KMS_GETPROPBLOB, &blob) == EFAULT, "bad address");
+	blob.data = (uintptr_t)edid;
+	error = req(fd, KMS_GETPROPBLOB, &blob);
+	for (sum = 0, i = 0; i < len; i++)
+		sum += edid[i];
+	check(error == 0 && blob.length == len && sum == 0 && edid[1] == 0xff &&
+	    edid[126] == len / 128 - 1 && (len == sizeof(edid) ||
+	    edid[len] == 0x55), "its contents");
+	check((conn.mm_width == 0) == (conn.mm_height == 0), "%u x %u mm",
+	    conn.mm_width, conn.mm_height);
+}
+
 /* Finds the objects, which the other tests need. */
 static void
 test_objects(int fd)
@@ -859,8 +934,8 @@ test_dpms(int fd)
 	struct kms_connector_set_property set;
 	struct kms_connector conn;
 	struct image im;
-	uint64_t value;
-	uint32_t id;
+	uint64_t values[2];
+	uint32_t ids[2];
 	int error;
 
 	image_create(fd, &im, 9);
@@ -868,13 +943,14 @@ test_dpms(int fd)
 		err(1, "display");
 	memset(&conn, 0, sizeof(conn));
 	conn.connector_id = connector;
-	conn.count_props = 1;
-	conn.props_ptr = (uintptr_t)&id;
-	conn.prop_values_ptr = (uintptr_t)&value;
+	conn.count_props = 2;
+	conn.props_ptr = (uintptr_t)ids;
+	conn.prop_values_ptr = (uintptr_t)values;
 	error = req(fd, KMS_GETCONNECTOR, &conn);
-	check(error == 0 && conn.count_props == 1 && value == 0, "DPMS is on");
+	check(error == 0 && conn.count_props == 2 && values[0] == 0,
+	    "DPMS is on");
 	set.connector_id = connector;
-	set.prop_id = id;
+	set.prop_id = ids[0];
 	set.value = 3;
 	error = req(fd, KMS_SETPROPERTY, &set);
 	check(error == 0 && (screen == NULL || (screen[0] | screen[999]) == 0),
@@ -980,6 +1056,7 @@ main(int argc, char **argv)
 		return (0);
 	}
 	screen_open();
+	test_edid(fd);
 	test_buffers(fd);
 	test_master(fd);
 	test_display(fd);

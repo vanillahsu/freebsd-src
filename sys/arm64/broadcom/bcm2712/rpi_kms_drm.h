@@ -181,6 +181,7 @@ struct kms_connector {
 	uint32_t	connector_type_id;
 	uint32_t	connection;
 #define	KMS_CONNECTED		1
+#define	KMS_DISCONNECTED	2
 	uint32_t	mm_width;
 	uint32_t	mm_height;
 	uint32_t	subpixel;
@@ -200,9 +201,16 @@ struct kms_get_property {
 	uint32_t	flags;
 #define	KMS_PROP_IMMUTABLE	0x04
 #define	KMS_PROP_ENUM		0x08
+#define	KMS_PROP_BLOB		0x10
 	char		name[32];
 	uint32_t	count_values;
 	uint32_t	count_enum_blobs;
+};
+
+struct kms_get_blob {
+	uint32_t	blob_id;
+	uint32_t	length;		/* Nothing is copied if it is wrong. */
+	uint64_t	data;
 };
 
 struct kms_connector_set_property {
@@ -331,6 +339,7 @@ struct kms_destroy_dumb {
 #define	KMS_GETPROPERTY		_IOWR('d', 0xaa, struct kms_get_property)
 #define	KMS_SETPROPERTY							\
 	_IOWR('d', 0xab, struct kms_connector_set_property)
+#define	KMS_GETPROPBLOB		_IOWR('d', 0xac, struct kms_get_blob)
 #define	KMS_ADDFB		_IOWR('d', 0xae, struct kms_fb_cmd)
 #define	KMS_RMFB		_IOWR('d', 0xaf, unsigned int)
 #define	KMS_PAGE_FLIP		_IOWR('d', 0xb0, struct kms_page_flip)

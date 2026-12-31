@@ -35,16 +35,19 @@
  * drivers that copy, programs that draw into the current buffer have to tell
  * about it (DIRTYFB).
  *
- * No hardware is accessed except for the memory of the framebuffer, and a DMA
- * channel that copies the images.  Without a channel, or after it has failed,
- * the CPU copies them.  The console does not draw while a program uses the
- * display, except after a panic and in the kernel debugger.
+ * No hardware is accessed except for the memory of the framebuffer, a DMA
+ * channel that copies the images, and a register that tells whether a display
+ * is connected, which is only read.  Without a channel, or after it has failed,
+ * the CPU copies them.  The firmware reads the EDID of the display.  The
+ * console does not draw while a program uses the display, except after a panic
+ * and in the kernel debugger.
  */
 
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/conf.h>
+#include <sys/devctl.h>
 #include <sys/event.h>
 #include <sys/fbio.h>
 #include <sys/fcntl.h>
@@ -64,6 +67,7 @@
 #include <sys/smp.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
+#include <sys/taskqueue.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 
@@ -74,9 +78,14 @@
 #include <vm/vm_page.h>
 
 #include <machine/atomic.h>
+#include <machine/bus.h>
 
+#include <dev/ofw/openfirm.h>
+#include <dev/ofw/ofw_bus.h>
+#include <dev/ofw/ofw_bus_subr.h>
 #include <dev/vt/vt.h>
 
+#include <arm/broadcom/bcm2835/bcm2835_firmware.h>
 #include <arm64/broadcom/bcm2712/bcm2712_dma40.h>
 #include <arm64/broadcom/bcm2712/rpi_kms_drm.h>
 #include <arm64/broadcom/bcm2712/v3d_dmabuf.h>
@@ -97,6 +106,24 @@
 #define	KMS_DMA_MAX_BLOCKS	16384
 #define	KMS_DMA_TIMEOUT		(SBT_1S / 5)
 #define	KMS_DMA_PANIC_US	20000	/* A whole image takes 5 ms. */
+#define	KMS_EDID_BLOCK		128
+#define	KMS_EDID_MAX		(4 * KMS_EDID_BLOCK)
+#define	KMS_EDID_TRIES		4	/* Once a second after a connect */
+#define	KMS_BLOB_IDS		0x80000000u /* Never those of images */
+
+/* Requests to the firmware.  It numbers HDMI0 as 2 and HDMI1 as 7. */
+#define	KMS_FW_GET_DISPLAY_ID	0x00040016
+#define	KMS_FW_GET_EDID		0x00030023
+#define	KMS_FW_HDMI0		2
+#define	KMS_FW_HDMI1		7
+
+/* Registers of an HDMI port, and of the clocks and resets of both */
+#define	HDMI_HOTPLUG		0x1c8
+#define	 HOTPLUG_CONNECTED	(1u << 0)
+#define	DVP_SW_INIT		0x04
+#define	 DVP_SW_INIT_PORT(port)	(1u << (1 + (port)))	/* In reset */
+#define	DVP_MISC_CONFIG		0x08
+#define	 DVP_MISC_NO_CLK(port)	(1u << (3 + (port)))	/* 108 MHz is off */
 
 /* The names of all objects */
 enum kms_id {
@@ -106,6 +133,7 @@ enum kms_id {
 	KMS_ID_PLANE,
 	KMS_ID_PROP_TYPE,
 	KMS_ID_PROP_DPMS,
+	KMS_ID_PROP_EDID,
 	KMS_ID_FIRST_FB = 64
 };
 
@@ -169,9 +197,9 @@ struct kms_client {
 struct kms_softc;
 
 /*
- * Backend hook seam for future HDMI EDID/HPD, modeset, and real vblank
- * support.  Until hardware backends are implemented, kms_fb_backend_ops
- * preserves the firmware-framebuffer copy behavior.
+ * Backend hook seam for future HDMI modeset and real vblank support.  Until
+ * hardware backends are implemented, kms_fb_backend_ops preserves the
+ * firmware-framebuffer copy behavior.
  */
 struct kms_backend_ops {
 	uint32_t	(*detect)(struct kms_softc *sc);
@@ -184,6 +212,13 @@ struct kms_backend_ops {
 			    const struct kms_mode *mode);
 	int		(*enable_vblank)(struct kms_softc *sc);
 	void		(*disable_vblank)(struct kms_softc *sc);
+};
+
+/* Registers that are mapped without a device */
+struct kms_regs {
+	bus_space_tag_t		bst;
+	bus_space_handle_t	bsh;
+	bus_size_t		size;	/* 0: not mapped */
 };
 
 struct kms_softc {
@@ -225,6 +260,19 @@ struct kms_softc {
 	sbintime_t		start;	/* Of refresh 0 */
 	struct proc		*worker;
 	bool			worker_stop;
+
+	/* The display.  Only kms_display_update() changes the rest. */
+	int			port;	/* HDMI port, -1: not known */
+	struct kms_regs		hdmi;
+	struct kms_regs		dvp;
+	struct timeout_task	display_task;
+	u_int			edid_tries;
+	bool			connected;
+	uint32_t		mm_width;
+	uint32_t		mm_height;
+	uint32_t		edid_id;	/* 0: there is none */
+	uint32_t		edid_len;
+	uint8_t			edid[KMS_EDID_MAX];
 };
 
 /* Sleeps until that time, or until somebody wakes it up. */
@@ -272,6 +320,17 @@ SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, dma_copies, CTLFLAG_RD, &kms_dma_copies, 0,
 static u_int kms_dma_errors;
 SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, dma_errors, CTLFLAG_RD, &kms_dma_errors, 0,
     "Copies by DMA that failed");
+
+static int kms_hotplug = 0;
+SYSCTL_INT(_hw_rpi_kms, OID_AUTO, hotplug, CTLFLAG_RWTUN, &kms_hotplug, 0,
+    "Report when the display is unplugged, 0: it is always connected");
+
+SYSCTL_BOOL(_hw_rpi_kms, OID_AUTO, connected, CTLFLAG_RD,
+    &kms_softc.connected, 0, "What is reported about the display");
+
+static u_int kms_hotplugs;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, hotplugs, CTLFLAG_RD, &kms_hotplugs, 0,
+    "Changes of the display that were reported");
 
 /*
  * Console
@@ -1071,10 +1130,280 @@ kms_get_crtc(struct kms_softc *sc, struct kms_crtc *arg)
 	return (0);
 }
 
-static uint32_t
-kms_fb_detect(struct kms_softc *sc __unused)
+/*
+ * Display
+ */
+
+static int
+kms_fw_property(uint32_t tag, void *data, size_t len)
 {
-	return (KMS_CONNECTED);
+	device_t firmware;
+
+	firmware = devclass_get_device(devclass_find("bcm2835_firmware"), 0);
+	if (firmware == NULL)
+		return (ENXIO);
+	return (bcm2835_firmware_property_quiet(firmware, tag, data, len));
+}
+
+static int
+kms_fw_clock(uint32_t tag, uint32_t *val)
+{
+	union msg_clock_state_body msg;
+	int error;
+
+	/* The messages for the state and for the rates look the same. */
+	memset(&msg, 0, sizeof(msg));
+	msg.req.clock_id = BCM2835_FIRMWARE_CLOCK_ID_M2MC;
+	error = kms_fw_property(tag, &msg, sizeof(msg));
+	if (error == 0)
+		*val = msg.resp.state;
+	return (error);
+}
+
+/*
+ * An access to a port without a clock can hang the system.  These are the
+ * checks of bcm2712_hdmi_audio(4), which has read the register of ports with
+ * and without a display after them.
+ */
+static bool
+kms_hdmi_readable(struct kms_softc *sc)
+{
+	uint32_t val;
+
+	if (sc->hdmi.size == 0)
+		return (false);
+	/* Old firmware may not know the state. */
+	if (kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_STATE, &val) == 0 &&
+	    (val & (BCM2835_FIRMWARE_CLOCK_STATE_ON |
+	    BCM2835_FIRMWARE_CLOCK_STATE_NO_CLOCK)) !=
+	    BCM2835_FIRMWARE_CLOCK_STATE_ON)
+		return (false);
+	if (kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_RATE, &val) != 0)
+		return (false);
+	/* The rate is 0 if only the firmware uses the clock. */
+	if (val == 0 &&
+	    (kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_MEASURED, &val) != 0 ||
+	    val == 0))
+		return (false);
+	return ((bus_space_read_4(sc->dvp.bst, sc->dvp.bsh, DVP_SW_INIT) &
+	    DVP_SW_INIT_PORT(sc->port)) == 0 &&
+	    (bus_space_read_4(sc->dvp.bst, sc->dvp.bsh, DVP_MISC_CONFIG) &
+	    DVP_MISC_NO_CLK(sc->port)) == 0);
+}
+
+/* Reads the good blocks of the EDID.  Returns their length. */
+static uint32_t
+kms_edid_read(struct kms_softc *sc, uint8_t *edid)
+{
+	static const uint8_t header[8] =
+	    { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+	struct {
+		uint32_t	block;
+		uint32_t	display; /* In the answer: 0 or an error */
+		uint8_t		data[KMS_EDID_BLOCK];
+	} msg;
+	uint32_t i, n, blocks;
+	uint8_t sum;
+
+	blocks = 1;
+	for (n = 0; n < blocks; n++) {
+		memset(&msg, 0, sizeof(msg));
+		msg.block = n;
+		msg.display = sc->port == 0 ? KMS_FW_HDMI0 : KMS_FW_HDMI1;
+		if (kms_fw_property(KMS_FW_GET_EDID, &msg, sizeof(msg)) != 0 ||
+		    msg.display != 0)
+			break;
+		for (sum = 0, i = 0; i < KMS_EDID_BLOCK; i++)
+			sum += msg.data[i];
+		if (sum != 0 || (n == 0 &&
+		    memcmp(msg.data, header, sizeof(header)) != 0))
+			break;
+		memcpy(edid + n * KMS_EDID_BLOCK, msg.data, KMS_EDID_BLOCK);
+		if (n == 0)
+			blocks = MIN(1 + msg.data[126],
+			    KMS_EDID_MAX / KMS_EDID_BLOCK);
+	}
+	/* The first block has the number of the others, and a checksum. */
+	if (n != 0 && edid[126] != n - 1) {
+		edid[127] += edid[126] - (n - 1);
+		edid[126] = n - 1;
+	}
+	return (n * KMS_EDID_BLOCK);
+}
+
+/* The size of the image in mm, or 0 */
+static void
+kms_edid_size(const uint8_t *edid, uint32_t *width, uint32_t *height)
+{
+	const uint8_t *timing;
+
+	timing = edid + 54;
+	*width = *height = 0;
+	if (timing[0] != 0 || timing[1] != 0) {
+		*width = timing[12] | (timing[14] & 0xf0) << 4;
+		*height = timing[13] | (timing[14] & 0x0f) << 8;
+	}
+	/* In cm.  Only one of them is 0 if this is an aspect ratio. */
+	if ((*width == 0 || *height == 0) && edid[21] != 0 && edid[22] != 0) {
+		*width = edid[21] * 10;
+		*height = edid[22] * 10;
+	}
+	if (*width == 0 || *height == 0)
+		*width = *height = 0;
+}
+
+/*
+ * Finds out what has changed.  A display counts as connected if this is not
+ * known, or not wanted.  One that is replaced by another in less than a second
+ * is not noticed.  The caller must not hold the lock: the firmware is slow.
+ */
+static bool
+kms_display_update(struct kms_softc *sc)
+{
+	uint8_t edid[KMS_EDID_MAX];
+	uint32_t height, len, width;
+	bool connected;
+
+	connected = kms_hotplug == 0 || !kms_hdmi_readable(sc) ||
+	    (bus_space_read_4(sc->hdmi.bst, sc->hdmi.bsh, HDMI_HOTPLUG) &
+	    HOTPLUG_CONNECTED) != 0;
+	if (!connected)
+		sc->edid_tries = 0;
+	if (connected == sc->connected)
+		return (false);
+
+	len = width = height = 0;
+	if (connected) {
+		len = kms_edid_read(sc, edid);
+		/* It may not be ready yet. */
+		if (len == 0 && ++sc->edid_tries < KMS_EDID_TRIES)
+			return (false);
+		if (len != 0)
+			kms_edid_size(edid, &width, &height);
+	}
+	sx_xlock(&sc->lock);
+	sc->connected = connected;
+	sc->mm_width = width;
+	sc->mm_height = height;
+	sc->edid_len = len;
+	memcpy(sc->edid, edid, len);
+	/* Another EDID gets another number. */
+	sc->edid_id = len == 0 ? 0 : KMS_BLOB_IDS | (kms_hotplugs + 1);
+	sx_xunlock(&sc->lock);
+	return (true);
+}
+
+static void
+kms_display_poll(void *arg, int pending __unused)
+{
+	struct kms_softc *sc;
+	char data[48];
+
+	sc = arg;
+	if (kms_display_update(sc)) {
+		kms_hotplugs++;
+		printf("rpi_kms: HDMI%d %s\n", sc->port,
+		    sc->connected ? "connected" : "disconnected");
+		/* The same event as from drm-kmod, libudev-devd knows it. */
+		snprintf(data, sizeof(data), "cdev=dri/card%d connector=%d",
+		    KMS_MINOR, KMS_ID_CONNECTOR);
+		devctl_notify("DRM", "CONNECTOR", "HOTPLUG", data);
+	}
+	taskqueue_enqueue_timeout(taskqueue_thread, &sc->display_task, hz);
+}
+
+static void
+kms_regs_unmap(struct kms_regs *regs)
+{
+	if (regs->size != 0)
+		bus_space_unmap(regs->bst, regs->bsh, regs->size);
+	regs->size = 0;
+}
+
+/* The nodes are disabled unless Linux shall use them, which doesn't matter. */
+static void
+kms_regs_map(struct kms_softc *sc)
+{
+	pcell_t resets[2];
+	phandle_t dvp, node;
+	int idx;
+
+	node = ofw_bus_find_compatible(OF_finddevice("/"), sc->port == 0 ?
+	    "brcm,bcm2712-hdmi0" : "brcm,bcm2712-hdmi1");
+	if (node == 0 || OF_getencprop(node, "resets", resets,
+	    sizeof(resets)) != sizeof(resets) || resets[1] != 1 + sc->port ||
+	    ofw_bus_find_string_index(node, "reg-names", "hdmi", &idx) != 0)
+		return;
+	dvp = OF_node_from_xref(resets[0]);
+	if (!ofw_bus_node_is_compatible(dvp, "brcm,brcm2711-dvp"))
+		return;
+	if (OF_decode_addr(dvp, 0, &sc->dvp.bst, &sc->dvp.bsh,
+	    &sc->dvp.size) != 0) {
+		sc->dvp.size = 0;
+		return;
+	}
+	if (OF_decode_addr(node, idx, &sc->hdmi.bst, &sc->hdmi.bsh,
+	    &sc->hdmi.size) != 0)
+		sc->hdmi.size = 0;
+	if (sc->hdmi.size < HDMI_HOTPLUG + 4 ||
+	    sc->dvp.size < DVP_MISC_CONFIG + 4) {
+		kms_regs_unmap(&sc->hdmi);
+		kms_regs_unmap(&sc->dvp);
+	}
+}
+
+/* Asks the firmware which port has the console. */
+static void
+kms_display_init(struct kms_softc *sc)
+{
+	uint32_t id;
+
+	TIMEOUT_TASK_INIT(taskqueue_thread, &sc->display_task, 0,
+	    kms_display_poll, sc);
+	sc->port = -1;
+	id = 0;
+	if (kms_fw_property(KMS_FW_GET_DISPLAY_ID, &id, sizeof(id)) == 0 &&
+	    (id == KMS_FW_HDMI0 || id == KMS_FW_HDMI1))
+		sc->port = id == KMS_FW_HDMI0 ? 0 : 1;
+	sc->connected = sc->port == -1;
+	if (sc->port == -1)
+		return;
+	kms_regs_map(sc);
+	/* It had enough time to get ready. */
+	sc->edid_tries = KMS_EDID_TRIES - 1;
+	(void)kms_display_update(sc);
+	if (sc->edid_len != 0)
+		printf("rpi_kms: HDMI%d, %c%c%c %02x%02x, %ux%u mm\n",
+		    sc->port, '@' + (sc->edid[8] >> 2 & 31),
+		    '@' + ((sc->edid[8] << 3 | sc->edid[9] >> 5) & 31),
+		    '@' + (sc->edid[9] & 31), sc->edid[11], sc->edid[10],
+		    sc->mm_width, sc->mm_height);
+	else
+		printf("rpi_kms: HDMI%d, no information about the display\n",
+		    sc->port);
+}
+
+static void
+kms_display_start(struct kms_softc *sc)
+{
+	if (sc->port != -1)
+		taskqueue_enqueue_timeout(taskqueue_thread, &sc->display_task,
+		    hz);
+}
+
+static void
+kms_display_free(struct kms_softc *sc)
+{
+	/* It does not start again after this. */
+	taskqueue_drain_timeout(taskqueue_thread, &sc->display_task);
+	kms_regs_unmap(&sc->hdmi);
+	kms_regs_unmap(&sc->dvp);
+}
+
+static uint32_t
+kms_fb_detect(struct kms_softc *sc)
+{
+	return (sc->connected ? KMS_CONNECTED : KMS_DISCONNECTED);
 }
 
 static int
@@ -1082,9 +1411,9 @@ kms_fb_get_modes(struct kms_softc *sc, const struct kms_mode **modesp,
     uint32_t *countp, uint32_t *mm_widthp, uint32_t *mm_heightp)
 {
 	*modesp = &sc->mode;
-	*countp = 1;
-	*mm_widthp = 0;
-	*mm_heightp = 0;
+	*countp = sc->connected ? 1 : 0;
+	*mm_widthp = sc->mm_width;
+	*mm_heightp = sc->mm_height;
 	return (0);
 }
 
@@ -1315,13 +1644,26 @@ kms_get_encoder(struct kms_softc *sc, struct kms_encoder *arg)
 	return (0);
 }
 
+static const uint32_t kms_connector_props[] = {
+	KMS_ID_PROP_DPMS,
+	KMS_ID_PROP_EDID,
+};
+#define	KMS_CONNECTOR_PROPS	nitems(kms_connector_props)
+
+static void
+kms_connector_values(struct kms_softc *sc, uint64_t *values)
+{
+	values[0] = sc->dpms;
+	values[1] = sc->edid_id;
+}
+
 static int
 kms_get_connector(struct kms_softc *sc, struct kms_connector *arg)
 {
-	static const uint32_t encoder = KMS_ID_ENCODER, prop = KMS_ID_PROP_DPMS;
+	static const uint32_t encoder = KMS_ID_ENCODER;
 	const struct kms_mode *modes;
 	uint32_t count, mm_height, mm_width, nmodes;
-	uint64_t dpms;
+	uint64_t values[KMS_CONNECTOR_PROPS];
 	int error;
 
 	if (arg->connector_id != KMS_ID_CONNECTOR)
@@ -1330,7 +1672,7 @@ kms_get_connector(struct kms_softc *sc, struct kms_connector *arg)
 	    &mm_height);
 	if (error != 0)
 		return (error);
-	dpms = sc->dpms;
+	kms_connector_values(sc, values);
 	count = arg->count_props;
 	error = kms_array_out(arg->modes_ptr, &arg->count_modes, modes, nmodes,
 	    sizeof(*modes));
@@ -1338,11 +1680,12 @@ kms_get_connector(struct kms_softc *sc, struct kms_connector *arg)
 		error = kms_array_out(arg->encoders_ptr, &arg->count_encoders,
 		    &encoder, 1, sizeof(encoder));
 	if (error == 0)
-		error = kms_array_out(arg->props_ptr, &arg->count_props, &prop,
-		    1, sizeof(prop));
+		error = kms_array_out(arg->props_ptr, &arg->count_props,
+		    kms_connector_props, KMS_CONNECTOR_PROPS,
+		    sizeof(kms_connector_props[0]));
 	if (error == 0)
-		error = kms_array_out(arg->prop_values_ptr, &count, &dpms, 1,
-		    sizeof(dpms));
+		error = kms_array_out(arg->prop_values_ptr, &count, values,
+		    KMS_CONNECTOR_PROPS, sizeof(values[0]));
 	arg->encoder_id = sc->fb != NULL ? KMS_ID_ENCODER : 0;
 	arg->connector_type = KMS_CONNECTOR_HDMIA;
 	arg->connector_type_id = 1;
@@ -1376,6 +1719,11 @@ kms_get_property(struct kms_get_property *arg)
 		enums = kms_dpms_states;
 		n = nitems(kms_dpms_states);
 		break;
+	case KMS_ID_PROP_EDID:
+		strlcpy(arg->name, "EDID", sizeof(arg->name));
+		arg->flags = KMS_PROP_BLOB | KMS_PROP_IMMUTABLE;
+		arg->count_values = arg->count_enum_blobs = 0;
+		return (0);
 	default:
 		return (ENOENT);
 	}
@@ -1389,17 +1737,37 @@ kms_get_property(struct kms_get_property *arg)
 	return (error);
 }
 
+/* The caller asks for the length first. */
+static int
+kms_get_blob(struct kms_softc *sc, struct kms_get_blob *arg)
+{
+	int error;
+
+	if (arg->blob_id == 0 || arg->blob_id != sc->edid_id)
+		return (ENOENT);
+	error = 0;
+	if (arg->length == sc->edid_len)
+		error = copyout(sc->edid, (void *)(uintptr_t)arg->data,
+		    sc->edid_len);
+	arg->length = sc->edid_len;
+	return (error);
+}
+
 static int
 kms_obj_get_properties(struct kms_softc *sc,
     struct kms_obj_get_properties *arg)
 {
-	uint64_t value;
+	uint64_t value, values[KMS_CONNECTOR_PROPS];
+	const uint64_t *valuep;
+	const uint32_t *propp;
 	uint32_t count, n, prop, type;
 	int error;
 
 	n = 1;
 	value = 0;
+	valuep = &value;
 	prop = 0;
+	propp = &prop;
 	switch (arg->obj_id) {
 	case KMS_ID_CRTC:
 		type = KMS_OBJECT_CRTC;
@@ -1407,8 +1775,10 @@ kms_obj_get_properties(struct kms_softc *sc,
 		break;
 	case KMS_ID_CONNECTOR:
 		type = KMS_OBJECT_CONNECTOR;
-		prop = KMS_ID_PROP_DPMS;
-		value = sc->dpms;
+		n = KMS_CONNECTOR_PROPS;
+		propp = kms_connector_props;
+		kms_connector_values(sc, values);
+		valuep = values;
 		break;
 	case KMS_ID_PLANE:
 		type = KMS_OBJECT_PLANE;
@@ -1421,10 +1791,10 @@ kms_obj_get_properties(struct kms_softc *sc,
 	if (arg->obj_type != 0 && arg->obj_type != type)
 		return (ENOENT);
 	count = arg->count_props;
-	error = kms_array_out(arg->props_ptr, &arg->count_props, &prop, n,
+	error = kms_array_out(arg->props_ptr, &arg->count_props, propp, n,
 	    sizeof(prop));
 	if (error == 0)
-		error = kms_array_out(arg->prop_values_ptr, &count, &value, n,
+		error = kms_array_out(arg->prop_values_ptr, &count, valuep, n,
 		    sizeof(value));
 	return (error);
 }
@@ -1441,7 +1811,8 @@ kms_set_property(struct kms_client *client, uint32_t obj, uint32_t prop,
 	if (sc->master != client)
 		return (EACCES);
 	if (obj != KMS_ID_CONNECTOR || prop != KMS_ID_PROP_DPMS)
-		return (obj == KMS_ID_PLANE && prop == KMS_ID_PROP_TYPE ?
+		return ((obj == KMS_ID_PLANE && prop == KMS_ID_PROP_TYPE) ||
+		    (obj == KMS_ID_CONNECTOR && prop == KMS_ID_PROP_EDID) ?
 		    EINVAL : ENOENT);
 	if (value >= nitems(kms_dpms_states))
 		return (EINVAL);
@@ -1707,6 +2078,8 @@ kms_ioctl_locked(struct kms_client *client, u_long cmd, caddr_t data)
 		return (kms_get_connector(sc, (struct kms_connector *)data));
 	case KMS_GETPROPERTY:
 		return (kms_get_property((struct kms_get_property *)data));
+	case KMS_GETPROPBLOB:
+		return (kms_get_blob(sc, (struct kms_get_blob *)data));
 	case KMS_SETPROPERTY:
 		cprop = (struct kms_connector_set_property *)data;
 		return (kms_set_property(client, cprop->connector_id,
@@ -2138,6 +2511,7 @@ kms_load(struct kms_softc *sc)
 	mtx_init(&sc->event_mtx, "rpi_kms events", NULL, MTX_DEF);
 	mtx_init(&sc->dma_mtx, "rpi_kms DMA", NULL, MTX_DEF);
 	kms_dma_init(sc);
+	kms_display_init(sc);
 	TAILQ_INIT(&sc->fbs);
 	TAILQ_INIT(&sc->waits);
 	sc->start = sbinuptime();
@@ -2158,6 +2532,7 @@ kms_load(struct kms_softc *sc)
 	if (error == 0) {
 		printf("rpi_kms: %ux%u, copied to the framebuffer at %#jx\n",
 		    sc->width, sc->height, (uintmax_t)sc->info->fb_pbase);
+		kms_display_start(sc);
 		return (0);
 	}
 	sc->cdev = NULL;
@@ -2170,6 +2545,7 @@ kms_load(struct kms_softc *sc)
 	sx_xunlock(&sc->lock);
 fail:
 	printf("rpi_kms: cannot create the device: %d\n", error);
+	kms_display_free(sc);
 	kms_dma_free(sc);
 	mtx_destroy(&sc->dma_mtx);
 	mtx_destroy(&sc->event_mtx);
@@ -2190,6 +2566,7 @@ kms_unload(struct kms_softc *sc)
 	}
 	sc->dying = true;
 	sx_xunlock(&sc->lock);
+	kms_display_free(sc);
 	destroy_dev(sc->cdev);
 	kms_console_unhook(sc);
 	sysctl_ctx_free(&sc->sysctl_ctx);

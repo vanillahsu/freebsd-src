@@ -22,7 +22,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd December 27, 2026
+.Dd December 31, 2026
 .Dt RPI_KMS 4 aarch64
 .Os
 .Sh NAME
@@ -50,7 +50,7 @@ Together with the render node of
 .Xr v3d 4 ,
 Mesa can draw to the display without a window system.
 .Pp
-The driver does not access the hardware of the display.
+The driver does not change the hardware of the display.
 It copies the images to the framebuffer that the firmware has set up, and that
 .Xr vt 4
 uses for the console.
@@ -60,7 +60,9 @@ This has some consequences:
 .Bl -bullet
 .It
 There is one display with one mode, the one that the firmware has chosen.
-A display that is connected or removed later is not noticed.
+.It
+The firmware shows images only at the port where it found a display at boot.
+A display at the other port stays dark.
 .It
 Images are copied 60 times per second at most.
 This is not related to the real refresh of the display, so that images may tear.
@@ -74,6 +76,29 @@ There are no hardware cursor, no overlays, no gamma table and no atomic
 requests.
 Programs can only remove the cursor.
 .El
+.Pp
+The firmware also reads the description of the display
+.Pq EDID
+for the driver, which reports it together with the size of the display.
+Without it, for example with old firmware, the size is 0.
+.Pp
+By default the display counts as connected all the time, and its description is
+that of the time when the driver was loaded.
+If
+.Va hw.rpi_kms.hotplug
+is 1, the driver looks once per second whether there still is a display at the
+port.
+A change is reported to
+.Xr devd 8
+with the system
+.Dv DRM ,
+the subsystem
+.Dv CONNECTOR
+and the type
+.Dv HOTPLUG .
+Compositors then turn the output off or on.
+Some displays look as if they were removed while they are switched off or show
+another input.
 .Pp
 The console does not draw while a program uses the display.
 This includes messages of the kernel, so a login over the network is useful.
@@ -117,6 +142,14 @@ Small parts of an image are always copied by the CPU.
 .It Va hw.rpi_kms.dma_errors
 Number of copies by DMA that failed.
 After the first one, DMA is not used until the module is loaded again.
+.It Va hw.rpi_kms.hotplug
+Set to 1 to notice when the display is removed or connected.
+This is also a loader tunable, and can be changed at any time.
+The default is 0.
+.It Va hw.rpi_kms.connected
+Whether a display is reported as connected.
+.It Va hw.rpi_kms.hotplugs
+Number of such changes that were reported.
 .It Va hw.rpi_kms.flips
 Number of images that were displayed.
 .It Va hw.rpi_kms.waits
@@ -137,6 +170,7 @@ Display device
 .Xr ddb 4 ,
 .Xr v3d 4 ,
 .Xr vt 4 ,
+.Xr devd 8 ,
 .Xr kldload 8
 .Sh CAVEATS
 The driver has only been tested on one Raspberry Pi 5, with 1920x1080 pixels.
