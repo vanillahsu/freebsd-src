@@ -95,10 +95,15 @@
  * 25 ms after the request, and all of those after 200 ms (capture on
  * channel 44).  So a join that ends in a timeout or without an
  * acknowledgement is sent again, in two ways.  The firmware repeats it
- * inside its time of about 0.8 s ("assoc_retry_max", hw.cywfm.join_fw_retry,
- * default 3).  Then the driver sends the whole join again, up to
- * hw.cywfm.join_tries joins (default 6, about 6 s; 1: none again), by an
- * AUTH to AUTH change that net80211 and wpa_supplicant do not hear of.
+ * by itself ("assoc_retry_max", hw.cywfm.join_fw_retry, default 3): it
+ * reports the authentication as timed out after about 0.8 s, and its next
+ * one often succeeds a few ms later.  So the driver waits for that, up to
+ * hw.cywfm.join_fw_wait_ms after each such report.  When the firmware ends
+ * the join, or the wait ends, the driver sends the whole join again, up to
+ * hw.cywfm.join_tries joins (default 6; 1: none again) and
+ * CYWFM_JOIN_AGAIN_MS, by an AUTH to AUTH change that net80211 and
+ * wpa_supplicant do not hear of.  That begins with a disassociation:
+ * without the wait it ended connections that had just been made.
  * wpa_supplicant waits 10 s for an association, but after a few failures
  * it waits longer and longer before the next one.  A refusal, a rejoin and
  * an SAE join are not repeated.
@@ -145,6 +150,8 @@
 #define	CYWFM_JOIN_TIMEOUT_MS	8000
 #define	CYWFM_JOIN_TIMEOUT_TICKS MAX(1, CYWFM_JOIN_TIMEOUT_MS * hz / 1000)
 #define	CYWFM_JOIN_TRIES_MAX	8	/* within wpa_supplicant's 10 s */
+#define	CYWFM_JOIN_AGAIN_MS	6000	/* as well: none sent again later */
+#define	CYWFM_JOIN_WAIT_MAX	3000
 #define	CYWFM_REASON_LEAVING	3	/* deauthenticated: station leaving */
 #define	CYWFM_LEAVE_WAIT_MAX	2000	/* ms, hw.cywfm.leave_wait_ms */
 #define	CYWFM_ASSOC_ID		0xc001	/* when the firmware gives none */
@@ -204,11 +211,30 @@ static int cywfmJoinTries = 6;
 SYSCTL_INT(_hw_cywfm, OID_AUTO, join_tries, CTLFLAG_RWTUN,
     &cywfmJoinTries, 0,
     "Joins sent before a timeout is reported (1-8); 1: report the first");
+static int cywfmJoinFwWaitMs = 1000;
+SYSCTL_INT(_hw_cywfm, OID_AUTO, join_fw_wait_ms, CTLFLAG_RWTUN,
+    &cywfmJoinFwWaitMs, 0,
+    "Wait for the firmware's own repeat after a timeout, in ms (0-3000); "
+    "one takes about 800; 0: send the join again at once");
+static u_int cywfmJoinFwSaved;		/* com lock */
+SYSCTL_UINT(_hw_cywfm, OID_AUTO, join_fw_saved, CTLFLAG_RD,
+    &cywfmJoinFwSaved, 0,
+    "Timeouts after which the firmware's own repeat was answered");
 static u_int cywfmJoinAgains;		/* com lock */
 SYSCTL_UINT(_hw_cywfm, OID_AUTO, join_agains, CTLFLAG_RD,
     &cywfmJoinAgains, 0,
     "Joins the driver sent again after a timeout");
 static u_int cywfmJoinTry;	/* joins sent for this request; com lock */
+static sbintime_t cywfmJoinFirst;	/* start of the first; com lock */
+/*
+ * While the driver waits for the firmware's own repeat of a join: the
+ * timeout that began it.  cywfmJoinTimeout then ends the wait.  Com lock.
+ */
+static bool cywfmJoinWaiting;
+static uint32_t cywfmJoinWaitType;
+static uint32_t cywfmJoinWaitStatus;
+/* No join timeout before; for one that ran out as the answer came. */
+static sbintime_t cywfmJoinNotBefore;	/* com lock */
 /* The join running is an SAE one; written before its "join" command. */
 static volatile u_int cywfmJoinIsSae;
 /* A join reached its "join" command since attach; net80211's task only. */
@@ -631,6 +657,8 @@ cywfmAssocNewState(struct ieee80211vap *vap, int nstate)
 	int error;
 
 	join = nstate == IEEE80211_S_AUTH;
+	cywfmJoinWaiting = false;
+	cywfmJoinNotBefore = 0;
 	if (join) {
 		(void)taskqueue_cancel_timeout(taskqueue_thread,
 		    &cywfmJoinTimeout, NULL);
@@ -640,8 +668,10 @@ cywfmAssocNewState(struct ieee80211vap *vap, int nstate)
 		/* Sent again by cywfmAssocAgain(), or a new request? */
 		if (atomic_load_acq_int(&cywfmJoinEnd) == CYWFM_JOIN_AGAIN)
 			cywfmJoinTry++;
-		else
+		else {
 			cywfmJoinTry = 1;
+			cywfmJoinFirst = sbinuptime();
+		}
 		atomic_store_int(&cywfmJoinEnd, CYWFM_JOIN_OPEN);
 	} else if (nstate == IEEE80211_S_INIT || nstate == IEEE80211_S_SCAN)
 		atomic_store_int(&cywfmJoinEnd, CYWFM_JOIN_LEFT);
@@ -755,13 +785,14 @@ cywfmAssocGiveUp(struct ieee80211vap *vap)
  * armed for a change that net80211 drops later.  Com lock held.
  */
 static bool
-cywfmAssocAgain(struct ieee80211vap *vap, const struct cywfmEvent *ev)
+cywfmAssocAgain(struct ieee80211vap *vap, uint32_t type, uint32_t status)
 {
 	int rc;
 
 	IEEE80211_LOCK_ASSERT(vap->iv_ic);
-	if (!cywfmEventJoinAgain(ev->type, ev->status, cywfmJoinTry,
+	if (!cywfmEventJoinAgain(type, status, cywfmJoinTry,
 	    MIN(MAX(cywfmJoinTries, 1), CYWFM_JOIN_TRIES_MAX)) ||
+	    sbinuptime() - cywfmJoinFirst > CYWFM_JOIN_AGAIN_MS * SBT_1MS ||
 	    atomic_load_acq_int(&cywfmJoinIsSae) != 0 ||
 	    cywfmWlRejoinOwn(&cywfmRejoin, atomic_load_acq_int(&cywfmJoinGen)))
 		return (false);
@@ -779,7 +810,52 @@ cywfmAssocAgain(struct ieee80211vap *vap, const struct cywfmEvent *ev)
 	return (true);
 }
 
-/* Back to SCAN from a join that did not reach RUN. */
+/*
+ * After a timeout that the firmware reported: leave the join to its own
+ * repeat for a while?  Com lock held, the join timeout is not armed.
+ */
+static bool
+cywfmAssocWait(const struct cywfmEvent *ev)
+{
+	int waitMs = MIN(cywfmJoinFwWaitMs, CYWFM_JOIN_WAIT_MAX);
+
+	if (waitMs <= 0 || cywfmJoinFwRetry <= 0 ||
+	    !cywfmEventJoinAgain(ev->type, ev->status, 0, 1) ||
+	    atomic_load_acq_int(&cywfmJoinIsSae) != 0 ||
+	    cywfmWlRejoinOwn(&cywfmRejoin, atomic_load_acq_int(&cywfmJoinGen)))
+		return (false);
+	cywfmJoinWaiting = true;
+	cywfmJoinWaitType = ev->type;
+	cywfmJoinWaitStatus = ev->status;
+	taskqueue_enqueue_timeout(taskqueue_thread, &cywfmJoinTimeout,
+	    MAX(1, waitMs * hz / 1000));
+	return (true);
+}
+
+/*
+ * The access point answered: the wait is over, the join has its whole time
+ * again.
+ */
+static void
+cywfmAssocAnswered(struct ieee80211vap *vap)
+{
+
+	IEEE80211_LOCK(vap->iv_ic);
+	if (cywfmJoinWaiting && cywfmAssocJoinIs(vap, CYWFM_JOIN_OPEN)) {
+		cywfmJoinWaiting = false;
+		cywfmJoinFwSaved++;
+		cywfmJoinNotBefore = sbinuptime() +
+		    CYWFM_JOIN_TIMEOUT_MS / 2 * SBT_1MS;
+		(void)taskqueue_cancel_timeout(taskqueue_thread,
+		    &cywfmJoinTimeout, NULL);
+		taskqueue_enqueue_timeout(taskqueue_thread, &cywfmJoinTimeout,
+		    CYWFM_JOIN_TIMEOUT_TICKS);
+		printf("cywfm: join: the firmware's own repeat was answered\n");
+	}
+	IEEE80211_UNLOCK(vap->iv_ic);
+}
+
+/* The wait or the join's time is over: join again, or back to SCAN. */
 static void
 cywfmAssocTimedOut(void *arg, int pending __unused)
 {
@@ -789,8 +865,15 @@ cywfmAssocTimedOut(void *arg, int pending __unused)
 	vap = cywfmWlVapHold(sc);
 	if (vap != NULL) {
 		IEEE80211_LOCK(vap->iv_ic);
-		if (cywfmAssocJoinIs(vap, CYWFM_JOIN_OPEN) ||
-		    cywfmAssocJoinIs(vap, CYWFM_JOIN_AGAIN)) {
+		if (cywfmJoinWaiting &&
+		    cywfmAssocJoinIs(vap, CYWFM_JOIN_OPEN)) {
+			cywfmJoinWaiting = false;
+			if (!cywfmAssocAgain(vap, cywfmJoinWaitType,
+			    cywfmJoinWaitStatus))
+				cywfmAssocGiveUp(vap);
+		} else if (sbinuptime() >= cywfmJoinNotBefore &&
+		    (cywfmAssocJoinIs(vap, CYWFM_JOIN_OPEN) ||
+		    cywfmAssocJoinIs(vap, CYWFM_JOIN_AGAIN))) {
 			if (atomic_load_acq_int(&cywfmJoinRefused) == 0)
 				printf("cywfm: join: no association after "
 				    "%d ms\n", CYWFM_JOIN_TIMEOUT_MS);
@@ -804,6 +887,7 @@ cywfmAssocTimedOut(void *arg, int pending __unused)
 static void
 cywfmAssocFailed(struct ieee80211vap *vap, const struct cywfmEvent *ev)
 {
+	uint32_t status = ev->status, type = ev->type;
 
 	IEEE80211_LOCK(vap->iv_ic);
 	if (cywfmAssocJoinIs(vap, CYWFM_JOIN_OPEN)) {
@@ -812,7 +896,13 @@ cywfmAssocFailed(struct ieee80211vap *vap, const struct cywfmEvent *ev)
 		printf("cywfm: join failed: %s status %u (%s), reason %u\n",
 		    cywfmEventName(ev->type), ev->status,
 		    cywfmEventStatusName(ev->status), ev->reason);
-		if (!cywfmAssocAgain(vap, ev))
+		/* The firmware gave up: what counts is the timeout before. */
+		if (cywfmJoinWaiting && type == CYWFM_E_SET_SSID) {
+			type = cywfmJoinWaitType;
+			status = cywfmJoinWaitStatus;
+		}
+		cywfmJoinWaiting = false;
+		if (!cywfmAssocWait(ev) && !cywfmAssocAgain(vap, type, status))
 			cywfmAssocGiveUp(vap);
 	}
 	IEEE80211_UNLOCK(vap->iv_ic);
@@ -984,6 +1074,8 @@ cywfmAssocEvent(struct cywfmSoftc *sc, const struct cywfmEvent *ev)
 		    ev->status, cywfmJoinUnsolicited);
 		goto out;
 	}
+	if (joinEv && ok && ev->type != CYWFM_E_SET_SSID)
+		cywfmAssocAnswered(vap);
 	switch (ev->type) {
 	case CYWFM_E_ASSOC:
 	case CYWFM_E_REASSOC:
@@ -1077,6 +1169,9 @@ cywfmAssocAttach(struct cywfmSoftc *sc)
 	cywfmJoinIeRejoins = 0;
 	cywfmJoinUnsolicited = 0;
 	cywfmJoinAgains = 0;
+	cywfmJoinFwSaved = 0;
+	cywfmJoinWaiting = false;
+	cywfmJoinNotBefore = 0;
 	cywfmJoinTry = 0;
 	atomic_store_int(&cywfmJoinIsSae, 0);
 	memset(&cywfmRejoin, 0, sizeof(cywfmRejoin));

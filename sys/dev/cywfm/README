@@ -24,6 +24,7 @@ Local changes
 	- A station sends only EAPOL until its pairwise key is in the chip.
 	- A join without an answer is sent again by the firmware
 	  (hw.cywfm.join_fw_retry) and by the driver (hw.cywfm.join_tries).
+	  The driver first waits for the firmware (hw.cywfm.join_fw_wait_ms).
 
 Use
 	Start it from rc.conf(5) with kld_list="cywfm", not from loader.conf(5):
