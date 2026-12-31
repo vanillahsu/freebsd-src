@@ -680,7 +680,7 @@ dmesg | grep v3d
 - 運算工作(`SUBMIT_CSD`)與 multisync 已實作,驅動預設關閉(新 Pi 5 映像已在 `loader.conf` 設為 1)。載入 `v3d` 前設定 `hw.v3d.csd=1`、`hw.v3d.multisync=1` 才會開啟;Mesa 的 OpenGL 驅動偵測到後也可能使用它們。
 - TFU 已實作,驅動預設關閉(新 Pi 5 映像已在 `loader.conf` 設為 1),載入前設定 `hw.v3d.tfu=1` 才會開啟。
 - CPU queue(`hw.v3d.cpu_queue`):驅動預設關閉(新 Pi 5 映像已在 `loader.conf` 設為 1);計時查詢(`TIMESTAMP_QUERY`、`RESET_TIMESTAMP_QUERY`、`COPY_TIMESTAMP_QUERY`)與間接運算(`INDIRECT_CSD`)已實作,2026-12-30 於實機通過,連續執行 60 分鐘也通過;效能查詢仍回傳 `EOPNOTSUPP`。
-- Vulkan(Mesa `v3dv`,以 `WITH_VULKAN=1` 建置)需要上述四個設定都開啟。桌面映像裡有 Vulkan loader,但沒有附 `v3dv` 驅動;建置出的 `rpi5-vulkan-test.txz` 含驅動與 `vkgfxtest`、`vkwsi` 兩個測試,執行方式見程式開頭的說明。
+- Vulkan(Mesa `v3dv`,以 `WITH_VULKAN=1` 建置)需要上述四個設定都開啟。桌面映像裡有 Vulkan loader;建置出的 `rpi5-vulkan-test.txz` 含驅動與 `vkgfxtest`、`vkwsi` 兩個測試,執行方式見程式開頭的說明;映像建置時若 `rpi5-test-kernel/rpi5-vulkan-test.txz` 存在,會將驅動與 ICD JSON 裝進映像(`/usr/local/rpi5-vulkan` 與 `/usr/local/share/vulkan/icd.d/broadcom_icd.aarch64.json`),沒有時則不含。desktop-13 以前的映像都不含 `v3dv` 驅動。
 - 還沒有的功能會如實回報為不支援:timeline syncobj。
 - libdrm 在 FreeBSD 上只認 PCI 裝置,需要套用 `libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch`。它讀取 `hw.dri.0.busid` 與 `hw.dri.0.compatible`。
 - 測試程式:`src/tools/tools/v3dtest/` 的 `drmtest.c`(緩衝區)、`drmjob.c`(工作與同步)、`drmcsd.c`(運算工作與 multisync)、`drmtfu.c`(TFU、CPU queue 與 syncobj 描述子的介面)、`drmcpu.c`(CPU 計時查詢與間接運算),以及 `libdrm-rpi5/drm-check.c`(libdrm)。

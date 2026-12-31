@@ -162,6 +162,13 @@ if [ "$WITH_VULKAN" = 1 ]; then
 	    -o "$V/bin/vkwsi" "$T/vkwsi.c" "$W/xdg-shell.c" \
 	    -L"$W/vulkan-loader/usr/local/lib" -L"$Y/usr/local/lib" \
 	    -lvulkan -lwayland-client -Wl,-rpath-link,"$Y/usr/local/lib"
+	cp "$W/src/mesa-26.3.3/docs/license.rst" "$V/LICENCE.mesa"
+	sed -n '/^ \* Copyright/,/\*\//p' "$W/src/libdrm-2.4.134/xf86drm.h" \
+	    > "$V/LICENCE.libdrm"
+	cp "$Y/usr/local/share/licenses/wayland-1.26.0_1/MIT" "$V/LICENCE.wayland"
+	cp "$Y/usr/local/share/licenses/libffi-3.8.2/MIT" "$V/LICENCE.libffi"
+	cp "$Y/usr/local/share/licenses/libepoll-shim-0.0.20240608/MIT" \
+	    "$V/LICENCE.libepoll-shim"
 	COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname wheel -cJf "$W/rpi5-vulkan-test.txz" -C "$W/packv" vulkan
 fi
 ls -l "$W"/rpi5-*-test.txz

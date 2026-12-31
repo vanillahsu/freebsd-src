@@ -136,6 +136,32 @@ board_files() {
 		else
 			echo "without OpenGL ES, there is no $gpu"
 		fi
+		vk=$ROOT/rpi5-test-kernel/rpi5-vulkan-test.txz
+		if [ -f "$vk" ]; then
+			echo "installing Vulkan (v3dv)"
+			mkdir "$work/vk"
+			tar xf "$vk" -C "$work/vk" ||
+			    die "cannot unpack $vk"
+			cp -R "$work/vk/vulkan" "$dest/usr/local/rpi5-vulkan"
+			dir usr/local/share 0755
+			dir usr/local/share/vulkan 0755
+			dir usr/local/share/vulkan/icd.d 0755
+			sed 's|"library_path"[[:space:]]*:[[:space:]]*"[^"]*"|"library_path": "/usr/local/rpi5-vulkan/lib/libvulkan_broadcom.so"|' \
+			    "$work/vk/vulkan/share/vulkan/icd.d/broadcom_icd.aarch64.json" \
+			    > "$dest/usr/local/share/vulkan/icd.d/broadcom_icd.aarch64.json"
+			put usr/local/share/vulkan/icd.d/broadcom_icd.aarch64.json 0444
+			(cd "$dest" && find usr/local/rpi5-vulkan -type d) | sort |
+			    while read -r f; do dir "$f" 0755; done
+			(cd "$dest" && find usr/local/rpi5-vulkan -type f) | sort |
+			    while read -r f; do
+				case $f in
+				*.json|*/LICENCE.*) put "$f" 0444 ;;
+				*) put "$f" 0555 ;;
+				esac
+			done
+		else
+			echo "without Vulkan (v3dv): $vk is missing; image will not include v3dv (build with WITH_VULKAN=1 mesa-rpi5/build.sh and copy it there)"
+		fi
 		tool tools/tools/rp1cam rp1cam usr/local/bin/rp1cam
 	fi
 }

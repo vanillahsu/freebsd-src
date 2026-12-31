@@ -35,6 +35,7 @@ cd src/tools/rpi
 | `firmware-rpi5-bluetooth/` | 藍牙晶片韌體 | [firmware-rpi5-bluetooth/README.md](firmware-rpi5-bluetooth/README.md) |
 | `mesa-rpi5/distfiles/` | Mesa、libdrm、bison 與 Python 套件的原始檔,以及連結用的五個 FreeBSD 套件(`wayland`、`wayland-protocols`、`libffi`、`libepoll-shim`、`libglvnd`) | 各專案的官方發行檔,PyPI,`pkg.freebsd.org`(`FreeBSD:16:aarch64`) |
 | `rpi5-test-kernel/rpi5-kms-test.txz` | 編譯好的 Mesa 與 GPU 測試,由 `mesa-rpi5/build.sh` 產生;沒有它也能做映像,只是沒有 OpenGL ES;有登入畫面與桌面的映像(`-P`)一定要有 | 自己編譯 |
+| `rpi5-test-kernel/rpi5-vulkan-test.txz` | 編譯好的 Vulkan 驅動(`v3dv`)與測試(`vkgfxtest`、`vkwsi`),以 `WITH_VULKAN=1` 執行 `mesa-rpi5/build.sh` 產生後複製到該目錄;沒有它也能做映像,只是不含 `v3dv` 驅動 | 自己編譯 |
 
 只做 Pi 5 映像時執行 `./setup.sh`;其他情況用 `./setup.sh rpi4` 或 `./setup.sh mesa`。
 
