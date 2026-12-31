@@ -201,6 +201,128 @@ cywfmDataIsEapol(const uint8_t *pkt, size_t len)
 	    ((unsigned)pkt[12] << 8 | pkt[13]) == CYWFM_ETHERTYPE_EAPOL);
 }
 
+static uint32_t
+cywfmDataBe32(const uint8_t *p)
+{
+
+	return ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
+	    (uint32_t)p[2] << 8 | p[3]);
+}
+
+/*
+ * Look at a packet of pktLen bytes for the chip, whose first len bytes are at
+ * pkt (CYWFM_TCP_HDR_MAX of them, or the whole packet).
+ */
+void
+cywfmDataTcpParse(const uint8_t *pkt, size_t len, size_t pktLen,
+    struct cywfmTcpInfo *info)
+{
+	const uint8_t *addr, *ip, *opt, *tcp;
+	size_t addrLen, ipLen, left;
+	unsigned int type;
+
+	memset(info, 0, sizeof(*info));
+	info->kind = CYWFM_TCP_NONE;
+	if (len < CYWFM_ETHER_HDR)
+		return;
+	type = (unsigned)pkt[12] << 8 | pkt[13];
+	ip = pkt + CYWFM_ETHER_HDR;
+	left = len - CYWFM_ETHER_HDR;
+	if (type == 0x0800) {
+		if (left < 20 || ip[9] != 6)
+			return;
+		info->kind = CYWFM_TCP_UNKNOWN;
+		/* Options, or a fragment. */
+		if (ip[0] != 0x45 || (ip[6] & 0x3f) != 0 || ip[7] != 0)
+			return;
+		info->tos = ip[1];
+		ipLen = (size_t)ip[2] << 8 | ip[3];
+		addr = ip + 12;
+		addrLen = 8;
+		tcp = ip + 20;
+	} else if (type == 0x86dd) {
+		if (left < 40)
+			return;
+		if (ip[6] != 6) {
+			/* TCP may follow an extension header. */
+			if (ip[6] != 17 && ip[6] != 58)
+				info->kind = CYWFM_TCP_UNKNOWN;
+			return;
+		}
+		info->kind = CYWFM_TCP_UNKNOWN;
+		info->tos = (uint8_t)(ip[0] << 4 | ip[1] >> 4);
+		ipLen = 40 + ((size_t)ip[4] << 8 | ip[5]);
+		addr = ip + 8;
+		addrLen = 32;
+		tcp = ip + 40;
+	} else
+		return;
+	left -= (size_t)(tcp - ip);
+	if (left < 20 || ipLen > pktLen - CYWFM_ETHER_HDR)
+		return;
+	info->hdrLen = (uint8_t)((tcp[12] >> 4) * 4);
+	if (info->hdrLen < 20 || info->hdrLen > left)
+		return;
+	info->kind = CYWFM_TCP_OTHER;
+	memcpy(info->flow, pkt, CYWFM_ETHER_HDR);
+	memcpy(info->flow + CYWFM_ETHER_HDR, addr, addrLen);
+	memcpy(info->flow + CYWFM_ETHER_HDR + 32, tcp, 4);
+	info->seq = cywfmDataBe32(tcp + 4);
+	info->ack = cywfmDataBe32(tcp + 8);
+	info->win = (uint16_t)(tcp[14] << 8 | tcp[15]);
+	/* Payload, or a flag beside ACK (the low bits of byte 12 are flags). */
+	if (ipLen != (size_t)(tcp - ip) + info->hdrLen ||
+	    (tcp[12] & 0x0f) != 0 || tcp[13] != 0x10)
+		return;
+	/* No option, or NOP, NOP, timestamp as every stack sends it. */
+	opt = tcp + 20;
+	if (info->hdrLen != 20 && (info->hdrLen != 32 || opt[0] != 1 ||
+	    opt[1] != 1 || opt[2] != 8 || opt[3] != 10))
+		return;
+	info->kind = CYWFM_TCP_ACK;
+}
+
+/* Can a and b belong to one direction of the same connection? */
+bool
+cywfmDataTcpSameFlow(const struct cywfmTcpInfo *a,
+    const struct cywfmTcpInfo *b)
+{
+
+	if (a->kind == CYWFM_TCP_NONE || b->kind == CYWFM_TCP_NONE)
+		return (false);
+	if (a->kind == CYWFM_TCP_UNKNOWN || b->kind == CYWFM_TCP_UNKNOWN)
+		return (true);
+	return (memcmp(a->flow, b->flow, sizeof(a->flow)) == 0);
+}
+
+/* A duplicate ACK of prev: the sender counts them, so none may go. */
+bool
+cywfmDataAckIsDup(const struct cywfmTcpInfo *prev,
+    const struct cywfmTcpInfo *ack)
+{
+
+	return (prev->kind == CYWFM_TCP_ACK && ack->kind == CYWFM_TCP_ACK &&
+	    prev->ack == ack->ack && prev->win == ack->win);
+}
+
+/*
+ * Says ack all that old does?  Both are pure ACKs of the same connection
+ * with no data between them, and ack acknowledges more, or the same with
+ * another window.
+ */
+bool
+cywfmDataAckReplaces(const struct cywfmTcpInfo *ack,
+    const struct cywfmTcpInfo *old)
+{
+	uint32_t more = ack->ack - old->ack;
+
+	if (ack->kind != CYWFM_TCP_ACK || old->kind != CYWFM_TCP_ACK ||
+	    !cywfmDataTcpSameFlow(ack, old) || ack->seq != old->seq ||
+	    ack->tos != old->tos || ack->hdrLen != old->hdrLen)
+		return (false);
+	return (more != 0 ? more < 0x80000000u : ack->win != old->win);
+}
+
 /*
  * Which message of the handshakes an EAPOL-Key frame is, for a debug
  * line; NULL when it is no EAPOL-Key frame of descriptor type RSN (2) or

@@ -147,6 +147,7 @@ struct cywfmDataStats {
 	uint64_t	rxBytes;
 	unsigned int	txQueued;	/* in the transmit queue now */
 	unsigned int	txQueuePeak;
+	unsigned int	txAcksMerged;	/* ACKs replaced by a later one */
 	unsigned int	txDrop[CYWFM_TXD_NUM];
 	unsigned int	txFullWhy[CYWFM_TXFULL_NUM];	/* of txDrop QFULL */
 	unsigned int	rxDrop[CYWFM_RXD_NUM];
@@ -154,6 +155,41 @@ struct cywfmDataStats {
 	unsigned int	flowStarts;
 };
 
+/*
+ * What a packet for the chip is to the merging of TCP acknowledgements:
+ * a pure ACK (no payload, no flag but ACK, no option but the timestamp),
+ * another segment of a known connection, or something whose connection
+ * cannot be told (fragments, IP options), which counts as any connection.
+ */
+enum cywfmTcpKind {
+	CYWFM_TCP_NONE = 0,		/* no TCP */
+	CYWFM_TCP_UNKNOWN,
+	CYWFM_TCP_OTHER,
+	CYWFM_TCP_ACK
+};
+
+/* Ethernet, IPv6 and TCP header with all options. */
+#define	CYWFM_TCP_HDR_MAX	(CYWFM_ETHER_HDR + 40 + 60)
+
+struct cywfmTcpInfo {
+	enum cywfmTcpKind kind;
+	uint8_t		flow[CYWFM_ETHER_HDR + 32 + 4];	/* Ethernet header,
+					   addresses and ports, rest 0 */
+	uint8_t		tos;
+	uint8_t		hdrLen;		/* TCP header */
+	uint16_t	win;
+	uint32_t	seq;
+	uint32_t	ack;
+};
+
+void	cywfmDataTcpParse(const uint8_t *pkt, size_t len, size_t pktLen,
+	    struct cywfmTcpInfo *info);
+bool	cywfmDataTcpSameFlow(const struct cywfmTcpInfo *a,
+	    const struct cywfmTcpInfo *b);
+bool	cywfmDataAckIsDup(const struct cywfmTcpInfo *prev,
+	    const struct cywfmTcpInfo *ack);
+bool	cywfmDataAckReplaces(const struct cywfmTcpInfo *ack,
+	    const struct cywfmTcpInfo *old);
 enum cywfmDataResult cywfmBdcParse(const uint8_t *buf, size_t len,
 	    struct cywfmBdcHdr *hdr);
 enum cywfmDataResult cywfmDataTxFrame(uint8_t *buf, size_t bufSize,

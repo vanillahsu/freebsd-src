@@ -24,6 +24,15 @@
  * packet is counted once, as sent or dropped with its reason
  * (cywfm_data.c).
  *
+ * TCP acknowledgements: while the station receives at full speed the
+ * chip takes fewer small packets than TCP makes ACKs, and a full queue
+ * then loses every kind of packet.  So a pure ACK takes the place of
+ * the last packet of its connection in the queue when that is a pure ACK
+ * too and says nothing the new one does not (cywfmDataAckReplaces());
+ * the order within the connection stays, and so do duplicate ACKs and
+ * those with SACK blocks.  hw.cywfm.tx_ack_merge=0 turns it off.  The
+ * firmware's own thinning is off (hw.cywfm.fw_ack_ratio, cywfm_fwinit.c).
+ *
  * Key gate: wpa_supplicant reports the station connected as soon as
  * its key ioctls return, while the key still waits for the key task
  * (cywfm_keys.c).  A packet that reached the firmware before the
@@ -72,6 +81,13 @@ SYSCTL_U64(_hw_cywfm, OID_AUTO, rx_bytes, CTLFLAG_RD,
     &cywfmSc.dataStats.rxBytes, 0, "Bytes of those packets");
 SYSCTL_UINT(_hw_cywfm, OID_AUTO, tx_queued, CTLFLAG_RD,
     &cywfmSc.dataStats.txQueued, 0, "Packets in the transmit queue");
+static int	cywfmTxAckMerge = 1;
+SYSCTL_INT(_hw_cywfm, OID_AUTO, tx_ack_merge, CTLFLAG_RWTUN,
+    &cywfmTxAckMerge, 0,
+    "1: a TCP ACK takes the place of an older one still queued; 0: never");
+SYSCTL_UINT(_hw_cywfm, OID_AUTO, tx_acks_merged, CTLFLAG_RD,
+    &cywfmSc.dataStats.txAcksMerged, 0,
+    "TCP ACKs dropped because a later one took their place");
 SYSCTL_UINT(_hw_cywfm, OID_AUTO, tx_queue_peak, CTLFLAG_RD,
     &cywfmSc.dataStats.txQueuePeak, 0, "Most packets queued at once");
 SYSCTL_UINT(_hw_cywfm, OID_AUTO, flow_stops, CTLFLAG_RD,
@@ -213,6 +229,66 @@ cywfmIfTxNext(struct cywfmSoftc *sc, u_int *slot, uint8_t *ifIdx)
 	return (m);
 }
 
+static void
+cywfmIfTcpInfo(const struct mbuf *m, struct cywfmTcpInfo *info)
+{
+	uint8_t hdr[CYWFM_TCP_HDR_MAX];
+	size_t len = MIN((size_t)m->m_pkthdr.len, sizeof(hdr));
+
+	m_copydata(m, 0, (int)len, hdr);
+	cywfmDataTcpParse(hdr, len, m->m_pkthdr.len, info);
+}
+
+/*
+ * Under sc->txMtx: put the pure ACK m where an older one waits in the
+ * queue of ifc.  Returns the older one, for the caller to free, or NULL
+ * when there is none to replace and m is not queued.
+ */
+static struct mbuf *
+cywfmIfAckMerge(struct cywfmSoftc *sc, struct cywfmIf *ifc, struct mbuf *m)
+{
+	struct cywfmTcpInfo ack, info, last;
+	struct mbuf *before, *old, *prev, *q;
+	bool dup;
+
+	mtx_assert(&sc->txMtx, MA_OWNED);
+	/* Behind the key gate packets are counted: leave them alone. */
+	if (cywfmTxAckMerge == 0 || ifc->txGate || mbufq_len(&ifc->txQ) == 0)
+		return (NULL);
+	cywfmIfTcpInfo(m, &ack);
+	if (ack.kind != CYWFM_TCP_ACK)
+		return (NULL);
+	memset(&last, 0, sizeof(last));
+	before = old = prev = NULL;
+	dup = false;
+	STAILQ_FOREACH(q, &ifc->txQ.mq_head, m_stailqpkt) {
+		cywfmIfTcpInfo(q, &info);
+		if (cywfmDataTcpSameFlow(&ack, &info)) {
+			/* No merge past a packet that may be of this one. */
+			old = info.kind == CYWFM_TCP_UNKNOWN ? NULL : q;
+			if (old != NULL) {
+				dup = cywfmDataAckIsDup(&last, &info);
+				last = info;
+			}
+			before = prev;
+		}
+		prev = q;
+	}
+	if (old == NULL || dup || !cywfmDataAckReplaces(&ack, &last))
+		return (NULL);
+	if (before == NULL) {
+		STAILQ_REMOVE_HEAD(&ifc->txQ.mq_head, m_stailqpkt);
+		STAILQ_INSERT_HEAD(&ifc->txQ.mq_head, m, m_stailqpkt);
+	} else {
+		STAILQ_REMOVE_AFTER(&ifc->txQ.mq_head, before, m_stailqpkt);
+		STAILQ_INSERT_AFTER(&ifc->txQ.mq_head, before, m,
+		    m_stailqpkt);
+	}
+	old->m_nextpkt = NULL;
+	sc->dataStats.txAcksMerged++;
+	return (old);
+}
+
 /*
  * Queue an 802.3 frame of vap for the chip and wake the poll thread.
  * Returns 0 when the queue took the frame, else the errno for the
@@ -227,6 +303,7 @@ cywfmIfEnqueue(struct cywfmSoftc *sc, const struct ieee80211vap *vap,
     struct mbuf *m)
 {
 	struct cywfmIf *ifc;
+	struct mbuf *old;
 	enum cywfmTxDrop drop;
 	int slot;
 
@@ -238,6 +315,13 @@ cywfmIfEnqueue(struct cywfmSoftc *sc, const struct ieee80211vap *vap,
 		sc->dataStats.txDrop[CYWFM_TXD_PORT]++;
 		mtx_unlock(&sc->txMtx);
 		return (EACCES);
+	}
+	if (vap->iv_opmode == IEEE80211_M_STA && ifc != NULL &&
+	    ifc->ifRunning &&
+	    (old = cywfmIfAckMerge(sc, ifc, m)) != NULL) {
+		mtx_unlock(&sc->txMtx);
+		m_freem(old);
+		return (0);
 	}
 	drop = cywfmDataTxAdmit(&sc->dataStats, m->m_pkthdr.len,
 	    ifc != NULL && ifc->ifRunning, CYWFM_TXQ_MAX);

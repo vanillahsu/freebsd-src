@@ -40,6 +40,10 @@
 				    CYWFM_CLM_HDR_LEN)
 
 SYSCTL_DECL(_hw_cywfm);
+static int	cywfmFwAckRatio = 0;
+SYSCTL_INT(_hw_cywfm, OID_AUTO, fw_ack_ratio, CTLFLAG_RDTUN, &cywfmFwAckRatio,
+    0, "TCP ACK thinning by the firmware, set at load (0: none; -1: as the "
+    "firmware has it) (loader tunable)");
 SYSCTL_STRING(_hw_cywfm, OID_AUTO, fw_version, CTLFLAG_RD, cywfmSc.fwVersion,
     sizeof(cywfmSc.fwVersion), "Version string of the running firmware");
 SYSCTL_STRING(_hw_cywfm, OID_AUTO, mac, CTLFLAG_RD, cywfmSc.macText,
@@ -68,6 +72,32 @@ static const struct {
 	{ "bus:txglom", 0, "receive path takes no aggregated frames" },
 };
 
+/*
+ * The firmware drops TCP acknowledgements waiting in it: with its own
+ * ack_ratio of 2 (CYW43455, 7.45.286) one packet of three got through.  It
+ * takes short segments with data for acknowledgements too.  ssh(1) announces
+ * its receive window in such segments; without them the sender stopped until
+ * the retransmit timeout, and a transfer to the machine ran at a quarter of
+ * the speed.  So the thinning is turned off and the transmit queue merges
+ * acknowledgements instead (cywfm_ifnet.c), which looks at the payload.  A
+ * firmware without the variable is no reason to stop.
+ */
+static void
+cywfmFwAckRatioSet(struct cywfmSoftc *sc)
+{
+	int error;
+
+	if (cywfmFwAckRatio < 0)
+		return;
+	error = cywfmVarSetInt(sc, "ack_ratio", (uint32_t)cywfmFwAckRatio);
+	if (error != 0)
+		printf("cywfm: ack_ratio not set (error %d), left as the "
+		    "firmware has it\n", error);
+	else
+		printf("cywfm: set ack_ratio = %d (TCP ACK thinning by the "
+		    "firmware)\n", cywfmFwAckRatio);
+}
+
 int
 cywfmFwSettings(struct cywfmSoftc *sc)
 {
@@ -86,6 +116,7 @@ cywfmFwSettings(struct cywfmSoftc *sc)
 		printf("cywfm: set %s = %u (%s)\n", cywfmSettings[i].name,
 		    value, reason);
 	}
+	cywfmFwAckRatioSet(sc);
 	cywfmBtcRead(sc);	/* read only, never fails the load */
 	return (0);
 }
