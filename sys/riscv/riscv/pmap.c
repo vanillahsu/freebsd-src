@@ -114,6 +114,7 @@
 
 #include "opt_ddb.h"
 #include "opt_pmap.h"
+#include "opt_vm.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -1791,6 +1792,16 @@ _pmap_alloc_l3(pmap_t pmap, vm_pindex_t ptepindex, struct rwlock **lockp)
 	m->pindex = ptepindex;
 
 	/*
+	 * Because of RISC-V's weak memory consistency model, we must have a
+	 * barrier here to ensure that the stores for zeroing "m", whether by
+	 * pmap_zero_page() or an earlier function, are visible before adding
+	 * "m" to the page table.  Otherwise, a page table walk by another
+	 * processor's MMU could see the mapping to "m" and a stale, non-zero
+	 * PTE within "m".
+	 */
+	fence();
+
+	/*
 	 * Map the pagetable page into the process address space, if
 	 * it isn't already there.
 	 */
@@ -2064,6 +2075,8 @@ pmap_growkernel_nopanic(vm_offset_t addr)
 			pn = (paddr / PAGE_SIZE);
 			entry = (PTE_V);
 			entry |= (pn << PTE_PPN0_S);
+			/* See the fence() in _pmap_alloc_l3(). */
+			fence();
 			pmap_store(l1, entry);
 			pmap_distribute_l1(kernel_pmap,
 			    pmap_l1_index(kernel_vm_end), entry);
@@ -2090,6 +2103,8 @@ pmap_growkernel_nopanic(vm_offset_t addr)
 		pn = (paddr / PAGE_SIZE);
 		entry = (PTE_V);
 		entry |= (pn << PTE_PPN0_S);
+		/* See the fence() in _pmap_alloc_l3(). */
+		fence();
 		pmap_store(l2, entry);
 
 		pmap_invalidate_page(kernel_pmap, kernel_vm_end);
@@ -2491,7 +2506,6 @@ out:
 	PV_STAT(atomic_add_int(&pv_entry_spare, -(Ln_ENTRIES - 1)));
 }
 
-#if VM_NRESERVLEVEL > 0
 static void
 pmap_pv_promote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
     struct rwlock **lockp)
@@ -2522,7 +2536,6 @@ pmap_pv_promote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 		pmap_pvh_free(&m->md, pmap, va);
 	} while (va < va_last);
 }
-#endif /* VM_NRESERVLEVEL > 0 */
 
 /*
  * Create the PV entry for a 2MB page mapping.  Always returns true unless the
@@ -2577,8 +2590,9 @@ pmap_remove_kernel_l2(pmap_t pmap, pt_entry_t *l2, vm_offset_t va)
 		pagezero(PHYS_TO_DMAP(ml3pa));
 
 	/*
-	 * Demote the mapping.
+	 * Demote the mapping.  See the fence() in _pmap_alloc_l3().
 	 */
+	fence();
 	oldl2 = pmap_load_store(l2, newl2);
 	KASSERT(oldl2 == 0, ("%s: found existing mapping at %p: %#lx",
 	    __func__, l2, oldl2));
@@ -3113,6 +3127,8 @@ pmap_demote_l1(pmap_t pmap, pd_entry_t *l1, vm_offset_t va)
 	 * subset of the demoted range is modified.
 	 */
 	newl1 = ((l2phys / PAGE_SIZE) << PTE_PPN0_S) | PTE_V;
+	/* See the fence() in _pmap_alloc_l3(). */
+	fence();
 	pmap_store(l1, newl1);
 
 	counter_u64_add(pmap_l1_demotions, 1);
@@ -3215,8 +3231,9 @@ pmap_demote_l2_locked(pmap_t pmap, pd_entry_t *l2, vm_offset_t va,
 		reserve_pv_entries(pmap, Ln_ENTRIES - 1, lockp);
 
 	/*
-	 * Demote the mapping.
+	 * Demote the mapping.  See the fence() in _pmap_alloc_l3().
 	 */
+	fence();
 	pmap_store(l2, newl2);
 
 	/*
@@ -3231,7 +3248,6 @@ pmap_demote_l2_locked(pmap_t pmap, pd_entry_t *l2, vm_offset_t va,
 	return (true);
 }
 
-#if VM_NRESERVLEVEL > 0
 static bool
 pmap_promote_l2(pmap_t pmap, pd_entry_t *l2, vm_offset_t va, vm_page_t ml3,
     struct rwlock **lockp)
@@ -3345,7 +3361,24 @@ pmap_promote_l2(pmap_t pmap, pd_entry_t *l2, vm_offset_t va, vm_page_t ml3,
 	    pmap);
 	return (true);
 }
+
+/*
+ * Returns a reservation level if the given page belongs to a fully populated
+ * reservation and -1 otherwise.  An unmanaged fictitious page, which cannot
+ * have an underlying reservation, is treated as if it belongs to a fully
+ * populated level 0 reservation.
+ */
+static inline int
+pmap_level_iffullpop(vm_page_t m)
+{
+	if (__predict_true((m->flags & PG_FICTITIOUS) == 0)) {
+#if VM_NRESERVLEVEL > 0
+		return (vm_reserv_level_iffullpop(m));
 #endif
+	} else if ((m->oflags & VPO_UNMANAGED) != 0)
+		return (0);
+	return (-1);
+}
 
 /*
  *	Insert the given physical page (p) at
@@ -3580,12 +3613,9 @@ validate:
 		pmap_store(l3, new_l3);
 	}
 
-#if VM_NRESERVLEVEL > 0
 	if (mpte != NULL && mpte->ref_count == Ln_ENTRIES &&
-	    (m->flags & PG_FICTITIOUS) == 0 &&
-	    vm_reserv_level_iffullpop(m) == 0)
+	    pmap_level_iffullpop(m) == 0)
 		(void)pmap_promote_l2(pmap, l2, va, mpte, &lock);
-#endif
 
 	rv = KERN_SUCCESS;
 out:
@@ -3638,6 +3668,8 @@ pmap_enter_2mpage(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
 	    pmap_memattr_bits(m->md.pv_memattr));
 	if ((m->oflags & VPO_UNMANAGED) == 0)
 		new_l2 |= PTE_SW_MANAGED;
+	else
+		new_l2 |= PTE_A;
 	if ((prot & VM_PROT_EXECUTE) != 0)
 		new_l2 |= PTE_X;
 	if (va < VM_MAXUSER_ADDRESS)
@@ -3977,6 +4009,8 @@ pmap_enter_quick_locked(pmap_t pmap, vm_offset_t va, vm_page_t m,
 		newl3 |= PTE_X;
 	if ((m->oflags & VPO_UNMANAGED) == 0)
 		newl3 |= PTE_SW_MANAGED;
+	else
+		newl3 |= PTE_A;
 	if (va < VM_MAX_USER_ADDRESS)
 		newl3 |= PTE_U;
 
@@ -3989,15 +4023,13 @@ pmap_enter_quick_locked(pmap_t pmap, vm_offset_t va, vm_page_t m,
 
 	pmap_store(l3, newl3);
 
-#if VM_NRESERVLEVEL > 0
 	/*
 	 * If both the PTP and the reservation are fully populated, then attempt
 	 * promotion.
 	 */
 	if ((prot & VM_PROT_NO_PROMOTE) == 0 &&
 	    (mpte == NULL || mpte->ref_count == Ln_ENTRIES) &&
-	    (m->flags & PG_FICTITIOUS) == 0 &&
-	    vm_reserv_level_iffullpop(m) == 0) {
+	    pmap_level_iffullpop(m) == 0) {
 		if (l2 == NULL)
 			l2 = pmap_l2(pmap, va);
 
@@ -4008,7 +4040,6 @@ pmap_enter_quick_locked(pmap_t pmap, vm_offset_t va, vm_page_t m,
 		if (pmap_promote_l2(pmap, l2, va, mpte, lockp))
 			mpte = NULL;
 	}
-#endif
 
 	return (mpte);
 }
