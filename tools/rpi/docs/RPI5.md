@@ -40,6 +40,7 @@
 | Vulkan 清除畫面與視窗顯示(desktop-12,測試程式 `10a1acf5a6f`,2026-12-30) | `RPI5-NODEBUG`,四個 GPU 設定都開啟,經 Vulkan loader 載入 Mesa `v3dv`。`vkgfxtest`:以 render pass 清除 256×256 圖片後讀回,3 次的每個像素都正確。`vkwsi`:在 labwc 桌面開 320×240 視窗,600 張在 10.00 秒內全部送出(每秒 60 張),另外 5 次各 60 張也都送出。沒有失敗的工作、重設或 MMU 錯誤。視窗顏色於 2026-12-31 在 desktop-13 以目視確認正常 |
 | Vulkan 長時間執行(desktop-12,2026-12-30) | `RPI5-NODEBUG`,四個 GPU 設定都開啟,60 分鐘通過。兩組程式同時反覆執行:一組是間接運算與計時查詢、基本測試、三角形繪圖(含頂點與片段著色器)和清除畫面,共 897 輪;另一組是 TFU 複製、OpenGL ES 的 mipmap 和三角形繪圖,共 882 輪。約 82 萬個 GPU 工作,沒有失敗、重設或 MMU 錯誤,每輪的輸出都正確。速度沒有變慢,可用記憶體沒有持續減少,溫度最高 59.1 °C,沒有降頻或欠壓。3D 遊戲等大型程式與更長的時間未測 |
 | A/B 更新 desktop-13(`29cbd512552`,2026-12-31) | `RPI5-NODEBUG`。更新後自動確認並成為預設系統。開機後的設定符合預期:`hw.cywfm.fw_ack_ratio` 為 0、`tx_ack_merge` 為 1、`join_fw_wait_ms` 為 1000,`wlan0` 的 `scanvalid` 為 10,四個 GPU 設定都是 1。Wi-Fi 以 `ssh` 連續傳輸 60 分鐘通過(見「`ssh` 接收很慢」)。登入畫面以 GPU 繪圖,開機後自己出現,密碼錯誤時不能登入,登出後可以再登入,GPU 沒有失敗的工作、重設或 MMU 錯誤。第二個帳號可以登入;改用 CPU 繪製也正常。以 `pkill -KILL` 結束 `sddm`:第一次後改用 CPU 繪製,第三次後停止並回到文字畫面。把失敗次數設為 2 後重新開機,會停在文字畫面。後兩項是模擬的失敗,沒有測過真的當機 |
+| A/B 更新 desktop-14(`14be93748e7`,2026-12-31) | `RPI5-NODEBUG`,含上游 `03851035eaa` 的合併。更新後自動確認並成為預設系統,四個 GPU 設定都是 1。RP1 的 SRAM 可以對映:`shmem@ff00` 出現在 `devinfo -v`(還沒有驅動使用它)。映像內的 Vulkan 驅動不必另外指定路徑:`vkgfxtest` 選到 V3D 7.1.10.2,全部通過,`vkwsi` 視窗顏色正常,核心訊息沒有 GPU 錯誤。Hailo 以 `kill -9` 結束程式 200 次都能繼續使用(見「執行模型」)。Wi-Fi 連續加入 40 次都連上(見「Wi-Fi」)。相機預覽正常 |
 | HEVC 解碼器與 IOMMU 驅動(`rpi_hevc`、`bcm2712_iommu`,2026-12-30) | `RPI5-NODEBUG`,只測載入、讀取與卸載,**還不能解碼影片**。`rpi_hevc` 預設停用;設 `hw.rpi_hevc.enable=1` 後狀態為 `ready`,韌體回報時脈約 910 MHz,`/dev/hevc0` 出現;兩種設定都能正常卸載。設 `hw.bcm2712_iommu.enable=1` 後讀取三個 IOMMU 的暫存器沒有當機:`CTRL` 都是 0(關閉),`ADDR_CAP` 都是 `0xfff`。沒有寫入 IOMMU,也沒有讀取解碼器與快取控制器的暫存器 |
 
 ## 建置
@@ -491,6 +492,7 @@ hw.cywfm.poll_ms="1"
     | 認證逾時 | 31 次 | 13 次,都由晶片重試成功 |
 
     舊做法沒連上的那次,`wpa_supplicant` 在 40 秒內沒有送出加入要求,和這項修改無關,多半是下一項的原因。其他頻道還沒有用新做法重複測試。
+  - 2026-12-31 在 desktop-14 以預設設定連續加入 40 次都連上,平均 3.9 秒、最久 5 秒。其中 27 次有認證逾時,共 29 次,都由晶片重試成功,驅動沒有重新加入(`join_agains` 為 0)。
   - 掃描偶爾會漏掉訊號很強的基地台,之後最多約 60 秒不會送出加入。2026-12-31 在實機第 149 頻道固定連同一個基地台時,第 33 次加入遇到:那次掃描正常結束,但沒有那個基地台。`wpa_supplicant` 每 5 秒再要求掃描,核心在 60 秒內都直接回覆同一份舊結果,晶片沒有真的再掃描;改用 `ifconfig wlan0 scan` 才找到並連上。
     - `rpi5-wifi-up.sh` 因此把保留時間設為核心允許的最小值:`ifconfig wlan0 scanvalid 10`。實機上找一個不存在的基地台 45 秒:設為 60 時,開頭之後沒有再掃描;設為 10 時約每 13 秒掃描一次。還沒有在新設定下遇到自然發生的漏掉。
     - 晶片為什麼漏掉基地台還不知道。平常不固定基地台,漏掉一個時還可以連同名的其他基地台。
@@ -680,7 +682,7 @@ dmesg | grep v3d
 - 運算工作(`SUBMIT_CSD`)與 multisync 已實作,驅動預設關閉(新 Pi 5 映像已在 `loader.conf` 設為 1)。載入 `v3d` 前設定 `hw.v3d.csd=1`、`hw.v3d.multisync=1` 才會開啟;Mesa 的 OpenGL 驅動偵測到後也可能使用它們。
 - TFU 已實作,驅動預設關閉(新 Pi 5 映像已在 `loader.conf` 設為 1),載入前設定 `hw.v3d.tfu=1` 才會開啟。
 - CPU queue(`hw.v3d.cpu_queue`):驅動預設關閉(新 Pi 5 映像已在 `loader.conf` 設為 1);計時查詢(`TIMESTAMP_QUERY`、`RESET_TIMESTAMP_QUERY`、`COPY_TIMESTAMP_QUERY`)與間接運算(`INDIRECT_CSD`)已實作,2026-12-30 於實機通過,連續執行 60 分鐘也通過;效能查詢仍回傳 `EOPNOTSUPP`。
-- Vulkan(Mesa `v3dv`,以 `WITH_VULKAN=1` 建置)需要上述四個設定都開啟。桌面映像裡有 Vulkan loader;建置出的 `rpi5-vulkan-test.txz` 含驅動與 `vkgfxtest`、`vkwsi` 兩個測試,執行方式見程式開頭的說明;映像建置時若 `rpi5-test-kernel/rpi5-vulkan-test.txz` 存在,會將驅動與 ICD JSON 裝進映像(`/usr/local/rpi5-vulkan` 與 `/usr/local/share/vulkan/icd.d/broadcom_icd.aarch64.json`),沒有時則不含。desktop-13 以前的映像都不含 `v3dv` 驅動。
+- Vulkan(Mesa `v3dv`,以 `WITH_VULKAN=1` 建置)需要上述四個設定都開啟。桌面映像裡有 Vulkan loader;建置出的 `rpi5-vulkan-test.txz` 含驅動與 `vkgfxtest`、`vkwsi` 兩個測試,執行方式見程式開頭的說明;映像建置時若 `rpi5-test-kernel/rpi5-vulkan-test.txz` 存在,會將驅動與 ICD JSON 裝進映像(`/usr/local/rpi5-vulkan` 與 `/usr/local/share/vulkan/icd.d/broadcom_icd.aarch64.json`),沒有時則不含。desktop-14 起的映像含 `v3dv` 驅動,已在實機測過;desktop-13 以前的都不含。
 - 還沒有的功能會如實回報為不支援:timeline syncobj。
 - libdrm 在 FreeBSD 上只認 PCI 裝置,需要套用 `libdrm-rpi5/libdrm-2.4.134-freebsd-platform.patch`。它讀取 `hw.dri.0.busid` 與 `hw.dri.0.compatible`。
 - 測試程式:`src/tools/tools/v3dtest/` 的 `drmtest.c`(緩衝區)、`drmjob.c`(工作與同步)、`drmcsd.c`(運算工作與 multisync)、`drmtfu.c`(TFU、CPU queue 與 syncobj 描述子的介面)、`drmcpu.c`(CPU 計時查詢與間接運算),以及 `libdrm-rpi5/drm-check.c`(libdrm)。
@@ -840,7 +842,7 @@ hailortcli fw-logger /tmp/hailo.log.bin    # 韌體的記錄檔,是二進位格�
 
 2026-12-28 在實機(`RPI5-NODEBUG`)測過 `shortcut_net`(輸出等於輸入,逐位元組比對)與 `resnet_v1_18`(影像辨識,答案正確)。錯誤處理(韌體不回應、強制重設、記憶體上限等)只在 QEMU 用模擬的裝置測過。兩個模型交替執行 60 分鐘也通過,期間讀取的檔案內容不變;更長的時間、兩個以上的模型未測。
 
-2026-12-30 在實機反覆以 `kill -9` 結束交替執行兩個模型的程式,第 3 次後卡片停用:韌體回報已停止,但第 2 與第 16 號通道仍在執行(兩者都還沒有傳輸),重設晶片也沒有清掉。第二次測試在第 48 次出現相同情況,當時的驅動試了 PCIe 功能重設(FLR),結果卡片從 PCIe 上消失(設定空間全部讀到 `ffffffff`),所以不使用 FLR。現在的做法是重設晶片讓韌體停下,再直接停止殘留的通道,最後自動重新載入韌體。同日在實機以 `kill -9` 結束程式 200 次,其中 2 次(第 127 與 164 次)碰到這個情況:請韌體重設網路與重設晶片都不夠,直接停止通道後恢復,`network_resets`、`forced_stops`、`channel_stops` 各為 2。200 次之後模型的輸出全部正確,沒有殘留的記憶體。
+2026-12-30 在實機反覆以 `kill -9` 結束交替執行兩個模型的程式,第 3 次後卡片停用:韌體回報已停止,但第 2 與第 16 號通道仍在執行(兩者都還沒有傳輸),重設晶片也沒有清掉。第二次測試在第 48 次出現相同情況,當時的驅動試了 PCIe 功能重設(FLR),結果卡片從 PCIe 上消失(設定空間全部讀到 `ffffffff`),所以不使用 FLR。現在的做法是重設晶片讓韌體停下,再直接停止殘留的通道,最後自動重新載入韌體。同日在實機以 `kill -9` 結束程式 200 次,其中 2 次(第 127 與 164 次)碰到這個情況:請韌體重設網路與重設晶片都不夠,直接停止通道後恢復,`network_resets`、`forced_stops`、`channel_stops` 各為 2。200 次之後模型的輸出全部正確,沒有殘留的記憶體。2026-12-31 在 desktop-14 再測 200 次,其中 3 次碰到這個情況,晶片每次都回應重設,之後模型的輸出正確,三個計數各為 3,`fw_timeouts` 為 0。「重設沒有回應時停用卡片」與計數繞回的處理只以模擬測過,實機還沒有遇到。
 
 2026-12-31 加上「傳輸沒做完就不算停止」後,在實機再測 200 次:第 164 次碰到相同情況(三個計數各為 1),直接停止通道後恢復,模型的輸出全部正確,沒有殘留的記憶體。停止時傳輸沒做完、以及自動重新載入韌體時剛好休眠或手動載入,只在虛擬機以模擬卡測過。同日以修改前的模組(正常傳輸的程式相同)交替執行兩個模型 180 分鐘,同時反覆讀取檔案:影格全部正確,沒有逾時、錯誤或漏掉的中斷,驅動的記憶體全部歸還,溫度約 44 到 48 °C。
 
