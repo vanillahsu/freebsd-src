@@ -1598,7 +1598,7 @@ out:
 static bool
 hailo_side_stop(struct hailo_softc *sc, bus_size_t off)
 {
-	uint32_t control, done;
+	uint32_t control, done, started;
 	bool ended;
 	int i;
 
@@ -1610,7 +1610,14 @@ hailo_side_stop(struct hailo_softc *sc, bus_size_t off)
 	    control | HAILO_CHANNEL_PAUSE);
 	for (i = 0;; i++) {
 		done = bus_read_4(sc->vdma, off + HAILO_CHANNEL_DONE);
-		ended = (done & 0xffff) == done >> 16;
+		started = done >> 16;
+		/*
+		 * At the end of the list the count of the started ones may be
+		 * at 0 again.  Not the other way round: none done and as many
+		 * started as the list has can be a whole list on its way.
+		 */
+		ended = (done & 0xffff) == started || (started == 0 &&
+		    (done & 0xffff) == HAILO_CHANNEL_SIZE(control));
 		if (ended || i == 20)
 			break;
 		pause_sbt("hailosd", SBT_1MS, 0, 0);
@@ -1719,7 +1726,7 @@ hailo_dma_stop(struct hailo_softc *sc)
 		 * PCIe function is no way out: after it the card did not
 		 * answer any more, until the next boot.
 		 */
-		if (hailo_soft_reset(sc) != 0 ||
+		if (hailo_soft_reset(sc, true) != 0 ||
 		    (!hailo_dma_quiet(sc) && !hailo_channels_stop(sc)))
 			stopped = false;
 		sc->polling = false;

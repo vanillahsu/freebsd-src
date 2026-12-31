@@ -94,7 +94,7 @@ bool	hailo_collect(struct hailo_softc *);
 bool	hailo_may_print(struct hailo_softc *);
 int	hailo_network_reset(struct hailo_softc *);
 bool	hailo_present(struct hailo_softc *);
-int	hailo_soft_reset(struct hailo_softc *);
+int	hailo_soft_reset(struct hailo_softc *, bool);
 int	hailo_wait(struct hailo_softc *, uint32_t, int, const char *);
 
 /* hailo_dma.c */

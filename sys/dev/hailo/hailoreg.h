@@ -58,6 +58,8 @@
 #define	HAILO_CHANNEL_CONTROL	0x0	/* Control (8 bit), ready (upper 16) */
 #define	 HAILO_CHANNEL_ACTIVE	0x00000001u
 #define	 HAILO_CHANNEL_PAUSE	0x00000002u	/* Stopped: this alone */
+/* Entries of the list as the counts show them: 0 is 65536 */
+#define	 HAILO_CHANNEL_SIZE(v)	((1u << ((v) >> 11 & 0x1f)) & 0xfffe)
 #define	 HAILO_CHANNEL_READY(v)	((v) >> 16)
 #define	 HAILO_CHANNEL_READY_S	16
 #define	HAILO_CHANNEL_DONE	0x4	/* Done (16 bit), started (upper 16) */

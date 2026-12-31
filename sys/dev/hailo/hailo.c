@@ -412,21 +412,33 @@ hailo_firmware_runs(struct hailo_softc *sc)
 	return (hailo_get_window(sc) == HAILO_ADDR_CONTROL);
 }
 
-/* Stop the running firmware, back to the boot code. */
+/*
+ * Stop the running firmware, back to the boot code.  "sure": fail unless it is
+ * certain that a firmware which ran does not run any more.
+ */
 int
-hailo_soft_reset(struct hailo_softc *sc)
+hailo_soft_reset(struct hailo_softc *sc, bool sure)
 {
-	int i;
+	int error, i;
 
+	sure = sure && hailo_firmware_runs(sc);
 	sc->reset_count++;
 	hailo_arm(sc, true);
 	bus_write_4(sc->fw, HAILO_FW_DOORBELL, HAILO_BELL_SOFT_RESET);
 	/*
 	 * No answer is fine if the boot code waits already: the window can
-	 * still be where the firmware had it when the last start failed.
+	 * still be where the firmware had it when the last start failed.  But
+	 * the boot status alone does not tell that a firmware has ended, it
+	 * may be the one from before its start.
 	 */
-	(void)hailo_wait(sc, HAILO_BOOT_INT_RESET, HAILO_BOOT_TIMEOUT,
+	error = hailo_wait(sc, HAILO_BOOT_INT_RESET, HAILO_BOOT_TIMEOUT,
 	    "soft reset");
+	if (error != 0 && sure) {
+		mtx_lock(&sc->mtx);
+		sc->fw_timeouts++;
+		mtx_unlock(&sc->mtx);
+		return (error);
+	}
 	for (i = 0; i < 100; i++) {
 		if (hailo_mem_read4(sc, HAILO_ADDR_BOOT_STATUS) ==
 		    HAILO_BOOT_WAITING) {
@@ -740,11 +752,11 @@ hailo_load_file(struct hailo_softc *sc)
 	if (error == 0) {
 		sc->running = false;
 		if (hailo_firmware_runs(sc))
-			error = hailo_soft_reset(sc);
+			error = hailo_soft_reset(sc, false);
 		else if (hailo_mem_read4(sc, HAILO_ADDR_BOOT_STATUS) !=
 		    HAILO_BOOT_WAITING)
 			/* Not expected, maybe the last start failed: try. */
-			(void)hailo_soft_reset(sc);
+			(void)hailo_soft_reset(sc, false);
 		if (error == 0)
 			error = hailo_boot(sc, &img);
 		if (error == 0)
