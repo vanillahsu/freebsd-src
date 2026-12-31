@@ -85,6 +85,11 @@
 - **EDID 取得**：
   - 透過 HDMI DDC（I2C `0x50`）或韌體介面（若可用）讀取 128–256 bytes EDID。
   - 建立 `EDID` blob property（immutable）掛於 `KMS_ID_CONNECTOR`，並解析 `mm_width` / `mm_height`、preferred mode 與支援解析度清單（取代目前寫死的單一 mode）。
+- **Pi 5 Rev 1.1 實機顯示節點與 HDMI 狀態（`ofwdump -a` / dmesg）**：
+  - 驗證環境：Raspberry Pi 5 Model B Rev 1.1，`FreeBSD 16.0-CURRENT #65 rpi5-support-n293303-14be93748e77`（`RPI5-NODEBUG`，`2026-12-31 19:30:01 CST`）。
+  - 顯示管線 DT 節點：`pixelvalve@7c410000`、`pixelvalve@7c411000`、`mop@7c500000`、`moplet@7c501000`、`hdmi@7c701400`、`hdmi@7c706400`、`hvs@107c580000`。
+  - HDMI DDC I2C 控制器節點：`i2c@7d508200`、`i2c@7d508280`。
+  - 實機 HDMI link mode 狀態：`bcm2712_hdmi_audio1` 偵測到 HDMI1 處於 HDMI 模式，`bcm2712_hdmi_audio0` 則回報 HDMI0 非處於 HDMI 模式。
 - **Connector 狀態與 Hotplug（HPD）**：
   - 監測 HDMI HPD 狀態，切換 `KMS_CONNECTED` / `KMS_DISCONNECTED`（目前固定 `KMS_CONNECTED`）。
   - 在狀態改變時更新 mode 清單、重新整理 `sc->info` / 輸出參數，並透過事件機制通知 userland（FreeBSD 端需配合 libudev/devd 或對應 hotplug 通知路徑）。
