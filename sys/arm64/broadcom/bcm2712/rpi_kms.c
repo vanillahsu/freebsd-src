@@ -166,6 +166,26 @@ struct kms_client {
 	struct selinfo		sel;
 };
 
+struct kms_softc;
+
+/*
+ * Backend hook seam for future HDMI EDID/HPD, modeset, and real vblank
+ * support.  Until hardware backends are implemented, kms_fb_backend_ops
+ * preserves the firmware-framebuffer copy behavior.
+ */
+struct kms_backend_ops {
+	uint32_t	(*detect)(struct kms_softc *sc);
+	int		(*get_modes)(struct kms_softc *sc,
+			    const struct kms_mode **modesp, uint32_t *countp,
+			    uint32_t *mm_widthp, uint32_t *mm_heightp);
+	int		(*check_mode)(struct kms_softc *sc,
+			    const struct kms_mode *mode);
+	int		(*set_mode)(struct kms_softc *sc,
+			    const struct kms_mode *mode);
+	int		(*enable_vblank)(struct kms_softc *sc);
+	void		(*disable_vblank)(struct kms_softc *sc);
+};
+
 struct kms_softc {
 	struct sx		lock;	/* All that has no other lock */
 	struct mtx		event_mtx;
@@ -175,6 +195,7 @@ struct kms_softc {
 	u_int			nclients;
 	struct kms_client	*master; /* May change the display */
 
+	const struct kms_backend_ops *backend;
 	struct fb_info		*info;	/* Of the console */
 	char			*screen; /* Its framebuffer, see kms_load() */
 	uint32_t		width;
@@ -1050,6 +1071,59 @@ kms_get_crtc(struct kms_softc *sc, struct kms_crtc *arg)
 	return (0);
 }
 
+static uint32_t
+kms_fb_detect(struct kms_softc *sc __unused)
+{
+	return (KMS_CONNECTED);
+}
+
+static int
+kms_fb_get_modes(struct kms_softc *sc, const struct kms_mode **modesp,
+    uint32_t *countp, uint32_t *mm_widthp, uint32_t *mm_heightp)
+{
+	*modesp = &sc->mode;
+	*countp = 1;
+	*mm_widthp = 0;
+	*mm_heightp = 0;
+	return (0);
+}
+
+static int
+kms_fb_check_mode(struct kms_softc *sc, const struct kms_mode *mode)
+{
+	if (mode->hdisplay != sc->mode.hdisplay ||
+	    mode->vdisplay != sc->mode.vdisplay)
+		return (EINVAL);
+	return (0);
+}
+
+static int
+kms_fb_set_mode(struct kms_softc *sc __unused,
+    const struct kms_mode *mode __unused)
+{
+	return (0);
+}
+
+static int
+kms_fb_enable_vblank(struct kms_softc *sc __unused)
+{
+	return (EOPNOTSUPP);
+}
+
+static void
+kms_fb_disable_vblank(struct kms_softc *sc __unused)
+{
+}
+
+static const struct kms_backend_ops kms_fb_backend_ops = {
+	.detect = kms_fb_detect,
+	.get_modes = kms_fb_get_modes,
+	.check_mode = kms_fb_check_mode,
+	.set_mode = kms_fb_set_mode,
+	.enable_vblank = kms_fb_enable_vblank,
+	.disable_vblank = kms_fb_disable_vblank,
+};
+
 static int
 kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
 {
@@ -1069,10 +1143,11 @@ kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
 		kms_off(sc);
 		return (0);
 	}
-	if (arg->count_connectors != 1 ||
-	    arg->mode.hdisplay != sc->mode.hdisplay ||
-	    arg->mode.vdisplay != sc->mode.vdisplay)
+	if (arg->count_connectors != 1)
 		return (EINVAL);
+	error = sc->backend->check_mode(sc, &arg->mode);
+	if (error != 0)
+		return (error);
 	error = copyin((void *)(uintptr_t)arg->set_connectors_ptr, &connector,
 	    sizeof(connector));
 	if (error != 0)
@@ -1082,6 +1157,11 @@ kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
 	fb = arg->fb_id == UINT32_MAX ? sc->fb : kms_fb_find(sc, arg->fb_id);
 	if (fb == NULL)
 		return (arg->fb_id == UINT32_MAX ? EINVAL : ENOENT);
+	/*
+	 * Note: kms_fb_covers() currently validates against the old dimensions
+	 * stored in sc.  When hardware mode switching is implemented, check
+	 * against the new mode dimensions instead.
+	 */
 	if (!kms_fb_covers(sc, fb, arg->x, arg->y))
 		return (ENOSPC);
 
@@ -1091,13 +1171,16 @@ kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
 	if (sc->master != client)
 		error = EACCES;
 	else {
-		sc->x = arg->x;
-		sc->y = arg->y;
-		sc->dpms = 0;
-		if (!sc->held)
-			kms_console_hold(sc);
-		kms_set_next(sc, fb, NULL);
-		kms_wait_idle(sc);
+		error = sc->backend->set_mode(sc, &arg->mode);
+		if (error == 0) {
+			sc->x = arg->x;
+			sc->y = arg->y;
+			sc->dpms = 0;
+			if (!sc->held)
+				kms_console_hold(sc);
+			kms_set_next(sc, fb, NULL);
+			kms_wait_idle(sc);
+		}
 	}
 	kms_fb_put(sc, fb);
 	return (error);
@@ -1236,16 +1319,21 @@ static int
 kms_get_connector(struct kms_softc *sc, struct kms_connector *arg)
 {
 	static const uint32_t encoder = KMS_ID_ENCODER, prop = KMS_ID_PROP_DPMS;
-	uint32_t count;
+	const struct kms_mode *modes;
+	uint32_t count, mm_height, mm_width, nmodes;
 	uint64_t dpms;
 	int error;
 
 	if (arg->connector_id != KMS_ID_CONNECTOR)
 		return (ENOENT);
+	error = sc->backend->get_modes(sc, &modes, &nmodes, &mm_width,
+	    &mm_height);
+	if (error != 0)
+		return (error);
 	dpms = sc->dpms;
 	count = arg->count_props;
-	error = kms_array_out(arg->modes_ptr, &arg->count_modes, &sc->mode, 1,
-	    sizeof(sc->mode));
+	error = kms_array_out(arg->modes_ptr, &arg->count_modes, modes, nmodes,
+	    sizeof(*modes));
 	if (error == 0)
 		error = kms_array_out(arg->encoders_ptr, &arg->count_encoders,
 		    &encoder, 1, sizeof(encoder));
@@ -1258,8 +1346,9 @@ kms_get_connector(struct kms_softc *sc, struct kms_connector *arg)
 	arg->encoder_id = sc->fb != NULL ? KMS_ID_ENCODER : 0;
 	arg->connector_type = KMS_CONNECTOR_HDMIA;
 	arg->connector_type_id = 1;
-	arg->connection = KMS_CONNECTED;
-	arg->mm_width = arg->mm_height = 0;
+	arg->connection = sc->backend->detect(sc);
+	arg->mm_width = mm_width;
+	arg->mm_height = mm_height;
 	arg->subpixel = KMS_SUBPIXEL_UNKNOWN;
 	arg->pad = 0;
 	return (error);
@@ -2043,6 +2132,7 @@ kms_load(struct kms_softc *sc)
 	    VM_MEMATTR_WRITE_COMBINING);
 	if (sc->screen == NULL)
 		return (ENOMEM);
+	sc->backend = &kms_fb_backend_ops;
 	kms_mode_init(sc);
 	sx_init(&sc->lock, "rpi_kms");
 	mtx_init(&sc->event_mtx, "rpi_kms events", NULL, MTX_DEF);

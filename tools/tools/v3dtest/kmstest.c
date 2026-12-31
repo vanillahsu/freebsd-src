@@ -472,6 +472,27 @@ test_display(int fd)
 	c.crtc_id = crtc;
 	check(req(fd, KMS_GETCRTC, &c) == 0 && c.fb_id == im[0].fb &&
 	    c.mode_valid == 1, "crtc is on");
+	{
+		struct kms_crtc bad, after;
+
+		memset(&bad, 0, sizeof(bad));
+		bad.crtc_id = crtc;
+		bad.fb_id = im[0].fb;
+		bad.set_connectors_ptr = (uintptr_t)&connector;
+		bad.count_connectors = 1;
+		bad.mode = mode;
+		bad.mode.hdisplay += 16;
+		bad.mode_valid = 1;
+		check(req(fd, KMS_SETCRTC, &bad) == EINVAL,
+		    "wrong mode width is refused");
+		memset(&after, 0, sizeof(after));
+		after.crtc_id = crtc;
+		check(req(fd, KMS_GETCRTC, &after) == 0 &&
+		    after.mode_valid == 1 && after.fb_id == c.fb_id &&
+		    after.x == c.x && after.y == c.y &&
+		    memcmp(&after.mode, &c.mode, sizeof(after.mode)) == 0,
+		    "crtc is unchanged after refused mode");
+	}
 	printf("console output does not appear\n");
 	(void)system("echo kmstest writes to the console > /dev/ttyv0");
 	usleep(200000);
