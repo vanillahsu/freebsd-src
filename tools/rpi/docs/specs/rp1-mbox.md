@@ -30,8 +30,8 @@ RP1 PIO 的指令記憶體（instruction RAM）與狀態機（SM）暫存器由 
 ### 2.1 `simplebus` 節點與記憶體資源
 
 - `rp1.c` 在 PCIe 階層下尋找 `raspberrypi,rp1-clocks` 的父節點作為週邊根節點，呼叫 `simplebus_init()` 並逐一建立具有 `compatible` 屬性的子節點。
-- `rp1_child_mem()` 將每個子節點的 `reg` 位址截斷為 32-bit，減去 `RP1_PERIPH_BASE`（`0x40000000u`），並檢查範圍須落在 BAR 1（`RP1_PERIPH_BAR = PCIR_BAR(1)`）大小之內，之後以 `SYS_RES_MEMORY` 暴露給子驅動。
-- `mmio-sram` 節點（`sram@400000`）位在 RP1 BAR 1（大小 `0x400000`）之外，`rp1_add_child()` 目前略過它且不提供這塊 SRAM（尚未配置獨立的 SRAM BAR）；依 `bcm2712-rpi-5-b.dtb`，`rp1_firmware` 的 `shmem` 指向 `sram@400000` 裡的 `shmem@ff00`（大小 `0x100`），未來實作 RPC 時仍**需要**另外提供這塊共用 SRAM。
+- `rp1_child_mem()` 將每個子節點的 `reg` 位址截斷為 32-bit，減去 `RP1_PERIPH_BASE`（`0x40000000u`），並檢查範圍須完整落在 BAR 1（`RP1_PERIPH_BAR = PCIR_BAR(1)`）或 SRAM BAR（`RP1_SRAM_BAR = PCIR_BAR(2)`）其中之一（單一段位址不可跨越兩者），之後以 `SYS_RES_MEMORY` 暴露給子驅動。
+- `mmio-sram` 節點（`sram@400000`）位在 RP1 BAR 1（大小 `0x400000`）之外，`rp1.c` 現已嘗試配置獨立的 `RP1_SRAM_BAR`（`PCIR_BAR(2)`，64 KB）並將其接在 `mem_rman` 的 BAR 1 之後，同時於 `rp1_map_resource()` / `rp1_unmap_resource()` 嚴格區分 BAR 1 與 SRAM BAR。若成功配置，`rp1_add_sram_children()` 會暴露 `shmem@ff00`（大小 `0x100`，不存取硬體暫存器）；若不存在則維持略過。目前沒有任何驅動使用這段 SRAM，**尚未在實機開機驗證**。
 - 依 `bcm2712-rpi-5-b.dtb` 已知的節點資訊（**暫存器配置與 RPC 格式仍屬未驗證**）：
   - `mailbox@8000`：`raspberrypi,rp1-mbox`，RP1 位址 `0x40008000`，大小 `0x4000`，中斷 `58`（level high）。
   - `rp1_firmware`：`raspberrypi,rp1-firmware`，位於裝置樹**根目錄**（不在 RP1 底下），`shmem` 指向 `sram@400000` 內的 `shmem@ff00`（大小 `0x100`）。

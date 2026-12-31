@@ -56,6 +56,7 @@
 #define	RP1_DEVICE_ID		0x0001
 
 #define	RP1_PERIPH_BAR		PCIR_BAR(1)
+#define	RP1_SRAM_BAR		PCIR_BAR(2)
 #define	RP1_NIRQS		61
 
 /* The peripherals are at this address on the internal bus. */
@@ -104,6 +105,9 @@ struct rp1_softc {
 	struct resource		*msix_res;
 	struct resource		*pba_res;
 	struct resource		*periph_res;
+	struct resource		*sram_res;
+	rman_res_t		periph_size;
+	rman_res_t		sram_size;
 	struct rman		mem_rman;
 	phandle_t		intr_xref;
 	struct rp1_irqsrc	irqs[RP1_NIRQS];
@@ -219,11 +223,19 @@ rp1_child_mem(struct rp1_softc *sc, phandle_t node, struct resource_list *rl)
 
 		/* The upper half of the address depends on the device tree. */
 		addr = (uint32_t)addr;
-		if (addr < RP1_PERIPH_BASE || size == 0 ||
-		    addr - RP1_PERIPH_BASE + size >
-		    rman_get_size(sc->periph_res))
+		if (addr < RP1_PERIPH_BASE || size == 0)
 			continue;
 		addr -= RP1_PERIPH_BASE;
+		if (addr < sc->periph_size) {
+			if (size > sc->periph_size - addr)
+				continue;
+		} else if (sc->sram_res != NULL &&
+		    addr - sc->periph_size < sc->sram_size) {
+			if (size > sc->sram_size - (addr - sc->periph_size))
+				continue;
+		} else {
+			continue;
+		}
 		resource_list_add(rl, SYS_RES_MEMORY, rid, addr,
 		    addr + size - 1, size);
 	}
@@ -294,6 +306,80 @@ rp1_child_intr(struct rp1_softc *sc, phandle_t node, struct resource_list *rl)
 	OF_prop_free(intr);
 }
 
+/*
+ * Expose child regions (such as shmem@ff00 for rp1_firmware) described under
+ * an mmio-sram node when the dedicated SRAM BAR is available.  No hardware
+ * registers are accessed here.
+ */
+static void
+rp1_add_sram_children(struct rp1_softc *sc, phandle_t node)
+{
+	struct resource_list base_rl;
+	struct resource_list_entry *rle;
+	struct simplebus_devinfo *di;
+	device_t child;
+	phandle_t sub;
+	pcell_t *reg;
+	ssize_t nreg;
+	uint64_t off, size;
+	rman_res_t start;
+
+	if (sc->sram_res == NULL)
+		return;
+	resource_list_init(&base_rl);
+	if (rp1_child_mem(sc, node, &base_rl) != 0) {
+		resource_list_free(&base_rl);
+		return;
+	}
+	rle = resource_list_find(&base_rl, SYS_RES_MEMORY, 0);
+	if (rle == NULL || rle->start < sc->periph_size) {
+		resource_list_free(&base_rl);
+		return;
+	}
+
+	for (sub = OF_child(node); sub > 0; sub = OF_peer(sub)) {
+		nreg = OF_getencprop_alloc_multi(sub, "reg", sizeof(*reg),
+		    (void **)&reg);
+		if (nreg != 2) {
+			if (nreg > 0)
+				OF_prop_free(reg);
+			continue;
+		}
+		off = reg[0];
+		size = reg[1];
+		OF_prop_free(reg);
+
+		if (size == 0 || off > rle->count || size > rle->count - off)
+			continue;
+		start = rle->start + off;
+		if (start - sc->periph_size >= sc->sram_size ||
+		    size > sc->sram_size - (start - sc->periph_size))
+			continue;
+
+		di = malloc(sizeof(*di), M_DEVBUF, M_WAITOK | M_ZERO);
+		if (ofw_bus_gen_setup_devinfo(&di->obdinfo, sub) != 0) {
+			free(di, M_DEVBUF);
+			continue;
+		}
+		resource_list_init(&di->rl);
+		resource_list_add(&di->rl, SYS_RES_MEMORY, 0, start,
+		    start + size - 1, size);
+
+		child = device_add_child_ordered(sc->dev, RP1_ORDER_OTHER,
+		    NULL, DEVICE_UNIT_ANY);
+		if (child == NULL) {
+			device_printf(sc->dev, "<%s>: cannot add sram child\n",
+			    di->obdinfo.obd_name);
+			resource_list_free(&di->rl);
+			ofw_bus_gen_destroy_devinfo(&di->obdinfo);
+			free(di, M_DEVBUF);
+			continue;
+		}
+		device_set_ivars(child, di);
+	}
+	resource_list_free(&base_rl);
+}
+
 static void
 rp1_add_child(struct rp1_softc *sc, phandle_t node)
 {
@@ -301,10 +387,12 @@ rp1_add_child(struct rp1_softc *sc, phandle_t node)
 	device_t child;
 	int order;
 
-	if (!OF_hasprop(node, "compatible"))
+	/* The shared SRAM lives on its own BAR (PCIR_BAR(2)). */
+	if (ofw_bus_node_is_compatible(node, "mmio-sram")) {
+		rp1_add_sram_children(sc, node);
 		return;
-	/* The shared SRAM has a BAR of its own and nothing uses it. */
-	if (ofw_bus_node_is_compatible(node, "mmio-sram"))
+	}
+	if (!OF_hasprop(node, "compatible"))
 		return;
 
 	di = malloc(sizeof(*di), M_DEVBUF, M_WAITOK | M_ZERO);
@@ -604,6 +692,16 @@ rp1_attach(device_t dev)
 		error = ENXIO;
 		goto fail;
 	}
+	sc->periph_size = rman_get_size(sc->periph_res);
+
+	/* Optional shared SRAM BAR, mapped right after BAR 1 in mem_rman. */
+	rid = RP1_SRAM_BAR;
+	if (rid != pci_msix_table_bar(dev) && rid != pci_msix_pba_bar(dev)) {
+		sc->sram_res = bus_alloc_resource_any(dev, SYS_RES_MEMORY,
+		    &rid, RF_ACTIVE);
+		if (sc->sram_res != NULL)
+			sc->sram_size = rman_get_size(sc->sram_res);
+	}
 	device_printf(dev, "chip id 0x%08x\n",
 	    bus_read_4(sc->periph_res, RP1_SYSINFO_CHIP_ID));
 
@@ -613,10 +711,15 @@ rp1_attach(device_t dev)
 	error = rman_init(&sc->mem_rman);
 	if (error != 0)
 		goto fail;
-	error = rman_manage_region(&sc->mem_rman, 0,
-	    rman_get_size(sc->periph_res) - 1);
+	error = rman_manage_region(&sc->mem_rman, 0, sc->periph_size - 1);
 	if (error != 0)
 		goto fail_rman;
+	if (sc->sram_res != NULL) {
+		error = rman_manage_region(&sc->mem_rman, sc->periph_size,
+		    sc->periph_size + sc->sram_size - 1);
+		if (error != 0)
+			goto fail_rman;
+	}
 
 	error = rp1_setup_msix(sc);
 	if (error != 0)
@@ -632,6 +735,9 @@ fail_msix:
 fail_rman:
 	rman_fini(&sc->mem_rman);
 fail:
+	if (sc->sram_res != NULL)
+		bus_release_resource(dev, SYS_RES_MEMORY, RP1_SRAM_BAR,
+		    sc->sram_res);
 	if (sc->periph_res != NULL)
 		bus_release_resource(dev, SYS_RES_MEMORY, RP1_PERIPH_BAR,
 		    sc->periph_res);
@@ -747,9 +853,21 @@ rp1_map_resource(device_t dev, device_t child, struct resource *r,
 		return (error);
 
 	sc = device_get_softc(dev);
-	args.offset = start;
-	args.length = length;
-	return (bus_map_resource(dev, sc->periph_res, &args, map));
+	if (start < sc->periph_size) {
+		if (length > sc->periph_size - start)
+			return (EINVAL);
+		args.offset = start;
+		args.length = length;
+		return (bus_map_resource(dev, sc->periph_res, &args, map));
+	}
+	if (sc->sram_res != NULL &&
+	    start - sc->periph_size < sc->sram_size &&
+	    length <= sc->sram_size - (start - sc->periph_size)) {
+		args.offset = start - sc->periph_size;
+		args.length = length;
+		return (bus_map_resource(dev, sc->sram_res, &args, map));
+	}
+	return (EINVAL);
 }
 
 static int
@@ -762,6 +880,8 @@ rp1_unmap_resource(device_t dev, device_t child, struct resource *r,
 		return (bus_generic_unmap_resource(dev, child, r, map));
 
 	sc = device_get_softc(dev);
+	if (sc->sram_res != NULL && rman_get_start(r) >= sc->periph_size)
+		return (bus_unmap_resource(dev, sc->sram_res, map));
 	return (bus_unmap_resource(dev, sc->periph_res, map));
 }
 

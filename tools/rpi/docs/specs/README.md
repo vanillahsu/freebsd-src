@@ -12,7 +12,7 @@
 | [rpi-kms-next.md](rpi-kms-next.md) | `rpi_kms` 後續演進：硬體游標（cursor plane）、modeset／hotplug 與 atomic 路線圖 | Draft（工程規劃） | 盤點目前最小化 DRM KMS（固定開機模式、60 Hz 軟體 timer、無 cursor plane／hotplug）之能力與限制 |
 | [rp1-i2s.md](rp1-i2s.md) | RP1 `snps,designware-i2s` 與 FreeBSD `sound(4)` 整合、時脈樹、DMA/polling 路徑、pinmux 與 DT overlay | 播放已實作，QEMU 驗證，待實機 | 風險低、獨立性高，可與主線驗證並行推進 |
 | [rp1-pio.md](rp1-pio.md) | RP1 `raspberrypi,rp1-pio` 韌體 mailbox IPC、`/dev/pio*` ioctl 介面與核心消費者 | Phase 1 安全骨架已入樹（預設關閉） | `rp1_pio.c`、`rp1_mbox.c` 與 `rp1_firmware.c` Phase 1 安全骨架已入樹（預設關閉）；待官方 DT／暫存器與實機驗證 |
-| [rp1-mbox.md](rp1-mbox.md) | RP1 Mailbox / Firmware 傳輸層設計規格（`rp1_mbox` / `rp1_firmware`）：Cortex-M3 通訊通道、MSI-X 中斷與 `rp1_fw_call()` RPC | Phase 1 安全骨架已入樹（預設關閉） | 與 `bcm2835_firmware` 匯流排域獨立；`rp1_mbox.c` / `rp1_firmware.c` 安全骨架已入樹，`sram@400000` 位於 BAR 1 之外、目前未提供，暫存器配置與 RPC 格式待實機驗證 |
+| [rp1-mbox.md](rp1-mbox.md) | RP1 Mailbox / Firmware 傳輸層設計規格（`rp1_mbox` / `rp1_firmware`）：Cortex-M3 通訊通道、MSI-X 中斷與 `rp1_fw_call()` RPC | Phase 1 安全骨架已入樹（預設關閉） | 與 `bcm2835_firmware` 匯流排域獨立；`rp1_mbox.c` / `rp1_firmware.c` 安全骨架已入樹，`rp1.c` 已支援選用的 SRAM BAR（`PCIR_BAR(2)`）並可暴露 `shmem@ff00`（不存取暫存器），待實機確認 BAR 2 與 DTB |
 | [bhyve-vgicv2.md](bhyve-vgicv2.md) | FreeBSD arm64 `vmm` / `bhyve` 新增 `vgic_v2.c` 後端以支援 Pi 5（GIC-400） | 已實作，實機測試通過 | 可先於 QEMU 開發驗證，須評估 upstream vs out-of-tree 策略 |
 | [ab-update.md](ab-update.md) | 整套系統的 A/B 線上更新:分割區、`tryboot`、試用與退回,參考 Nerves | `tryboot` 已在實機證實，更新、試用、退回在虛擬機與實機成功 | 板子上測 `config.user.txt` 的 `include` 與關機途中當住 |
 | [rpi-hevc-dec.md](rpi-hevc-dec.md) | BCM2712 4K60 HEVC 硬體解碼器（`brcm,bcm2712-hevc-dec`）：原生 `/dev/hevc0` ioctl、獨立 `bcm2712_iommu.ko` 與 `hevctest` smoke test | 基礎已實作，編譯驗證通過，待實機 | `RPI5`/`RPI5-NODEBUG` `rc=0`（`bcm2712_iommu.ko` + `rpi_hevc.ko`），`hevctest` 交叉編譯零警告；預設 `enable=0`，待實機驗證 |
