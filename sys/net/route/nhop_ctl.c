@@ -1333,10 +1333,10 @@ nhops_dump_sysctl(struct rib_head *rh, struct sysctl_req *w)
 }
 
 static void
-nhops_ifnet_state_changed(struct ifnet *ifp, bool status)
+nhops_ifnet_state_changed_fib(struct ifnet *ifp, uint32_t fibnum, bool status)
 {
 	struct nhop_object *nh;
-	struct nhop_iter iter = { .fibnum = ifp->if_fib, .wlock = true };
+	struct nhop_iter iter = { .fibnum = fibnum, .wlock = true };
 	bool nhops_changed;
 
 	for (iter.family = 1; iter.family < AF_MAX; iter.family++) {
@@ -1366,19 +1366,9 @@ nhops_ifnet_state_changed(struct ifnet *ifp, bool status)
 }
 
 static void
-nhops_ifnet_event(void *arg __unused, struct ifnet *ifp, int state)
+nhops_ifnet_state_changed(struct ifnet *ifp, bool status)
 {
 
-	if ((ifp->if_flags & IFF_DYING) != 0 ||
-	    (state != IFNET_EVENT_UP && state != IFNET_EVENT_DOWN))
-		return;
-
-	nhops_ifnet_state_changed(ifp, state == IFNET_EVENT_UP);
-}
-
-static void
-nhops_ifnet_link_event(void *arg __unused, struct ifnet *ifp, int state)
-{
 #ifdef VIMAGE
 	/*
 	 * rib_head will be calculated from V_tables in rt_tables_get_rnh
@@ -1388,8 +1378,35 @@ nhops_ifnet_link_event(void *arg __unused, struct ifnet *ifp, int state)
 		return;
 #endif
 
-	if ((ifp->if_flags & IFF_DYING) != 0 ||
-	    (state != LINK_STATE_UP && state != LINK_STATE_DOWN))
+	/*
+	 * if_detach() sets IFF_DYING before it calls if_down().  That event
+	 * must not be ignored: fib_algo can return a nexthop for a while
+	 * after its route is gone, and ip6_output() would then read the
+	 * freed if_inet6 of the interface.
+	 */
+	if (status && (ifp->if_flags & IFF_DYING) != 0)
+		return;
+
+	/* A route in any FIB can use the interface, not only in its own. */
+	for (uint32_t fibnum = 0; fibnum < V_rt_numfibs; fibnum++)
+		nhops_ifnet_state_changed_fib(ifp, fibnum, status);
+}
+
+static void
+nhops_ifnet_event(void *arg __unused, struct ifnet *ifp, int state)
+{
+
+	if (state != IFNET_EVENT_UP && state != IFNET_EVENT_DOWN)
+		return;
+
+	nhops_ifnet_state_changed(ifp, state == IFNET_EVENT_UP);
+}
+
+static void
+nhops_ifnet_link_event(void *arg __unused, struct ifnet *ifp, int state)
+{
+
+	if (state != LINK_STATE_UP && state != LINK_STATE_DOWN)
 		return;
 
 	nhops_ifnet_state_changed(ifp, state == LINK_STATE_UP);
