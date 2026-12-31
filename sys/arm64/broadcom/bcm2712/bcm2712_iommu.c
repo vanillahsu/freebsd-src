@@ -679,8 +679,13 @@ bcm2712_iommu_attach(device_t dev)
 	    M_DEVBUF, M_WAITOK | M_ZERO);
 	sc->l2_used = malloc(sizeof(uint16_t) * BCM2712_IOMMU_L1_ENTRIES,
 	    M_DEVBUF, M_WAITOK | M_ZERO);
+	/*
+	 * Keep the L1 page table below 4 GiB until MMMU_PT_PA_BASE shift and
+	 * width are verified against upstream Linux and real hardware.
+	 */
 	sc->l1_virt = contigmalloc(BCM2712_IOMMU_PAGE_SIZE, M_DEVBUF,
-	    M_WAITOK | M_ZERO, 0, ~0UL, BCM2712_IOMMU_PAGE_SIZE, 0);
+	    M_WAITOK | M_ZERO, 0, BUS_SPACE_MAXADDR_32BIT,
+	    BCM2712_IOMMU_PAGE_SIZE, 0);
 	if (sc->l1_virt == NULL) {
 		device_printf(dev, "cannot allocate root page table\n");
 		bcm2712_iommu_free_tables(sc);
