@@ -81,7 +81,7 @@
 
 ## 3. `rpi_kms.c` 的後端抽象介面（Backend Ops）
 
-目前 [`rpi_kms.c`](../../../../sys/arm64/broadcom/bcm2712/rpi_kms.c) 的所有顯示邏輯皆寫死為單一 console framebuffer 複製後端（`sc->screen`、`sc->mode`、`KMS_PERIOD` 軟體計時器與 `kms_dma_copy()`／CPU `memcpy()`）。為避免直接將硬體暫存器存取混入 core ioctl，建議在 `rpi_kms.c` 內部引入一組輕量 `struct kms_backend_ops`：
+[`rpi_kms.c`](../../../../sys/arm64/broadcom/bcm2712/rpi_kms.c) 目前僅實作單一 console framebuffer 複製後端（`sc->screen`、`sc->mode`、`KMS_PERIOD` 軟體計時器與 `kms_dma_copy()`／CPU `memcpy()`）。為避免將硬體暫存器存取混入 core ioctl，已於 `rpi_kms.c` 內部加入一組輕量 `struct kms_backend_ops`：
 
 ```c
 struct kms_backend_ops {
