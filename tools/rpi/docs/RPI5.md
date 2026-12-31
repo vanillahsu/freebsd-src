@@ -362,7 +362,7 @@ wpa_passphrase "網路名稱" >> /etc/wpa_supplicant.conf   # 執行後輸入密
 service rpi5_wifi start
 ```
 
-之後每次開機都會自動連線。下面第 1 到 4 步是在其他系統上手動設定的方法。
+之後每次開機都會自動連線。下面第 1 到 3 步是在其他系統上手動設定的方法。
 
 1. 安裝韌體(授權見同目錄的 `LICENCE.cypress`,只能用於 Cypress 晶片):
 
@@ -381,7 +381,6 @@ service rpi5_wifi start
    ```
 
 3. 網路名稱與密碼寫在 `/etc/wpa_supplicant.conf`。
-4. 使用 IPv6 時,在 `/etc/sysctl.conf.local` 加上 `net.route.algo.inet6.algo=radix6`。原作者回報沒有這行時,移除 `wlan0` 或卸載模組可能 panic。
 
 第一次測試請先手動執行 `kldload cywfm`。正常的話,`dmesg` 最後會出現 `cywfm: stage net80211`。
 

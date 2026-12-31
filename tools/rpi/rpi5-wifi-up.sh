@@ -3,7 +3,6 @@
 # The network is in /etc/wpa_supplicant.conf.
 conf=/etc/wpa_supplicant.conf
 grep -q 'psk=' $conf || { echo "no network in $conf" >&2; exit 1; }
-sysctl net.route.algo.inet6.algo=radix6 > /dev/null
 kldstat -q -n cywfm.ko || kldload cywfm || exit 1
 ifconfig wlan0 > /dev/null 2>&1 ||
     ifconfig wlan0 create wlandev cywfm0 country TW || exit 1
