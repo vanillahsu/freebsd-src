@@ -22,7 +22,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd December 31, 2026
+.Dd January 1, 2027
 .Dt RPI_KMS 4 aarch64
 .Os
 .Sh NAME
@@ -50,7 +50,7 @@ Together with the render node of
 .Xr v3d 4 ,
 Mesa can draw to the display without a window system.
 .Pp
-The driver does not change the hardware of the display.
+By default, the driver does not change the hardware of the display.
 It copies the images to the framebuffer that the firmware has set up, and that
 .Xr vt 4
 uses for the console.
@@ -67,6 +67,7 @@ A display at the other port stays dark.
 Images are copied 60 times per second at most.
 This is not related to the real refresh of the display, so that images may tear.
 The times and numbers of the refreshes are simulated.
+See below for a way to avoid both.
 .It
 A program that draws into an image that is already on the display has to
 announce this with the request
@@ -76,6 +77,20 @@ There are no hardware cursor, no overlays, no gamma table and no atomic
 requests.
 Programs can only remove the cursor.
 .El
+.Pp
+If the tunable
+.Va hw.rpi_kms.vblank
+is 1, images do not tear.
+The driver then copies each image to a second framebuffer while the first one is
+displayed, and the other way round, and changes the address that the display
+hardware reads.
+The interrupt at the real refresh tells when the new image is visible.
+This needs the memory for one more framebuffer.
+A program that draws into an image that is already on the display can still
+cause tearing.
+If the hardware is not in the expected state, or if the interrupts stop, the
+driver says so and copies images as it does by default, until it is loaded
+again.
 .Pp
 The firmware also reads the description of the display
 .Pq EDID
@@ -129,6 +144,9 @@ The default is 0.
 Limit of the memory that all programs together can allocate for images with this
 device, in MB.
 The default is 256.
+.It Va hw.rpi_kms.vblank
+Set to 1 to flip between two framebuffers at the real refresh.
+The default is 0.
 .El
 .Sh SYSCTL VARIABLES
 .Bl -tag -width "hw.rpi_kms.dma_copies"
@@ -157,6 +175,16 @@ How often an image was not shown at a refresh because the GPU had not finished
 it.
 .It Va hw.rpi_kms.copy_us
 Time of the last copy of a whole image, in microseconds.
+.It Va hw.rpi_kms.vblanks
+Number of interrupts at the refresh.
+They are only enabled while a program uses the display.
+.It Va hw.rpi_kms.hw_flips
+Number of images that were displayed with a page flip.
+.It Va hw.rpi_kms.hw_errors
+Number of failures of the page flips.
+After the first one, they are not used until the module is loaded again.
+.It Va hw.rpi_kms.front
+Physical address of the framebuffer that is displayed.
 .It Va hw.dri.1.busid , hw.dri.1.compatible
 For libdrm.
 .El
@@ -174,6 +202,7 @@ Display device
 .Xr kldload 8
 .Sh CAVEATS
 The driver has only been tested on one Raspberry Pi 5, with 1920x1080 pixels.
+Page flips need stepping D0 of the processor.
 .Pp
 Only framebuffers of the console with 32 bits per pixel are supported.
 .Pp

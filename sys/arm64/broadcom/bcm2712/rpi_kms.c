@@ -35,12 +35,19 @@
  * drivers that copy, programs that draw into the current buffer have to tell
  * about it (DIRTYFB).
  *
- * No hardware is accessed except for the memory of the framebuffer, a DMA
- * channel that copies the images, and a register that tells whether a display
- * is connected, which is only read.  Without a channel, or after it has failed,
- * the CPU copies them.  The firmware reads the EDID of the display.  The
- * console does not draw while a program uses the display, except after a panic
- * and in the kernel debugger.
+ * With hw.rpi_kms.vblank=1, images are copied to a second framebuffer while the
+ * first one is displayed, and the other way round.  The driver then changes the
+ * address in the display list of the firmware, and the interrupt of the pixel
+ * valve tells when the new image is displayed.  If anything is not as expected,
+ * it goes back to the framebuffer of the console and to copies at 60 Hz.
+ *
+ * Without that, no hardware is accessed except for the memory of the
+ * framebuffer, a DMA channel that copies the images, and a register that tells
+ * whether a display is connected, which is only read.
+ *
+ * Without a DMA channel, or after it has failed, the CPU copies the images.
+ * The firmware reads the EDID of the display.  The console does not draw while
+ * a program uses the display, except after a panic and in the kernel debugger.
  */
 
 #include <sys/param.h>
@@ -62,6 +69,7 @@
 #include <sys/poll.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
+#include <sys/rman.h>
 #include <sys/rwlock.h>
 #include <sys/selinfo.h>
 #include <sys/smp.h>
@@ -74,11 +82,13 @@
 #include <vm/vm.h>
 #include <vm/pmap.h>
 #include <vm/vm_extern.h>
+#include <vm/vm_kern.h>
 #include <vm/vm_object.h>
 #include <vm/vm_page.h>
 
 #include <machine/atomic.h>
 #include <machine/bus.h>
+#include <machine/resource.h>
 
 #include <dev/ofw/openfirm.h>
 #include <dev/ofw/ofw_bus.h>
@@ -124,6 +134,46 @@
 #define	 DVP_SW_INIT_PORT(port)	(1u << (1 + (port)))	/* In reset */
 #define	DVP_MISC_CONFIG		0x08
 #define	 DVP_MISC_NO_CLK(port)	(1u << (3 + (port)))	/* 108 MHz is off */
+
+/*
+ * The scaler (HVS), stepping D0.  Its channel is the number of the port.  The
+ * display list of a channel has an entry for each plane.
+ */
+#define	HVS_VERSION		0x00
+#define	 HVS_VERSION_D0		0x54
+#define	HVS_CTRL0(ch)		(0x100 + (ch) * 0x40)
+#define	 HVS_CTRL0_ENB		(1u << 31)
+#define	HVS_STATUS(ch)		(0x118 + (ch) * 0x40)
+#define	 HVS_STATUS_MODE(x)	((x) >> 13 & 3)
+#define	 HVS_MODE_OFF		0
+#define	 HVS_MODE_RUN		2
+#define	 HVS_STATUS_LINE(x)	((x) & 0x1fff)
+#define	HVS_LIST(ch)		(0x11c + (ch) * 0x40)
+#define	 HVS_LIST_WORD(x)	((x) & 0xfff)
+#define	HVS_LISTS		0x4000
+#define	HVS_LISTS_SIZE		0x4000
+#define	PLANE_CTL0		0
+#define	 PLANE_CTL0_END		(1u << 31)
+#define	 PLANE_CTL0_VALID	(1u << 30)
+#define	PLANE_POS0		1
+#define	PLANE_SIZE		3
+#define	PLANE_CONTEXT		4	/* The scaler writes it. */
+#define	PLANE_PTR0		5
+#define	 PLANE_PTR0_UPPER	0xff	/* Address bits 39:32 */
+#define	PLANE_PTR1		6	/* Address bits 31:0 */
+#define	PLANE_PITCH		7
+#define	PLANE_WORDS		8
+
+/* The pixel valve, which takes the image from the scaler to a port */
+#define	PV_CONTROL		0x00
+#define	 PV_CONTROL_ENB		(1u << 0)
+#define	PV_INTEN		0x24
+#define	PV_INTSTAT		0x28
+#define	 PV_INT_VFP_START	(1u << 7)
+
+#define	KMS_VBL_TIMEOUT		(SBT_1S / 10)
+#define	KMS_VBL_MAX_BAD		50	/* Interrupts */
+#define	KMS_SAFE_LINES		32	/* See kms_hw_show() */
 
 /* The names of all objects */
 enum kms_id {
@@ -197,9 +247,9 @@ struct kms_client {
 struct kms_softc;
 
 /*
- * Backend hook seam for future HDMI modeset and real vblank support.  Until
- * hardware backends are implemented, kms_fb_backend_ops preserves the
- * firmware-framebuffer copy behavior.
+ * Backend hook seam for future HDMI modeset support.  kms_fb_backend_ops keeps
+ * the mode of the firmware.  Without a real vblank, images are copied to its
+ * framebuffer.
  */
 struct kms_backend_ops {
 	uint32_t	(*detect)(struct kms_softc *sc);
@@ -219,6 +269,13 @@ struct kms_regs {
 	bus_space_tag_t		bst;
 	bus_space_handle_t	bsh;
 	bus_size_t		size;	/* 0: not mapped */
+};
+
+/* The device of a pixel valve, only for its registers and interrupt */
+struct kms_pv_softc {
+	int			port;
+	struct resource		*mem;
+	struct resource		*irq;
 };
 
 struct kms_softc {
@@ -257,9 +314,38 @@ struct kms_softc {
 	enum { KMS_DMA_IDLE, KMS_DMA_BUSY, KMS_DMA_DONE, KMS_DMA_ERROR }
 				dma_state;
 	struct kms_queue	waits;	/* Events at a later refresh */
-	sbintime_t		start;	/* Of refresh 0 */
+	sbintime_t		start;	/* Of refresh 0, without interrupts */
 	struct proc		*worker;
 	bool			worker_stop;
+
+	/*
+	 * Page flips and vblank interrupts.  Only the one that is copying, or
+	 * who holds the lock while nobody is, starts and stops them and changes
+	 * the address.  The debugger and a panic do so too.
+	 */
+	struct mtx		hw_mtx;
+	device_t		pv_dev;
+	struct resource		*pv_mem;
+	struct resource		*pv_irq;
+	void			*pv_ih;
+	struct kms_regs		hvs;
+	char			*second; /* Framebuffer, NULL: no flips */
+	uint32_t		second_pa;
+	volatile bool		hw_on;
+	bool			hw_dead; /* Never again */
+	bool			hw_lost; /* It may still use the second one. */
+	uint32_t		hw_ctrl0;
+	uint32_t		hw_plane; /* Offset of its entry in the list */
+	uint32_t		hw_words[PLANE_WORDS];
+	volatile uint32_t	hw_addr; /* In the list */
+	/* Protected by hw_mtx */
+	bool			hw_armed; /* It is new. */
+	bool			hw_broken;
+	u_int			hw_early; /* Interrupts that must not be */
+	u_int			hw_strays;
+	uint32_t		vbl_seq; /* The last refresh */
+	sbintime_t		vbl_time;
+	u_int			vbl_waiters; /* Protected by the lock */
 
 	/* The display.  Only kms_display_update() changes the rest. */
 	int			port;	/* HDMI port, -1: not known */
@@ -321,6 +407,22 @@ static u_int kms_dma_errors;
 SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, dma_errors, CTLFLAG_RD, &kms_dma_errors, 0,
     "Copies by DMA that failed");
 
+static int kms_vblank = 0;
+SYSCTL_INT(_hw_rpi_kms, OID_AUTO, vblank, CTLFLAG_RDTUN, &kms_vblank, 0,
+    "Flip between two framebuffers at the real refresh");
+
+static u_int kms_vblanks;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, vblanks, CTLFLAG_RD, &kms_vblanks, 0,
+    "Interrupts at the refresh");
+
+static u_int kms_hw_flips;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, hw_flips, CTLFLAG_RD, &kms_hw_flips, 0,
+    "Images that were displayed without a copy to the visible one");
+
+static u_int kms_hw_errors;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, hw_errors, CTLFLAG_RD, &kms_hw_errors, 0,
+    "Failures of page flips, after which they are not used any more");
+
 static int kms_hotplug = 0;
 SYSCTL_INT(_hw_rpi_kms, OID_AUTO, hotplug, CTLFLAG_RWTUN, &kms_hotplug, 0,
     "Report when the display is unplugged, 0: it is always connected");
@@ -352,6 +454,39 @@ kms_console_info(void)
 	return (main_vd->vd_softc);
 }
 
+static uint32_t
+kms_hvs_read(struct kms_softc *sc, bus_size_t reg)
+{
+	return (bus_space_read_4(sc->hvs.bst, sc->hvs.bsh, reg));
+}
+
+/* Is the list still the one that was found?  The address does not matter. */
+static bool
+kms_hw_same(struct kms_softc *sc)
+{
+	u_int i;
+
+	if (kms_hvs_read(sc, HVS_CTRL0(sc->port)) != sc->hw_ctrl0 ||
+	    HVS_LISTS + HVS_LIST_WORD(kms_hvs_read(sc, HVS_LIST(sc->port))) *
+	    4 != sc->hw_plane)
+		return (false);
+	for (i = 0; i < PLANE_WORDS; i++) {
+		if (i != PLANE_CONTEXT && i != PLANE_PTR1 &&
+		    kms_hvs_read(sc, sc->hw_plane + i * 4) != sc->hw_words[i])
+			return (false);
+	}
+	return (true);
+}
+
+/* The scaler takes the address once, at the start of a frame. */
+static void
+kms_hw_set_addr(struct kms_softc *sc, uint32_t addr)
+{
+	sc->hw_addr = addr;
+	bus_space_write_4(sc->hvs.bst, sc->hvs.bsh,
+	    sc->hw_plane + PLANE_PTR1 * 4, addr);
+}
+
 static void
 kms_console_hold(struct kms_softc *sc)
 {
@@ -370,6 +505,7 @@ kms_console_release(struct kms_softc *sc)
 	sc->shown = false;
 	memset(sc->screen, 0, sc->info->fb_size);
 	wmb();
+	sc->backend->disable_vblank(sc);
 	atomic_clear_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
 	sc->held = false;
 	sc->shown = false;
@@ -413,6 +549,8 @@ kms_console_enter(void *arg __unused)
 	atomic_clear_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
 	memset(sc->screen, 0, sc->info->fb_size);
 	wmb();
+	if (sc->hw_on && kms_hw_same(sc))
+		kms_hw_set_addr(sc, sc->info->fb_pbase);
 	return (0);
 }
 
@@ -513,6 +651,36 @@ kms_fb_unlink(struct kms_softc *sc, struct kms_fb *fb)
 }
 
 /*
+ * Refresh.  Its number goes on when the interrupts start and stop.
+ */
+
+/* The number of the last one */
+static uint32_t
+kms_seq(struct kms_softc *sc)
+{
+	uint32_t seq;
+
+	mtx_lock_spin(&sc->hw_mtx);
+	seq = sc->hw_on ? sc->vbl_seq :
+	    (sbinuptime() - sc->start) / KMS_PERIOD;
+	mtx_unlock_spin(&sc->hw_mtx);
+	return (seq);
+}
+
+static sbintime_t
+kms_seq_time(struct kms_softc *sc, uint32_t seq)
+{
+	sbintime_t time;
+
+	mtx_lock_spin(&sc->hw_mtx);
+	time = sc->hw_on ?
+	    sc->vbl_time + (int32_t)(seq - sc->vbl_seq) * KMS_PERIOD :
+	    sc->start + seq * KMS_PERIOD;
+	mtx_unlock_spin(&sc->hw_mtx);
+	return (time);
+}
+
+/*
  * Events
  */
 
@@ -550,7 +718,7 @@ kms_event_send(struct kms_softc *sc, struct kms_queued *q, uint32_t seq)
 	struct kms_client *client;
 	struct timeval tv;
 
-	tv = sbttotv(sc->start + seq * KMS_PERIOD);
+	tv = sbttotv(kms_seq_time(sc, seq));
 	q->event.tv_sec = tv.tv_sec;
 	q->event.tv_usec = tv.tv_usec;
 	q->event.sequence = seq;
@@ -566,13 +734,6 @@ kms_event_send(struct kms_softc *sc, struct kms_queued *q, uint32_t seq)
 /*
  * Display
  */
-
-/* The number of the last refresh */
-static uint32_t
-kms_seq(struct kms_softc *sc)
-{
-	return ((sbinuptime() - sc->start) / KMS_PERIOD);
-}
 
 static void
 kms_dma_done(void *arg, bool error)
@@ -686,20 +847,33 @@ kms_dma_copy(struct kms_softc *sc, vm_paddr_t dst, const char *src,
 	return (false);
 }
 
-/* Copies a part of the display, with the limits x2 and y2 outside. */
+/* The framebuffer that is displayed */
+static char *
+kms_front(struct kms_softc *sc)
+{
+	return (sc->hw_on && sc->hw_addr == sc->second_pa ? sc->second :
+	    sc->screen);
+}
+
+/*
+ * Copies a part of the display to one of the framebuffers, with the limits x2
+ * and y2 outside.
+ */
 static void
-kms_copy(struct kms_softc *sc, struct kms_fb *fb, uint32_t x1, uint32_t y1,
-    uint32_t x2, uint32_t y2)
+kms_copy(struct kms_softc *sc, char *screen, struct kms_fb *fb, uint32_t x1,
+    uint32_t y1, uint32_t x2, uint32_t y2)
 {
 	const char *src;
+	vm_paddr_t pa;
 	char *dst;
 	uint32_t y;
 
 	src = fb->bo->kva + fb->offset +
 	    (size_t)(sc->y + y1) * fb->pitch + (sc->x + x1) * KMS_BYTES;
-	dst = sc->screen + (size_t)y1 * sc->info->fb_stride + x1 * KMS_BYTES;
-	if (kms_dma_copy(sc, sc->info->fb_pbase + (dst - sc->screen), src,
-	    fb->pitch, (x2 - x1) * KMS_BYTES, y2 - y1))
+	dst = screen + (size_t)y1 * sc->info->fb_stride + x1 * KMS_BYTES;
+	pa = screen == sc->screen ? sc->info->fb_pbase : sc->second_pa;
+	if (kms_dma_copy(sc, pa + (dst - screen), src, fb->pitch,
+	    (x2 - x1) * KMS_BYTES, y2 - y1))
 		return;
 	for (y = y1; y < y2; y++) {
 		memcpy(dst, src, (x2 - x1) * KMS_BYTES);
@@ -707,6 +881,265 @@ kms_copy(struct kms_softc *sc, struct kms_fb *fb, uint32_t x1, uint32_t y1,
 		dst += sc->info->fb_stride;
 	}
 	wmb();
+}
+
+/*
+ * Page flips.  The firmware has set up the scaler, and does not change the list
+ * while the mode stays the same.
+ */
+
+static int
+kms_pv_filter(void *arg)
+{
+	struct kms_softc *sc;
+	sbintime_t now;
+
+	sc = arg;
+	mtx_lock_spin(&sc->hw_mtx);
+	if ((bus_read_4(sc->pv_mem, PV_INTSTAT) & PV_INT_VFP_START) == 0) {
+		if (++sc->hw_strays >= KMS_VBL_MAX_BAD) {
+			bus_write_4(sc->pv_mem, PV_INTEN, 0);
+			sc->hw_broken = true;
+		}
+		mtx_unlock_spin(&sc->hw_mtx);
+		return (FILTER_STRAY);
+	}
+	bus_write_4(sc->pv_mem, PV_INTSTAT, PV_INT_VFP_START);
+	now = sbinuptime();
+	kms_vblanks++;
+	if (now - sc->vbl_time >= KMS_PERIOD / 4)
+		sc->hw_early = 0;
+	else if (++sc->hw_early >= KMS_VBL_MAX_BAD) {
+		bus_write_4(sc->pv_mem, PV_INTEN, 0);
+		sc->hw_broken = true;
+	}
+	/* Some may have been missed, for example in the debugger. */
+	sc->vbl_seq += MAX(1, (now - sc->vbl_time + KMS_PERIOD / 2) /
+	    KMS_PERIOD);
+	sc->vbl_time = now;
+	sc->hw_armed = false;
+	mtx_unlock_spin(&sc->hw_mtx);
+	return (FILTER_SCHEDULE_THREAD);
+}
+
+static void
+kms_pv_intr(void *arg)
+{
+	struct kms_softc *sc;
+
+	sc = arg;
+	mtx_lock_spin(&sc->hw_mtx);
+	wakeup(&sc->vbl_seq);
+	mtx_unlock_spin(&sc->hw_mtx);
+}
+
+/*
+ * Waits for an interrupt.  After the kernel debugger, the time can be over
+ * before it has been handled, so the first time does not count.
+ */
+static void
+kms_hw_sleep(struct kms_softc *sc, u_int *timeouts)
+{
+	mtx_assert(&sc->hw_mtx, MA_OWNED);
+
+	if (msleep_spin_sbt(&sc->vbl_seq, &sc->hw_mtx, "kmsvbl",
+	    KMS_VBL_TIMEOUT, 0, 0) == EWOULDBLOCK && ++*timeouts == 2)
+		sc->hw_broken = true;
+}
+
+/* Waits for the next refresh, without the lock. */
+static void
+kms_hw_wait(struct kms_softc *sc)
+{
+	uint32_t seq;
+	u_int timeouts;
+
+	sx_assert(&sc->lock, SA_XLOCKED);
+
+	sx_xunlock(&sc->lock);
+	timeouts = 0;
+	mtx_lock_spin(&sc->hw_mtx);
+	seq = sc->vbl_seq;
+	while (sc->hw_on && !sc->hw_broken && sc->vbl_seq == seq)
+		kms_hw_sleep(sc, &timeouts);
+	mtx_unlock_spin(&sc->hw_mtx);
+	sx_xlock(&sc->lock);
+}
+
+/* Finds the console in the display list.  Returns what is wrong, or NULL. */
+static const char *
+kms_hw_check(struct kms_softc *sc)
+{
+	uint32_t *words;
+	u_int i;
+
+	words = sc->hw_words;
+	if ((kms_hvs_read(sc, HVS_VERSION) & 0xff) != HVS_VERSION_D0)
+		return ("unknown version of the scaler");
+	sc->hw_ctrl0 = kms_hvs_read(sc, HVS_CTRL0(sc->port));
+	if ((sc->hw_ctrl0 & HVS_CTRL0_ENB) == 0 ||
+	    HVS_STATUS_MODE(kms_hvs_read(sc, HVS_STATUS(sc->port))) ==
+	    HVS_MODE_OFF)
+		return ("the scaler is off");
+	sc->hw_plane = HVS_LISTS +
+	    HVS_LIST_WORD(kms_hvs_read(sc, HVS_LIST(sc->port))) * 4;
+	if (sc->hw_plane + PLANE_WORDS * 4 > HVS_LISTS + HVS_LISTS_SIZE)
+		return ("no display list");
+	for (i = 0; i < PLANE_WORDS; i++)
+		words[i] = kms_hvs_read(sc, sc->hw_plane + i * 4);
+	if ((words[PLANE_CTL0] & (PLANE_CTL0_VALID | PLANE_CTL0_END)) !=
+	    PLANE_CTL0_VALID || words[PLANE_POS0] != 0 ||
+	    words[PLANE_SIZE] != ((sc->height - 1) << 16 | (sc->width - 1)) ||
+	    words[PLANE_PITCH] != sc->info->fb_stride)
+		return ("the console does not fill the display");
+	if ((words[PLANE_PTR0] & PLANE_PTR0_UPPER) != 0 ||
+	    words[PLANE_PTR1] != sc->info->fb_pbase)
+		return ("the display does not show the console");
+	if ((bus_read_4(sc->pv_mem, PV_CONTROL) & PV_CONTROL_ENB) == 0)
+		return ("the pixel valve is off");
+	return (NULL);
+}
+
+/* Starts the interrupts.  The framebuffer of the console is displayed. */
+static int
+kms_hw_start(struct kms_softc *sc)
+{
+	const char *why;
+	uint32_t seq;
+
+	sx_assert(&sc->lock, SA_XLOCKED);
+
+	if (sc->second == NULL || sc->hw_dead)
+		return (EOPNOTSUPP);
+	KASSERT(!sc->hw_on, ("rpi_kms: vblank is on"));
+	why = kms_hw_check(sc);
+	if (why != NULL) {
+		printf("rpi_kms: no page flips: %s\n", why);
+		kms_hw_errors++;
+		sc->hw_dead = true;
+		return (ENXIO);
+	}
+	seq = kms_seq(sc);
+	mtx_lock_spin(&sc->hw_mtx);
+	sc->vbl_seq = seq;
+	sc->vbl_time = sc->start + seq * KMS_PERIOD;
+	sc->hw_addr = sc->info->fb_pbase;
+	sc->hw_armed = sc->hw_broken = false;
+	sc->hw_early = sc->hw_strays = 0;
+	sc->hw_on = true;
+	bus_write_4(sc->pv_mem, PV_INTSTAT, PV_INT_VFP_START);
+	bus_write_4(sc->pv_mem, PV_INTEN, PV_INT_VFP_START);
+	mtx_unlock_spin(&sc->hw_mtx);
+	return (0);
+}
+
+/* Displays the framebuffer of the console, and stops the interrupts. */
+static void
+kms_hw_stop(struct kms_softc *sc)
+{
+	bool second;
+
+	if (!sc->hw_on)
+		return;
+	mtx_lock_spin(&sc->hw_mtx);
+	bus_write_4(sc->pv_mem, PV_INTEN, 0);
+	bus_write_4(sc->pv_mem, PV_INTSTAT, PV_INT_VFP_START);
+	second = sc->hw_addr == sc->second_pa;
+	if (second && kms_hw_same(sc))
+		kms_hw_set_addr(sc, sc->info->fb_pbase);
+	else if (second)
+		sc->hw_lost = sc->hw_dead = true;
+	sc->start = sc->vbl_time - sc->vbl_seq * KMS_PERIOD;
+	sc->hw_armed = false;
+	sc->hw_on = false;
+	wakeup(&sc->vbl_seq);
+	mtx_unlock_spin(&sc->hw_mtx);
+	/* From now on, these have to wait by the time. */
+	wakeup(&sc->waits);
+	/* The scaler reads the second one until the end of the frame. */
+	if (second)
+		pause_sbt("kmshvs", 2 * KMS_PERIOD, 0, 0);
+}
+
+/*
+ * Writes the address of an image that is complete.  Near the start of a frame,
+ * nobody can tell whether the scaler takes it for this frame or for the next
+ * one, and thus which interrupt means that it is displayed.  EAGAIN: try again
+ * soon.
+ */
+static int
+kms_hw_show(struct kms_softc *sc, uint32_t addr)
+{
+	uint32_t line, status;
+	int error;
+
+	mtx_lock_spin(&sc->hw_mtx);
+	status = kms_hvs_read(sc, HVS_STATUS(sc->port));
+	line = HVS_STATUS_LINE(status);
+	if (sc->hw_broken || !kms_hw_same(sc) || kms_hvs_read(sc,
+	    sc->hw_plane + PLANE_PTR1 * 4) != sc->hw_addr)
+		error = EIO;
+	else if (HVS_STATUS_MODE(status) != HVS_MODE_RUN ||
+	    line < KMS_SAFE_LINES || line + KMS_SAFE_LINES >= sc->height ||
+	    (bus_read_4(sc->pv_mem, PV_INTSTAT) & PV_INT_VFP_START) != 0)
+		error = EAGAIN;
+	else {
+		kms_hw_set_addr(sc, addr);
+		sc->hw_armed = true;
+		error = 0;
+	}
+	mtx_unlock_spin(&sc->hw_mtx);
+	return (error);
+}
+
+/* Goes back to copies, with this image.  Only the worker does this. */
+static void
+kms_hw_fail(struct kms_softc *sc, struct kms_fb *fb)
+{
+	printf("rpi_kms: page flips do not work, from now on images are "
+	    "copied\n");
+	kms_hw_errors++;
+	sc->hw_dead = true;
+	if (fb == NULL || sc->dpms != 0) {
+		memset(sc->screen, 0, sc->info->fb_size);
+		wmb();
+	} else
+		kms_copy(sc, sc->screen, fb, 0, 0, sc->width, sc->height);
+	kms_hw_stop(sc);
+}
+
+/* Displays an image, and returns when it is on the display. */
+static void
+kms_hw_flip(struct kms_softc *sc, struct kms_fb *fb)
+{
+	sbintime_t time;
+	char *back;
+	u_int timeouts, tries;
+	int error;
+	bool shown;
+
+	back = kms_front(sc) == sc->screen ? sc->second : sc->screen;
+	time = sbinuptime();
+	kms_copy(sc, back, fb, 0, 0, sc->width, sc->height);
+	kms_copy_us = sbttous(sbinuptime() - time);
+
+	tries = 0;
+	while ((error = kms_hw_show(sc, back == sc->screen ?
+	    sc->info->fb_pbase : sc->second_pa)) == EAGAIN && ++tries < 200)
+		pause_sbt("kmsline", SBT_1MS / 2, 0, 0);
+	shown = false;
+	if (error == 0) {
+		timeouts = 0;
+		mtx_lock_spin(&sc->hw_mtx);
+		while (sc->hw_armed && !sc->hw_broken)
+			kms_hw_sleep(sc, &timeouts);
+		shown = !sc->hw_broken;
+		mtx_unlock_spin(&sc->hw_mtx);
+	}
+	if (shown)
+		kms_hw_flips++;
+	else
+		kms_hw_fail(sc, fb);
 }
 
 /* Starts to write to the display, without the lock from then on. */
@@ -739,7 +1172,17 @@ kms_wait_idle(struct kms_softc *sc)
 		sx_sleep(&sc->copying, &sc->lock, 0, "kmsidl", 0);
 }
 
-/* Displays the next image at this refresh. */
+static void
+kms_clear(struct kms_softc *sc)
+{
+	memset(kms_front(sc), 0, sc->info->fb_stride * sc->height);
+	wmb();
+}
+
+/*
+ * Displays the next image at this refresh, or with page flips at the first one
+ * that is possible.
+ */
 static void
 kms_flip(struct kms_softc *sc, uint32_t seq)
 {
@@ -747,9 +1190,12 @@ kms_flip(struct kms_softc *sc, uint32_t seq)
 	sbintime_t time;
 
 	kms_copy_begin(sc);
-	if (sc->dpms == 0) {
+	if (sc->dpms == 0 && sc->hw_on) {
+		kms_hw_flip(sc, sc->next);
+		seq = kms_seq(sc);
+	} else if (sc->dpms == 0) {
 		time = sbinuptime();
-		kms_copy(sc, sc->next, 0, 0, sc->width, sc->height);
+		kms_copy(sc, sc->screen, sc->next, 0, 0, sc->width, sc->height);
 		kms_copy_us = sbttous(sbinuptime() - time);
 	}
 	kms_copy_end(sc);
@@ -787,17 +1233,54 @@ kms_redraw(struct kms_softc *sc)
 	fb->refs++;
 	kms_copy_begin(sc);
 	if (sc->dpms != 0)
-		memset(sc->screen, 0, sc->info->fb_size);
+		kms_clear(sc);
 	else
-		kms_copy(sc, fb, 0, 0, sc->width, sc->height);
+		kms_copy(sc, kms_front(sc), fb, 0, 0, sc->width, sc->height);
 	kms_copy_end(sc);
 	kms_fb_put(sc, fb);
+}
+
+/* Tells the programs that wait for this refresh. */
+static void
+kms_refreshed(struct kms_softc *sc, uint32_t seq)
+{
+	struct kms_queued *q, *tmp;
+
+	TAILQ_FOREACH_SAFE(q, &sc->waits, link, tmp) {
+		if ((int32_t)(seq - q->target) >= 0) {
+			TAILQ_REMOVE(&sc->waits, q, link);
+			kms_event_send(sc, q, seq);
+		}
+	}
+	if (sc->vbl_waiters != 0)
+		wakeup(&sc->waits);
+}
+
+/*
+ * Programs need not wait for the end of their jobs.  With page flips, a copy
+ * that starts at once can still be ready for the next refresh.
+ */
+static bool
+kms_next_ready(struct kms_softc *sc)
+{
+	struct v3d_dmabuf *db;
+	struct v3d_fence *fence;
+
+	db = sc->next->bo->db;
+	if (sc->hw_on && !v3d_dmabuf_idle(db) &&
+	    (fence = v3d_dmabuf_get_fence(db)) != NULL) {
+		/* Nobody else removes the next image. */
+		sx_xunlock(&sc->lock);
+		(void)v3d_fence_wait(fence, sbinuptime() + KMS_PERIOD);
+		v3d_fence_put(fence);
+		sx_xlock(&sc->lock);
+	}
+	return (v3d_dmabuf_idle(db));
 }
 
 static void
 kms_worker(void *arg)
 {
-	struct kms_queued *q, *tmp;
 	struct kms_softc *sc;
 	uint32_t seq;
 
@@ -808,28 +1291,36 @@ kms_worker(void *arg)
 			kms_redraw(sc);
 			continue;
 		}
-		if (sc->next == NULL && TAILQ_EMPTY(&sc->waits)) {
+		if (sc->hw_on && sc->hw_broken) {
+			kms_copy_begin(sc);
+			if (sc->hw_on)
+				kms_hw_fail(sc, sc->fb);
+			kms_copy_end(sc);
+			continue;
+		}
+		if (sc->next == NULL && TAILQ_EMPTY(&sc->waits) &&
+		    (!sc->hw_on || sc->vbl_waiters == 0)) {
 			/* The debugger cannot wake this up. */
 			sx_sleep(&sc->worker, &sc->lock, 0, "kmswrk",
 			    sc->held ? hz : 0);
 			continue;
 		}
-		seq = kms_seq(sc) + 1;
-		(void)kms_sleep_until(&sc->start, sc, 0, "kmsvbl",
-		    sc->start + seq * KMS_PERIOD);
-		seq = kms_seq(sc);
-		TAILQ_FOREACH_SAFE(q, &sc->waits, link, tmp) {
-			if ((int32_t)(seq - q->target) >= 0) {
-				TAILQ_REMOVE(&sc->waits, q, link);
-				kms_event_send(sc, q, seq);
-			}
+		if (sc->hw_on && (sc->next == NULL || sc->dpms != 0))
+			kms_hw_wait(sc);
+		else if (!sc->hw_on) {
+			seq = kms_seq(sc) + 1;
+			(void)kms_sleep_until(&sc->start, sc, 0, "kmsvbl",
+			    sc->start + seq * KMS_PERIOD);
 		}
+		seq = kms_seq(sc);
+		kms_refreshed(sc, seq);
 		if (sc->next == NULL)
 			continue;
-		/* Programs need not wait for the end of their jobs. */
-		if (v3d_dmabuf_idle(sc->next->bo->db))
+		if (kms_next_ready(sc)) {
 			kms_flip(sc, seq);
-		else
+			if (sc->hw_on)
+				kms_refreshed(sc, kms_seq(sc));
+		} else
 			kms_waits++;
 	}
 	sx_xunlock(&sc->lock);
@@ -1146,14 +1637,14 @@ kms_fw_property(uint32_t tag, void *data, size_t len)
 }
 
 static int
-kms_fw_clock(uint32_t tag, uint32_t *val)
+kms_fw_clock(uint32_t tag, uint32_t id, uint32_t *val)
 {
 	union msg_clock_state_body msg;
 	int error;
 
 	/* The messages for the state and for the rates look the same. */
 	memset(&msg, 0, sizeof(msg));
-	msg.req.clock_id = BCM2835_FIRMWARE_CLOCK_ID_M2MC;
+	msg.req.clock_id = id;
 	error = kms_fw_property(tag, &msg, sizeof(msg));
 	if (error == 0)
 		*val = msg.resp.state;
@@ -1173,16 +1664,19 @@ kms_hdmi_readable(struct kms_softc *sc)
 	if (sc->hdmi.size == 0)
 		return (false);
 	/* Old firmware may not know the state. */
-	if (kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_STATE, &val) == 0 &&
+	if (kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_STATE,
+	    BCM2835_FIRMWARE_CLOCK_ID_M2MC, &val) == 0 &&
 	    (val & (BCM2835_FIRMWARE_CLOCK_STATE_ON |
 	    BCM2835_FIRMWARE_CLOCK_STATE_NO_CLOCK)) !=
 	    BCM2835_FIRMWARE_CLOCK_STATE_ON)
 		return (false);
-	if (kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_RATE, &val) != 0)
+	if (kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_RATE,
+	    BCM2835_FIRMWARE_CLOCK_ID_M2MC, &val) != 0)
 		return (false);
 	/* The rate is 0 if only the firmware uses the clock. */
 	if (val == 0 &&
-	    (kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_MEASURED, &val) != 0 ||
+	    (kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_MEASURED,
+	    BCM2835_FIRMWARE_CLOCK_ID_M2MC, &val) != 0 ||
 	    val == 0))
 		return (false);
 	return ((bus_space_read_4(sc->dvp.bst, sc->dvp.bsh, DVP_SW_INIT) &
@@ -1400,6 +1894,117 @@ kms_display_free(struct kms_softc *sc)
 	kms_regs_unmap(&sc->dvp);
 }
 
+/*
+ * Gets the registers, the interrupt and the second framebuffer.  It is no error
+ * if that does not work.
+ */
+static void
+kms_hw_init(struct kms_softc *sc)
+{
+	struct kms_pv_softc *psc;
+	const char *why;
+	devclass_t dc;
+	vm_size_t size;
+	device_t dev;
+	phandle_t node;
+	uint32_t val;
+	int i;
+
+	if (kms_vblank == 0)
+		return;
+	why = NULL;
+	psc = NULL;
+	dev = NULL;
+	bus_topo_lock();
+	dc = devclass_find("rpi_kms_pv");
+	for (i = 0; dc != NULL && i < devclass_get_maxunit(dc); i++) {
+		dev = devclass_get_device(dc, i);
+		if (dev == NULL || !device_is_attached(dev))
+			continue;
+		psc = device_get_softc(dev);
+		if (psc->port == sc->port)
+			break;
+		psc = NULL;
+	}
+	if (psc == NULL) {
+		why = "no pixel valve";
+		goto fail;
+	}
+	node = ofw_bus_find_compatible(OF_finddevice("/"),
+	    "brcm,bcm2712-hvs");
+	if (node == 0 || OF_decode_addr(node, 0, &sc->hvs.bst, &sc->hvs.bsh,
+	    &sc->hvs.size) != 0) {
+		sc->hvs.size = 0;
+		why = "no scaler";
+		goto fail;
+	}
+	/*
+	 * A read without a clock can hang the system.  Only the measured rate
+	 * tells whether a clock of the firmware runs.
+	 */
+	if (sc->hvs.size < HVS_LISTS + HVS_LISTS_SIZE ||
+	    kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_MEASURED,
+	    BCM2835_FIRMWARE_CLOCK_ID_CORE, &val) != 0 || val == 0 ||
+	    kms_fw_clock(BCM2835_FIRMWARE_TAG_GET_CLOCK_MEASURED,
+	    BCM2835_FIRMWARE_CLOCK_ID_DISP, &val) != 0 || val == 0) {
+		why = "the scaler has no clock";
+		goto fail;
+	}
+	sc->pv_dev = dev;
+	sc->pv_mem = psc->mem;
+	sc->pv_irq = psc->irq;
+	why = kms_hw_check(sc);
+	if (why != NULL)
+		goto fail;
+	if (bus_read_4(sc->pv_mem, PV_INTEN) != 0) {
+		why = "the interrupt is in use";
+		goto fail;
+	}
+	/* The address has more bits, but this is what has been tested. */
+	size = round_page((vm_size_t)sc->info->fb_stride * sc->height);
+	sc->second = kmem_alloc_contig(size, M_NOWAIT, 0,
+	    BUS_SPACE_MAXADDR_32BIT, PAGE_SIZE, 0, VM_MEMATTR_WRITE_COMBINING);
+	if (sc->second == NULL) {
+		why = "no memory";
+		goto fail;
+	}
+	sc->second_pa = pmap_kextract((vm_offset_t)sc->second);
+	memset(sc->second, 0, size);
+	if (bus_setup_intr(dev, sc->pv_irq, INTR_TYPE_AV | INTR_MPSAFE,
+	    kms_pv_filter, kms_pv_intr, sc, &sc->pv_ih) != 0) {
+		kmem_free(sc->second, size);
+		sc->second = NULL;
+		why = "no interrupt";
+		goto fail;
+	}
+	bus_topo_unlock();
+	printf("rpi_kms: HDMI%d, page flips at the refresh\n", sc->port);
+	return;
+fail:
+	kms_regs_unmap(&sc->hvs);
+	bus_topo_unlock();
+	kms_hw_errors++;
+	printf("rpi_kms: no page flips: %s\n", why);
+}
+
+/* The display is not in use. */
+static void
+kms_hw_free(struct kms_softc *sc)
+{
+	if (sc->second == NULL)
+		return;
+	KASSERT(!sc->hw_on, ("rpi_kms: vblank is on"));
+	bus_teardown_intr(sc->pv_dev, sc->pv_irq, sc->pv_ih);
+	if (sc->hw_lost)
+		printf("rpi_kms: the display may use %#x, which is not freed\n",
+		    sc->second_pa);
+	else
+		kmem_free(sc->second, round_page(
+		    (vm_size_t)sc->info->fb_stride * sc->height));
+	sc->second = NULL;
+	kms_regs_unmap(&sc->hvs);
+}
+
 static uint32_t
 kms_fb_detect(struct kms_softc *sc)
 {
@@ -1433,24 +2038,13 @@ kms_fb_set_mode(struct kms_softc *sc __unused,
 	return (0);
 }
 
-static int
-kms_fb_enable_vblank(struct kms_softc *sc __unused)
-{
-	return (EOPNOTSUPP);
-}
-
-static void
-kms_fb_disable_vblank(struct kms_softc *sc __unused)
-{
-}
-
 static const struct kms_backend_ops kms_fb_backend_ops = {
 	.detect = kms_fb_detect,
 	.get_modes = kms_fb_get_modes,
 	.check_mode = kms_fb_check_mode,
 	.set_mode = kms_fb_set_mode,
-	.enable_vblank = kms_fb_enable_vblank,
-	.disable_vblank = kms_fb_disable_vblank,
+	.enable_vblank = kms_hw_start,
+	.disable_vblank = kms_hw_stop,
 };
 
 static int
@@ -1505,8 +2099,11 @@ kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
 			sc->x = arg->x;
 			sc->y = arg->y;
 			sc->dpms = 0;
-			if (!sc->held)
+			if (!sc->held) {
 				kms_console_hold(sc);
+				/* Without it, images are copied. */
+				(void)sc->backend->enable_vblank(sc);
+			}
 			kms_set_next(sc, fb, NULL);
 			kms_wait_idle(sc);
 		}
@@ -1605,7 +2202,7 @@ kms_dirty(struct kms_client *client, struct kms_dirty *arg)
 		y2 = MIN(MAX(y2, sc->y) - sc->y, sc->height);
 		if (x1 < x2 && y1 < y2) {
 			kms_copy_begin(sc);
-			kms_copy(sc, fb, x1, y1, x2, y2);
+			kms_copy(sc, kms_front(sc), fb, x1, y1, x2, y2);
 			kms_copy_end(sc);
 		}
 	}
@@ -1827,9 +2424,9 @@ kms_set_property(struct kms_client *client, uint32_t obj, uint32_t prop,
 	fb->refs++;
 	kms_copy_begin(sc);
 	if (value != 0)
-		memset(sc->screen, 0, sc->info->fb_size);
+		kms_clear(sc);
 	else
-		kms_copy(sc, fb, 0, 0, sc->width, sc->height);
+		kms_copy(sc, kms_front(sc), fb, 0, 0, sc->width, sc->height);
 	kms_copy_end(sc);
 	kms_fb_put(sc, fb);
 	return (0);
@@ -1989,13 +2586,21 @@ kms_wait_vblank(struct kms_client *client, union kms_wait_vblank *arg)
 
 	error = 0;
 	while ((int32_t)(seq - target) < 0 && error == 0) {
-		error = kms_sleep_until(&sc->waits, sc, PCATCH, "kmswvb",
-		    sc->start + (seq + 1) * KMS_PERIOD);
+		if (sc->hw_on) {
+			/* The worker waits for the interrupt. */
+			sc->vbl_waiters++;
+			wakeup(&sc->worker);
+			error = sx_sleep(&sc->waits, &sc->lock, PCATCH,
+			    "kmswvb", hz);
+			sc->vbl_waiters--;
+		} else
+			error = kms_sleep_until(&sc->waits, sc, PCATCH,
+			    "kmswvb", sc->start + (seq + 1) * KMS_PERIOD);
 		if (error == EWOULDBLOCK)
 			error = 0;
 		seq = kms_seq(sc);
 	}
-	tv = sbttotv(sc->start + seq * KMS_PERIOD);
+	tv = sbttotv(kms_seq_time(sc, seq));
 	arg->reply.type = type;
 	arg->reply.sequence = seq;
 	arg->reply.tv_sec = tv.tv_sec;
@@ -2462,6 +3067,20 @@ kms_check_console(struct kms_softc *sc)
 	return (0);
 }
 
+static int
+kms_sysctl_front(SYSCTL_HANDLER_ARGS)
+{
+	struct kms_softc *sc;
+	uint64_t addr;
+
+	sc = arg1;
+	sx_slock(&sc->lock);
+	addr = kms_front(sc) == sc->screen ? sc->info->fb_pbase :
+	    sc->second_pa;
+	sx_sunlock(&sc->lock);
+	return (sysctl_handle_64(oidp, &addr, 0, req));
+}
+
 /* Tells libdrm what the device is, see v3d(4). */
 static void
 kms_add_sysctls(struct kms_softc *sc)
@@ -2481,6 +3100,10 @@ kms_add_sysctls(struct kms_softc *sc)
 	SYSCTL_ADD_STRING(&sc->sysctl_ctx, SYSCTL_CHILDREN(oid), OID_AUTO,
 	    "compatible", CTLFLAG_RD, "freebsd,rpi-kms", 0,
 	    "Compatible strings of the device");
+	SYSCTL_ADD_PROC(&sc->sysctl_ctx, SYSCTL_STATIC_CHILDREN(_hw_rpi_kms),
+	    OID_AUTO, "front", CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    kms_sysctl_front, "QU",
+	    "Address of the framebuffer that is displayed");
 }
 
 static int
@@ -2510,8 +3133,10 @@ kms_load(struct kms_softc *sc)
 	sx_init(&sc->lock, "rpi_kms");
 	mtx_init(&sc->event_mtx, "rpi_kms events", NULL, MTX_DEF);
 	mtx_init(&sc->dma_mtx, "rpi_kms DMA", NULL, MTX_DEF);
+	mtx_init(&sc->hw_mtx, "rpi_kms vblank", NULL, MTX_SPIN);
 	kms_dma_init(sc);
 	kms_display_init(sc);
+	kms_hw_init(sc);
 	TAILQ_INIT(&sc->fbs);
 	TAILQ_INIT(&sc->waits);
 	sc->start = sbinuptime();
@@ -2546,7 +3171,9 @@ kms_load(struct kms_softc *sc)
 fail:
 	printf("rpi_kms: cannot create the device: %d\n", error);
 	kms_display_free(sc);
+	kms_hw_free(sc);
 	kms_dma_free(sc);
+	mtx_destroy(&sc->hw_mtx);
 	mtx_destroy(&sc->dma_mtx);
 	mtx_destroy(&sc->event_mtx);
 	sx_destroy(&sc->lock);
@@ -2576,7 +3203,9 @@ kms_unload(struct kms_softc *sc)
 	/* It ends without the lock, and then wakes this up. */
 	sx_sleep(sc->worker, &sc->lock, 0, "kmsend", 0);
 	sx_xunlock(&sc->lock);
+	kms_hw_free(sc);
 	kms_dma_free(sc);
+	mtx_destroy(&sc->hw_mtx);
 	mtx_destroy(&sc->dma_mtx);
 	mtx_destroy(&sc->event_mtx);
 	sx_destroy(&sc->lock);
@@ -2584,10 +3213,101 @@ kms_unload(struct kms_softc *sc)
 	return (0);
 }
 
+/*
+ * The device of a pixel valve.  This driver is unloaded before the rest, so it
+ * takes the page flips with it.
+ */
+static int
+kms_pv_probe(device_t dev)
+{
+	/* The node is disabled unless Linux shall use it. */
+	if (!ofw_bus_is_compatible(dev, "brcm,bcm2712-pixelvalve0") &&
+	    !ofw_bus_is_compatible(dev, "brcm,bcm2712-pixelvalve1"))
+		return (ENXIO);
+	device_set_desc(dev, "Pixel valve");
+	device_quiet(dev);
+	return (BUS_PROBE_DEFAULT);
+}
+
+static int
+kms_pv_attach(device_t dev)
+{
+	struct kms_pv_softc *psc;
+	int rid;
+
+	psc = device_get_softc(dev);
+	psc->port = ofw_bus_is_compatible(dev, "brcm,bcm2712-pixelvalve1");
+	rid = 0;
+	psc->mem = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid,
+	    RF_ACTIVE);
+	rid = 0;
+	psc->irq = bus_alloc_resource_any(dev, SYS_RES_IRQ, &rid, RF_ACTIVE);
+	if (psc->mem != NULL && psc->irq != NULL)
+		return (0);
+	device_printf(dev, "no registers or interrupt\n");
+	if (psc->irq != NULL)
+		bus_release_resource(dev, psc->irq);
+	if (psc->mem != NULL)
+		bus_release_resource(dev, psc->mem);
+	return (ENXIO);
+}
+
+static int
+kms_pv_detach(device_t dev)
+{
+	struct kms_pv_softc *psc;
+	struct kms_softc *sc;
+	bool busy;
+
+	sc = &kms_softc;
+	if (sc->second != NULL && sc->pv_dev == dev) {
+		sx_xlock(&sc->lock);
+		busy = sc->held;
+		if (!busy)
+			kms_hw_free(sc);
+		sx_xunlock(&sc->lock);
+		if (busy)
+			return (EBUSY);
+	}
+	psc = device_get_softc(dev);
+	bus_release_resource(dev, psc->irq);
+	bus_release_resource(dev, psc->mem);
+	return (0);
+}
+
+static device_method_t kms_pv_methods[] = {
+	DEVMETHOD(device_probe,		kms_pv_probe),
+	DEVMETHOD(device_attach,	kms_pv_attach),
+	DEVMETHOD(device_detach,	kms_pv_detach),
+	DEVMETHOD_END
+};
+
+static driver_t kms_pv_driver = {
+	"rpi_kms_pv",
+	kms_pv_methods,
+	sizeof(struct kms_pv_softc)
+};
+DRIVER_MODULE(rpi_kms_pv, simplebus, kms_pv_driver, 0, 0);
+
+static int
+kms_quiesce(struct kms_softc *sc)
+{
+	bool busy;
+
+	if (sc->cdev == NULL)
+		return (0);
+	sx_xlock(&sc->lock);
+	busy = sc->nclients != 0;
+	sx_xunlock(&sc->lock);
+	return (busy ? EBUSY : 0);
+}
+
 static int
 kms_modevent(module_t mod, int what, void *arg)
 {
 	switch (what) {
+	case MOD_QUIESCE:
+		return (kms_quiesce(&kms_softc));
 	case MOD_LOAD:
 		return (kms_load(&kms_softc));
 	case MOD_UNLOAD:

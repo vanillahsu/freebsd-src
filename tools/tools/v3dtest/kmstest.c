@@ -39,6 +39,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 
 #include <err.h>
@@ -76,7 +77,10 @@ static struct kms_mode mode;
 static uint32_t format;
 /* What the display shows, mapped through the console */
 static volatile uint32_t *screen;
-static size_t screen_stride;
+static size_t screen_stride, screen_size;
+/* With page flips, this can also be another framebuffer. */
+static uint64_t screen_front;
+static uint32_t *screen_copy;
 
 static void __printflike(2, 3)
 check(bool ok, const char *fmt, ...)
@@ -210,19 +214,56 @@ image_destroy(int fd, struct image *im)
 		err(1, "removal of an image");
 }
 
+static uint64_t
+screen_address(void)
+{
+	uint64_t addr;
+	size_t len;
+
+	addr = 0;
+	len = sizeof(addr);
+	(void)sysctlbyname("hw.rpi_kms.front", &addr, &len, NULL, 0);
+	return (addr);
+}
+
+/*
+ * The framebuffer that is displayed.  Another one than that of the console is
+ * not mapped, as it would be cached here and not in the kernel.
+ */
+static volatile uint32_t *
+screen_current(void)
+{
+	uint64_t addr;
+	int fd;
+
+	addr = screen_address();
+	if (addr == screen_front)
+		return (screen);
+	if (screen_copy == NULL && (screen_copy = malloc(screen_size)) == NULL)
+		err(1, "malloc");
+	fd = open("/dev/mem", O_RDONLY);
+	if (fd == -1 || pread(fd, screen_copy, screen_size, addr) !=
+	    (ssize_t)screen_size)
+		err(1, "/dev/mem at %#jx", (uintmax_t)addr);
+	close(fd);
+	return (screen_copy);
+}
+
 /* The number of pixels of the display that differ from the pattern */
 static u_int
 screen_differs(uint32_t seed)
 {
+	volatile uint32_t *p;
 	uint32_t x, y;
 	u_int bad;
 
 	if (screen == NULL)
 		return (0);
+	p = screen_current();
 	bad = 0;
 	for (y = 0; y < mode.vdisplay; y++)
 		for (x = 0; x < mode.hdisplay; x++)
-			bad += (screen[y * screen_stride + x] & 0xffffff) !=
+			bad += (p[y * screen_stride + x] & 0xffffff) !=
 			    pixel(x, y, seed);
 	return (bad);
 }
@@ -239,6 +280,8 @@ screen_open(void)
 		return;
 	}
 	screen_stride = type.fb_size / type.fb_height / 4;
+	screen_size = screen_stride * 4 * type.fb_height;
+	screen_front = screen_address();
 	screen = mmap(NULL, type.fb_size, PROT_READ, MAP_SHARED, fd, 0);
 	if (screen == MAP_FAILED) {
 		warn("mapping of the display");
@@ -953,7 +996,8 @@ test_dpms(int fd)
 	set.prop_id = ids[0];
 	set.value = 3;
 	error = req(fd, KMS_SETPROPERTY, &set);
-	check(error == 0 && (screen == NULL || (screen[0] | screen[999]) == 0),
+	check(error == 0 && (screen == NULL || (screen_current()[0] |
+	    screen_current()[999]) == 0),
 	    "off");
 	set.value = 0;
 	error = req(fd, KMS_SETPROPERTY, &set);
