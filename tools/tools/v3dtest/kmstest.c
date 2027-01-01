@@ -29,7 +29,8 @@
  * the display from the console while it runs.  If v3d(4) has a render node, it
  * also tests buffers that both devices use.
  *
- * usage: kmstest [-s seconds] [card [render node]]
+ * usage: kmstest [-m mode] [-s seconds] [card [render node]]
+ *	-m	number of the mode, the default is 0
  *	-s	show a pattern for this time, instead of the tests
  */
 
@@ -60,6 +61,7 @@
 #include <arm64/broadcom/bcm2712/v3d_drm.h>
 
 #define	FLIPS		120
+#define	MODES		8
 
 struct image {
 	uint32_t	handle;
@@ -74,6 +76,7 @@ static const char *node = "/dev/dri/renderD128";
 static int failures;
 static uint32_t crtc, connector;
 static struct kms_mode mode;
+static u_int mode_number;
 static uint32_t format;
 /* What the display shows, mapped through the console */
 static volatile uint32_t *screen;
@@ -425,6 +428,7 @@ test_objects(int fd)
 	struct v3d_drm_version version;
 	struct kms_resources res;
 	struct kms_connector conn;
+	struct kms_mode modes[MODES];
 	struct kms_encoder enc;
 	struct kms_plane plane;
 	struct kms_crtc c;
@@ -454,11 +458,14 @@ test_objects(int fd)
 		err(1, "resources");
 	memset(&conn, 0, sizeof(conn));
 	conn.connector_id = connector;
-	conn.count_modes = 1;
-	conn.modes_ptr = (uintptr_t)&mode;
+	conn.count_modes = MODES;
+	conn.modes_ptr = (uintptr_t)modes;
 	error = req(fd, KMS_GETCONNECTOR, &conn);
-	check(error == 0 && conn.connection == KMS_CONNECTED &&
-	    conn.count_modes == 1 && mode.hdisplay != 0, "%ux%u, %u Hz",
+	if (error == 0 && conn.count_modes <= MODES &&
+	    mode_number < conn.count_modes)
+		mode = modes[mode_number];
+	check(conn.connection == KMS_CONNECTED && mode.hdisplay != 0,
+	    "mode %u of %u: %ux%u, %u Hz", mode_number, conn.count_modes,
 	    mode.hdisplay, mode.vdisplay, mode.vrefresh);
 	memset(&enc, 0, sizeof(enc));
 	enc.encoder_id = encoder;
@@ -1082,9 +1089,11 @@ main(int argc, char **argv)
 	int ch, fd, seconds;
 
 	seconds = 0;
-	while ((ch = getopt(argc, argv, "s:")) != -1) {
-		if (ch != 's' || (seconds = atoi(optarg)) < 1)
-			errx(1, "usage: kmstest [-s seconds] "
+	while ((ch = getopt(argc, argv, "m:s:")) != -1) {
+		if (ch == 'm')
+			mode_number = atoi(optarg);
+		else if (ch != 's' || (seconds = atoi(optarg)) < 1)
+			errx(1, "usage: kmstest [-m mode] [-s seconds] "
 			    "[card [render node]]");
 	}
 	if (optind < argc)

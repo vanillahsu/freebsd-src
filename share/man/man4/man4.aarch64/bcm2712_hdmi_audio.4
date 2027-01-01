@@ -75,6 +75,9 @@ It is only needed if the driver cannot find out the rate.
 If a message says that the rate of the PLL does not fit the video mode, which
 is possible with deep colour, try the rate from that message.
 A wrong value gives no sound or one with dropouts.
+After
+.Xr rpi_kms 4
+has changed the mode, the value is only used if it fits the new one.
 .El
 .Sh SYSCTL VARIABLES
 These variables are read-only:
@@ -86,6 +89,7 @@ It is only shown if it is given by its full name, because it reads registers
 that the driver itself may not have used.
 .It Va dev.bcm2712_hdmi_audio.%d.tmds_rate
 The clock rate of the link in Hz.
+It changes with the mode of the display.
 .It Va dev.bcm2712_hdmi_audio.%d.tmds_source
 Where that rate comes from.
 .It Va dev.bcm2712_hdmi_audio.%d.n , dev.bcm2712_hdmi_audio.%d.cts

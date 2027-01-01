@@ -60,6 +60,7 @@ This has some consequences:
 .Bl -bullet
 .It
 There is one display with one mode, the one that the firmware has chosen.
+See below for another one.
 .It
 The firmware shows images only at the port where it found a display at boot.
 A display at the other port stays dark.
@@ -91,6 +92,24 @@ cause tearing.
 If the hardware is not in the expected state, or if the interrupts stop, the
 driver says so and copies images as it does by default, until it is loaded
 again.
+.Pp
+If the tunable
+.Va hw.rpi_kms.modeset
+is 1 too, programs can also choose 1280x720 pixels at 60 Hz, provided that the
+display knows this mode and that the firmware has started it with 1920x1080
+pixels at 60 Hz.
+The driver asks the firmware for the mode, and then looks at the hardware to
+find out whether it is set.
+This takes more than a second, and the display is black for some seconds.
+After a failure, the display gets the old mode again and the program an error.
+The console always has 1920x1080 pixels, so the driver changes the mode back
+once the program has closed the device.
+This is not possible after a panic or in the debugger: then only the last lines
+of the console are visible, without their right part.
+.Pp
+While the mode changes,
+.Xr bcm2712_hdmi_audio 4
+is silent.
 .Pp
 The firmware also reads the description of the display
 .Pq EDID
@@ -147,6 +166,12 @@ The default is 256.
 .It Va hw.rpi_kms.vblank
 Set to 1 to flip between two framebuffers at the real refresh.
 The default is 0.
+.It Va hw.rpi_kms.modeset
+Set to 1 to offer 1280x720 pixels if the description of the display has this
+mode, or to 2 to offer it always.
+This needs
+.Va hw.rpi_kms.vblank .
+The default is 0.
 .El
 .Sh SYSCTL VARIABLES
 .Bl -tag -width "hw.rpi_kms.dma_copies"
@@ -183,6 +208,10 @@ Number of images that were displayed with a page flip.
 .It Va hw.rpi_kms.hw_errors
 Number of failures of the page flips.
 After the first one, they are not used until the module is loaded again.
+.It Va hw.rpi_kms.mode_changes
+Number of changes of the mode, including those back to that of the console.
+.It Va hw.rpi_kms.mode_errors
+Number of changes of the mode that failed.
 .It Va hw.rpi_kms.front
 Physical address of the framebuffer that is displayed.
 .It Va hw.dri.1.busid , hw.dri.1.compatible
@@ -195,6 +224,7 @@ Display device
 .El
 .Sh SEE ALSO
 .Xr kenv 1 ,
+.Xr bcm2712_hdmi_audio 4 ,
 .Xr ddb 4 ,
 .Xr v3d 4 ,
 .Xr vt 4 ,

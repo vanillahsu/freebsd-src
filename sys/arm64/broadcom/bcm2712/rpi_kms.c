@@ -97,6 +97,7 @@
 
 #include <arm/broadcom/bcm2835/bcm2835_firmware.h>
 #include <arm64/broadcom/bcm2712/bcm2712_dma40.h>
+#include <arm64/broadcom/bcm2712/bcm2712_hdmi.h>
 #include <arm64/broadcom/bcm2712/rpi_kms_drm.h>
 #include <arm64/broadcom/bcm2712/v3d_dmabuf.h>
 #include <arm64/broadcom/bcm2712/v3d_drm.h>
@@ -124,6 +125,7 @@
 /* Requests to the firmware.  It numbers HDMI0 as 2 and HDMI1 as 7. */
 #define	KMS_FW_GET_DISPLAY_ID	0x00040016
 #define	KMS_FW_GET_EDID		0x00030023
+#define	KMS_FW_SET_TIMING	0x00048017
 #define	KMS_FW_HDMI0		2
 #define	KMS_FW_HDMI1		7
 
@@ -164,9 +166,17 @@
 #define	PLANE_PITCH		7
 #define	PLANE_WORDS		8
 
-/* The pixel valve, which takes the image from the scaler to a port */
+/*
+ * The pixel valve, which takes the image from the scaler to a port.  On
+ * stepping D0 it has two pixels per clock, so its horizontal values are halved.
+ */
 #define	PV_CONTROL		0x00
 #define	 PV_CONTROL_ENB		(1u << 0)
+#define	PV_HORZA		0x0c	/* Back porch, sync */
+#define	PV_HORZB		0x10	/* Front porch, pixels */
+#define	PV_VERTA		0x14	/* The same with lines */
+#define	PV_VERTB		0x18
+#define	 PV_PAIR(high, low)	((uint32_t)(high) << 16 | (low))
 #define	PV_INTEN		0x24
 #define	PV_INTSTAT		0x28
 #define	 PV_INT_VFP_START	(1u << 7)
@@ -174,6 +184,11 @@
 #define	KMS_VBL_TIMEOUT		(SBT_1S / 10)
 #define	KMS_VBL_MAX_BAD		50	/* Interrupts */
 #define	KMS_SAFE_LINES		32	/* See kms_hw_show() */
+#define	KMS_LISTS		4	/* The firmware uses two. */
+#define	KMS_LISTS_TIME		(5 * KMS_PERIOD) /* To see all of them */
+#define	KMS_MODE_TRIES		3
+#define	KMS_MODE_SETTLE		(SBT_1S)
+#define	KMS_MODE_TIMEOUT	(SBT_1S)	/* After that */
 
 /* The names of all objects */
 enum kms_id {
@@ -244,12 +259,62 @@ struct kms_client {
 	struct selinfo		sel;
 };
 
+/* A mode as the firmware wants it */
+struct kms_fw_timing {
+	uint8_t			display;
+	uint8_t			pad;
+	uint16_t		vic;	/* Number of CTA-861 */
+	uint32_t		clock;	/* kHz */
+	uint16_t		hdisplay;
+	uint16_t		hsync_start;
+	uint16_t		hsync_end;
+	uint16_t		htotal;
+	uint16_t		hskew;
+	uint16_t		vdisplay;
+	uint16_t		vsync_start;
+	uint16_t		vsync_end;
+	uint16_t		vtotal;
+	uint16_t		vscan;
+	uint16_t		vrefresh;
+	uint16_t		pad2;
+	uint32_t		flags;
+#define	FW_TIMING_PHSYNC	(1u << 0)
+#define	FW_TIMING_PVSYNC	(1u << 1)
+#define	FW_TIMING_16_9		(2u << 4)
+#define	FW_TIMING_LIMITED	(1u << 8)	/* Levels from 16 to 235 */
+};
+CTASSERT(sizeof(struct kms_fw_timing) == 36);
+
+/* The first one is that of the console. */
+#define	KMS_VIC_720P		4
+#define	KMS_FW_FLAGS		(FW_TIMING_PHSYNC | FW_TIMING_PVSYNC |	\
+				FW_TIMING_16_9 | FW_TIMING_LIMITED)
+static const struct kms_fw_timing kms_timings[] = {
+	{
+		.vic = 16, .clock = 148500,
+		.hdisplay = 1920, .hsync_start = 2008, .hsync_end = 2052,
+		.htotal = 2200,
+		.vdisplay = 1080, .vsync_start = 1084, .vsync_end = 1089,
+		.vtotal = 1125,
+		.vrefresh = KMS_RATE, .flags = KMS_FW_FLAGS
+	},
+	{
+		.vic = KMS_VIC_720P, .clock = 74250,
+		.hdisplay = 1280, .hsync_start = 1390, .hsync_end = 1430,
+		.htotal = 1650,
+		.vdisplay = 720, .vsync_start = 725, .vsync_end = 730,
+		.vtotal = 750,
+		.vrefresh = KMS_RATE, .flags = KMS_FW_FLAGS
+	},
+};
+#define	KMS_MODES		nitems(kms_timings)
+
 struct kms_softc;
 
 /*
- * Backend hook seam for future HDMI modeset support.  kms_fb_backend_ops keeps
- * the mode of the firmware.  Without a real vblank, images are copied to its
- * framebuffer.
+ * Backend hook seam for HDMI modeset support.  kms_fb_backend_ops asks the
+ * firmware for modes that fit into its framebuffer, if this is wanted.  Without
+ * a real vblank, images are copied to this framebuffer.
  */
 struct kms_backend_ops {
 	uint32_t	(*detect)(struct kms_softc *sc);
@@ -290,10 +355,13 @@ struct kms_softc {
 	const struct kms_backend_ops *backend;
 	struct fb_info		*info;	/* Of the console */
 	char			*screen; /* Its framebuffer, see kms_load() */
-	uint32_t		width;
+	uint32_t		width;	/* Of the mode that is set */
 	uint32_t		height;
 	uint32_t		formats[2];
 	struct kms_mode		mode;
+	bool			modeset; /* It can be changed. */
+	struct kms_mode		modes[KMS_MODES];
+	struct sx		mode_lock; /* For registers of the port */
 	bool			held;	/* The console does not draw. */
 	fb_enter_t		*old_enter; /* See kms_console_enter() */
 	volatile bool		shown;	/* It does, for the debugger. */
@@ -335,9 +403,11 @@ struct kms_softc {
 	bool			hw_dead; /* Never again */
 	bool			hw_lost; /* It may still use the second one. */
 	uint32_t		hw_ctrl0;
-	uint32_t		hw_plane; /* Offset of its entry in the list */
+	uint32_t		hw_planes[KMS_LISTS]; /* Offsets, see below */
+	u_int			hw_nplanes;
 	uint32_t		hw_words[PLANE_WORDS];
-	volatile uint32_t	hw_addr; /* In the list */
+	volatile uint32_t	hw_addr; /* In the lists */
+	volatile bool		hw_shifted; /* See kms_console_enter() */
 	/* Protected by hw_mtx */
 	bool			hw_armed; /* It is new. */
 	bool			hw_broken;
@@ -359,6 +429,7 @@ struct kms_softc {
 	uint32_t		edid_id;	/* 0: there is none */
 	uint32_t		edid_len;
 	uint8_t			edid[KMS_EDID_MAX];
+	bool			has_720p;
 };
 
 /* Sleeps until that time, or until somebody wakes it up. */
@@ -423,6 +494,18 @@ static u_int kms_hw_errors;
 SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, hw_errors, CTLFLAG_RD, &kms_hw_errors, 0,
     "Failures of page flips, after which they are not used any more");
 
+static int kms_modeset = 0;
+SYSCTL_INT(_hw_rpi_kms, OID_AUTO, modeset, CTLFLAG_RDTUN, &kms_modeset, 0,
+    "Offer 1280x720, 1: if the display knows it, 2: always");
+
+static u_int kms_mode_changes;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, mode_changes, CTLFLAG_RD, &kms_mode_changes,
+    0, "Changes of the mode");
+
+static u_int kms_mode_errors;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, mode_errors, CTLFLAG_RD, &kms_mode_errors, 0,
+    "Changes of the mode that failed");
+
 static int kms_hotplug = 0;
 SYSCTL_INT(_hw_rpi_kms, OID_AUTO, hotplug, CTLFLAG_RWTUN, &kms_hotplug, 0,
     "Report when the display is unplugged, 0: it is always connected");
@@ -460,31 +543,78 @@ kms_hvs_read(struct kms_softc *sc, bus_size_t reg)
 	return (bus_space_read_4(sc->hvs.bst, sc->hvs.bsh, reg));
 }
 
-/* Is the list still the one that was found?  The address does not matter. */
+static uint32_t
+kms_hw_list(struct kms_softc *sc)
+{
+	return (HVS_LISTS +
+	    HVS_LIST_WORD(kms_hvs_read(sc, HVS_LIST(sc->port))) * 4);
+}
+
+/*
+ * Are the lists still those that were found?  The address does not matter.  The
+ * firmware uses one list until it has changed the mode for the first time.
+ * After that it has two with the same contents, and uses another one in each
+ * frame.
+ */
 static bool
 kms_hw_same(struct kms_softc *sc)
 {
-	u_int i;
+	uint32_t list;
+	u_int i, n;
+	bool found;
 
-	if (kms_hvs_read(sc, HVS_CTRL0(sc->port)) != sc->hw_ctrl0 ||
-	    HVS_LISTS + HVS_LIST_WORD(kms_hvs_read(sc, HVS_LIST(sc->port))) *
-	    4 != sc->hw_plane)
+	if (kms_hvs_read(sc, HVS_CTRL0(sc->port)) != sc->hw_ctrl0)
 		return (false);
-	for (i = 0; i < PLANE_WORDS; i++) {
-		if (i != PLANE_CONTEXT && i != PLANE_PTR1 &&
-		    kms_hvs_read(sc, sc->hw_plane + i * 4) != sc->hw_words[i])
-			return (false);
+	list = kms_hw_list(sc);
+	found = false;
+	for (n = 0; n < sc->hw_nplanes; n++) {
+		if (sc->hw_planes[n] == list)
+			found = true;
+		for (i = 0; i < PLANE_WORDS; i++) {
+			if (i != PLANE_CONTEXT && i != PLANE_PTR1 &&
+			    kms_hvs_read(sc, sc->hw_planes[n] + i * 4) !=
+			    sc->hw_words[i])
+				return (false);
+		}
 	}
-	return (true);
+	return (found);
 }
 
 /* The scaler takes the address once, at the start of a frame. */
 static void
 kms_hw_set_addr(struct kms_softc *sc, uint32_t addr)
 {
+	u_int n;
+
 	sc->hw_addr = addr;
-	bus_space_write_4(sc->hvs.bst, sc->hvs.bsh,
-	    sc->hw_plane + PLANE_PTR1 * 4, addr);
+	for (n = 0; n < sc->hw_nplanes; n++)
+		bus_space_write_4(sc->hvs.bst, sc->hvs.bsh,
+		    sc->hw_planes[n] + PLANE_PTR1 * 4, addr);
+}
+
+static bool
+kms_hw_has_addr(struct kms_softc *sc, uint32_t addr)
+{
+	u_int n;
+
+	for (n = 0; n < sc->hw_nplanes; n++) {
+		if (kms_hvs_read(sc, sc->hw_planes[n] + PLANE_PTR1 * 4) != addr)
+			return (false);
+	}
+	return (true);
+}
+
+/* Undoes what kms_console_enter() has done to the address. */
+static void
+kms_hw_unshift(struct kms_softc *sc)
+{
+	if (!sc->hw_shifted)
+		return;
+	mtx_lock_spin(&sc->hw_mtx);
+	if (kms_hw_same(sc))
+		kms_hw_set_addr(sc, sc->info->fb_pbase);
+	sc->hw_shifted = false;
+	mtx_unlock_spin(&sc->hw_mtx);
 }
 
 static void
@@ -523,11 +653,15 @@ kms_console_release(struct kms_softc *sc)
  * debugger or a panic takes the console.  Only the latter matter here: the text
  * has to be visible then.  At that time the other CPUs are stopped, maybe while
  * they hold any lock or copy an image, so this must not lock or sleep.
+ *
+ * The mode cannot be changed here.  If it is smaller than the console, the last
+ * lines are displayed, as the message is most likely there.
  */
 static int
 kms_console_enter(void *arg __unused)
 {
 	struct kms_softc *sc;
+	uint32_t hidden;
 
 	sc = &kms_softc;
 	if (!sc->held || (!KERNEL_PANICKED() && !kdb_active))
@@ -549,8 +683,12 @@ kms_console_enter(void *arg __unused)
 	atomic_clear_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
 	memset(sc->screen, 0, sc->info->fb_size);
 	wmb();
-	if (sc->hw_on && kms_hw_same(sc))
-		kms_hw_set_addr(sc, sc->info->fb_pbase);
+	hidden = sc->info->fb_height - sc->height;
+	if ((sc->hw_on || hidden != 0) && kms_hw_same(sc)) {
+		kms_hw_set_addr(sc, sc->info->fb_pbase +
+		    hidden * sc->info->fb_stride);
+		sc->hw_shifted = hidden != 0;
+	}
 	return (0);
 }
 
@@ -884,8 +1022,8 @@ kms_copy(struct kms_softc *sc, char *screen, struct kms_fb *fb, uint32_t x1,
 }
 
 /*
- * Page flips.  The firmware has set up the scaler, and does not change the list
- * while the mode stays the same.
+ * Page flips.  The firmware has set up the scaler, and does not change the
+ * lists while the mode stays the same.
  */
 
 static int
@@ -966,14 +1104,67 @@ kms_hw_wait(struct kms_softc *sc)
 	sx_xlock(&sc->lock);
 }
 
-/* Finds the console in the display list.  Returns what is wrong, or NULL. */
+/* Waits long enough to see all lists that are in use. */
+static const char *
+kms_hw_find_lists(struct kms_softc *sc)
+{
+	sbintime_t end;
+	uint32_t list;
+	u_int n;
+
+	sc->hw_nplanes = 0;
+	end = sbinuptime() + KMS_LISTS_TIME;
+	do {
+		list = kms_hw_list(sc);
+		if (list + PLANE_WORDS * 4 > HVS_LISTS + HVS_LISTS_SIZE)
+			return ("no display list");
+		for (n = 0; n < sc->hw_nplanes; n++) {
+			if (sc->hw_planes[n] == list)
+				break;
+		}
+		if (n == KMS_LISTS)
+			return ("too many display lists");
+		if (n == sc->hw_nplanes) {
+			sc->hw_planes[n] = list;
+			sc->hw_nplanes = n + 1;
+		}
+		pause_sbt("kmslst", SBT_1MS, 0, 0);
+	} while (sbinuptime() < end);
+	return (NULL);
+}
+
+/* Is this the entry of the console?  Its size does not matter. */
+static const char *
+kms_hw_check_words(struct kms_softc *sc, const uint32_t *words)
+{
+	if ((words[PLANE_CTL0] & (PLANE_CTL0_VALID | PLANE_CTL0_END)) !=
+	    PLANE_CTL0_VALID || words[PLANE_POS0] != 0 ||
+	    words[PLANE_PITCH] != sc->info->fb_stride)
+		return ("the console does not fill the display");
+	if ((words[PLANE_PTR0] & PLANE_PTR0_UPPER) != 0 ||
+	    words[PLANE_PTR1] != sc->info->fb_pbase)
+		return ("the display does not show the console");
+	return (NULL);
+}
+
+static void
+kms_hw_read_words(struct kms_softc *sc, u_int n, uint32_t *words)
+{
+	u_int i;
+
+	for (i = 0; i < PLANE_WORDS; i++)
+		words[i] = kms_hvs_read(sc, sc->hw_planes[n] + i * 4);
+}
+
+#define	PLANE_DIM(width, height)	(((height) - 1) << 16 | ((width) - 1))
+
+/* Finds the console in the display lists.  Returns what is wrong, or NULL. */
 static const char *
 kms_hw_check(struct kms_softc *sc)
 {
-	uint32_t *words;
-	u_int i;
+	const char *why;
+	u_int n;
 
-	words = sc->hw_words;
 	if ((kms_hvs_read(sc, HVS_VERSION) & 0xff) != HVS_VERSION_D0)
 		return ("unknown version of the scaler");
 	sc->hw_ctrl0 = kms_hvs_read(sc, HVS_CTRL0(sc->port));
@@ -981,20 +1172,18 @@ kms_hw_check(struct kms_softc *sc)
 	    HVS_STATUS_MODE(kms_hvs_read(sc, HVS_STATUS(sc->port))) ==
 	    HVS_MODE_OFF)
 		return ("the scaler is off");
-	sc->hw_plane = HVS_LISTS +
-	    HVS_LIST_WORD(kms_hvs_read(sc, HVS_LIST(sc->port))) * 4;
-	if (sc->hw_plane + PLANE_WORDS * 4 > HVS_LISTS + HVS_LISTS_SIZE)
-		return ("no display list");
-	for (i = 0; i < PLANE_WORDS; i++)
-		words[i] = kms_hvs_read(sc, sc->hw_plane + i * 4);
-	if ((words[PLANE_CTL0] & (PLANE_CTL0_VALID | PLANE_CTL0_END)) !=
-	    PLANE_CTL0_VALID || words[PLANE_POS0] != 0 ||
-	    words[PLANE_SIZE] != ((sc->height - 1) << 16 | (sc->width - 1)) ||
-	    words[PLANE_PITCH] != sc->info->fb_stride)
-		return ("the console does not fill the display");
-	if ((words[PLANE_PTR0] & PLANE_PTR0_UPPER) != 0 ||
-	    words[PLANE_PTR1] != sc->info->fb_pbase)
-		return ("the display does not show the console");
+	why = kms_hw_find_lists(sc);
+	for (n = 0; why == NULL && n < sc->hw_nplanes; n++) {
+		kms_hw_read_words(sc, n, sc->hw_words);
+		why = kms_hw_check_words(sc, sc->hw_words);
+		if (why == NULL && sc->hw_words[PLANE_SIZE] !=
+		    PLANE_DIM(sc->width, sc->height))
+			why = "the console does not fill the display";
+	}
+	if (why != NULL)
+		return (why);
+	if (!kms_hw_same(sc))
+		return ("the display lists differ");
 	if ((bus_read_4(sc->pv_mem, PV_CONTROL) & PV_CONTROL_ENB) == 0)
 		return ("the pixel valve is off");
 	return (NULL);
@@ -1037,18 +1226,22 @@ kms_hw_start(struct kms_softc *sc)
 static void
 kms_hw_stop(struct kms_softc *sc)
 {
-	bool second;
+	bool moved, second;
 
+	kms_hw_unshift(sc);
 	if (!sc->hw_on)
 		return;
 	mtx_lock_spin(&sc->hw_mtx);
 	bus_write_4(sc->pv_mem, PV_INTEN, 0);
 	bus_write_4(sc->pv_mem, PV_INTSTAT, PV_INT_VFP_START);
 	second = sc->hw_addr == sc->second_pa;
-	if (second && kms_hw_same(sc))
+	moved = sc->hw_addr != sc->info->fb_pbase;
+	if (moved && kms_hw_same(sc))
 		kms_hw_set_addr(sc, sc->info->fb_pbase);
-	else if (second)
-		sc->hw_lost = sc->hw_dead = true;
+	else if (moved) {
+		sc->hw_dead = true;
+		sc->hw_lost = second;
+	}
 	sc->start = sc->vbl_time - sc->vbl_seq * KMS_PERIOD;
 	sc->hw_armed = false;
 	sc->hw_on = false;
@@ -1076,8 +1269,8 @@ kms_hw_show(struct kms_softc *sc, uint32_t addr)
 	mtx_lock_spin(&sc->hw_mtx);
 	status = kms_hvs_read(sc, HVS_STATUS(sc->port));
 	line = HVS_STATUS_LINE(status);
-	if (sc->hw_broken || !kms_hw_same(sc) || kms_hvs_read(sc,
-	    sc->hw_plane + PLANE_PTR1 * 4) != sc->hw_addr)
+	if (sc->hw_broken || !kms_hw_same(sc) ||
+	    !kms_hw_has_addr(sc, sc->hw_addr))
 		error = EIO;
 	else if (HVS_STATUS_MODE(status) != HVS_MODE_RUN ||
 	    line < KMS_SAFE_LINES || line + KMS_SAFE_LINES >= sc->height ||
@@ -1226,6 +1419,7 @@ kms_redraw(struct kms_softc *sc)
 	if (sc->held)
 		atomic_set_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
 	sc->shown = false;
+	kms_hw_unshift(sc);
 	fb = sc->fb;
 	/* The next image covers all, and the position may be for that one. */
 	if (fb == NULL || (sc->next != NULL && sc->dpms == 0))
@@ -1347,16 +1541,20 @@ kms_off(struct kms_softc *sc)
 	fb = sc->fb;
 	sc->fb = NULL;
 	sc->dpms = 0;
+	/* All of the text has to be visible. */
+	if (sc->modeset)
+		(void)sc->backend->set_mode(sc, &sc->modes[0]);
 	kms_console_release(sc);
 	kms_fb_put(sc, fb);
 }
 
-/* Whether the image covers the display from this position on */
+/* Whether the image covers a display of this size from this position on */
 static bool
-kms_fb_covers(struct kms_softc *sc, struct kms_fb *fb, uint32_t x, uint32_t y)
+kms_fb_covers(const struct kms_fb *fb, uint32_t width, uint32_t height,
+    uint32_t x, uint32_t y)
 {
-	return (fb->width >= sc->width && x <= fb->width - sc->width &&
-	    fb->height >= sc->height && y <= fb->height - sc->height);
+	return (fb->width >= width && x <= fb->width - width &&
+	    fb->height >= height && y <= fb->height - height);
 }
 
 /*
@@ -1746,6 +1944,53 @@ kms_edid_size(const uint8_t *edid, uint32_t *width, uint32_t *height)
 		*width = *height = 0;
 }
 
+/* Does the display know 1280x720 at 60 Hz? */
+static bool
+kms_edid_720p(const uint8_t *edid, uint32_t len)
+{
+	const uint8_t *ext;
+	uint32_t first, i, j, n, off;
+
+#define	DTD_720P(d)							\
+	((d)[0] == (7425 & 0xff) && (d)[1] == 7425 >> 8 &&		\
+	((d)[2] | ((d)[4] & 0xf0) << 4) == 1280 &&			\
+	((d)[3] | ((d)[4] & 0x0f) << 8) == 1650 - 1280 &&		\
+	((d)[5] | ((d)[7] & 0xf0) << 4) == 720 && ((d)[17] & 0x80) == 0)
+	if (len == 0)
+		return (false);
+	for (i = 54; i < 126; i += 18) {
+		if (DTD_720P(&edid[i]))
+			return (true);
+	}
+	/* Standard timings: pixels / 8 - 31, 16:9 and the rate - 60 */
+	for (i = 38; i < 54; i += 2) {
+		if (edid[i] == 1280 / 8 - 31 && edid[i + 1] == 3 << 6)
+			return (true);
+	}
+	for (off = KMS_EDID_BLOCK; off < len; off += KMS_EDID_BLOCK) {
+		ext = edid + off;
+		if (ext[0] != 2 || ext[1] < 3 || ext[2] < 4)
+			continue;
+		first = MIN(ext[2], KMS_EDID_BLOCK - 1);
+		for (i = 4; i < first; i += n + 1) {
+			n = ext[i] & 0x1f;
+			if (ext[i] >> 5 != 2)
+				continue;
+			/* The highest bit marks a native mode. */
+			for (j = i + 1; j <= i + n && j < first; j++) {
+				if ((ext[j] & 0x7f) == KMS_VIC_720P)
+					return (true);
+			}
+		}
+		for (i = first; i + 18 < KMS_EDID_BLOCK; i += 18) {
+			if (DTD_720P(&ext[i]))
+				return (true);
+		}
+	}
+#undef DTD_720P
+	return (false);
+}
+
 /*
  * Finds out what has changed.  A display counts as connected if this is not
  * known, or not wanted.  One that is replaced by another in less than a second
@@ -1758,9 +2003,12 @@ kms_display_update(struct kms_softc *sc)
 	uint32_t height, len, width;
 	bool connected;
 
+	/* The port may have no clock while the mode changes. */
+	sx_xlock(&sc->mode_lock);
 	connected = kms_hotplug == 0 || !kms_hdmi_readable(sc) ||
 	    (bus_space_read_4(sc->hdmi.bst, sc->hdmi.bsh, HDMI_HOTPLUG) &
 	    HOTPLUG_CONNECTED) != 0;
+	sx_xunlock(&sc->mode_lock);
 	if (!connected)
 		sc->edid_tries = 0;
 	if (connected == sc->connected)
@@ -1781,6 +2029,7 @@ kms_display_update(struct kms_softc *sc)
 	sc->mm_height = height;
 	sc->edid_len = len;
 	memcpy(sc->edid, edid, len);
+	sc->has_720p = kms_edid_720p(edid, len);
 	/* Another EDID gets another number. */
 	sc->edid_id = len == 0 ? 0 : KMS_BLOB_IDS | (kms_hotplugs + 1);
 	sx_xunlock(&sc->lock);
@@ -1895,6 +2144,144 @@ kms_display_free(struct kms_softc *sc)
 }
 
 /*
+ * Modes.  The framebuffers keep their size and pitch.  A smaller mode displays
+ * their first lines and columns.
+ */
+
+/* Does the hardware use this mode? */
+static bool
+kms_mode_is_set(struct kms_softc *sc, const struct kms_fw_timing *t)
+{
+	return ((bus_read_4(sc->pv_mem, PV_CONTROL) & PV_CONTROL_ENB) != 0 &&
+	    bus_read_4(sc->pv_mem, PV_HORZA) ==
+	    PV_PAIR((t->htotal - t->hsync_end) / 2,
+	    (t->hsync_end - t->hsync_start) / 2) &&
+	    bus_read_4(sc->pv_mem, PV_HORZB) ==
+	    PV_PAIR((t->hsync_start - t->hdisplay) / 2, t->hdisplay / 2) &&
+	    bus_read_4(sc->pv_mem, PV_VERTA) ==
+	    PV_PAIR(t->vtotal - t->vsync_end, t->vsync_end - t->vsync_start) &&
+	    bus_read_4(sc->pv_mem, PV_VERTB) ==
+	    PV_PAIR(t->vsync_start - t->vdisplay, t->vdisplay) &&
+	    kms_hvs_read(sc, HVS_CTRL0(sc->port)) ==
+	    (HVS_CTRL0_ENB | (t->hdisplay - 1) << 16 | (t->vdisplay - 1)) &&
+	    HVS_STATUS_MODE(kms_hvs_read(sc, HVS_STATUS(sc->port))) !=
+	    HVS_MODE_OFF);
+}
+
+/* The firmware leaves the size of the console in the lists as it is. */
+static const char *
+kms_mode_resize(struct kms_softc *sc)
+{
+	uint32_t words[PLANE_WORDS];
+	const char *why;
+	u_int n;
+	int tries;
+
+	for (tries = 0; tries < KMS_MODE_TRIES; tries++) {
+		kms_hw_unshift(sc);
+		why = kms_hw_find_lists(sc);
+		for (n = 0; why == NULL && n < sc->hw_nplanes; n++) {
+			kms_hw_read_words(sc, n, words);
+			why = kms_hw_check_words(sc, words);
+			if (why == NULL && words[PLANE_SIZE] !=
+			    PLANE_DIM(sc->width, sc->height))
+				bus_space_write_4(sc->hvs.bst, sc->hvs.bsh,
+				    sc->hw_planes[n] + PLANE_SIZE * 4,
+				    PLANE_DIM(sc->width, sc->height));
+		}
+		if (why == NULL)
+			why = kms_hw_check(sc);
+		if (why == NULL) {
+			/* All lists show the console, so this is over. */
+			sc->hw_lost = false;
+			break;
+		}
+	}
+	return (why);
+}
+
+static void
+kms_mode_store(struct kms_softc *sc, u_int mode)
+{
+	sc->mode = sc->modes[mode];
+	sc->width = sc->mode.hdisplay;
+	sc->height = sc->mode.vdisplay;
+}
+
+/* Returns what is wrong, or NULL.  Then the lists are also right. */
+static const char *
+kms_mode_apply(struct kms_softc *sc, u_int mode)
+{
+	struct kms_fw_timing timing;
+	sbintime_t end;
+	bool set;
+
+	timing = kms_timings[mode];
+	timing.display = sc->port == 0 ? KMS_FW_HDMI0 : KMS_FW_HDMI1;
+	EVENTHANDLER_INVOKE(bcm2712_hdmi_mode, sc->port, true);
+	sx_xlock(&sc->mode_lock);
+	/* This returns an error even if it has worked. */
+	(void)kms_fw_property(KMS_FW_SET_TIMING, &timing, sizeof(timing));
+	/* The display needs longer than this to show the image again. */
+	pause_sbt("kmsmod", KMS_MODE_SETTLE, 0, 0);
+	end = sbinuptime() + KMS_MODE_TIMEOUT;
+	while (!(set = kms_mode_is_set(sc, &timing)) && sbinuptime() < end)
+		pause_sbt("kmsmod", 10 * SBT_1MS, 0, 0);
+	sx_xunlock(&sc->mode_lock);
+	EVENTHANDLER_INVOKE(bcm2712_hdmi_mode, sc->port, false);
+	if (!set)
+		return ("the firmware did not set it");
+	kms_mode_store(sc, mode);
+	return (kms_mode_resize(sc));
+}
+
+static void
+kms_mode_convert(struct kms_mode *mode, const struct kms_fw_timing *t)
+{
+	memset(mode, 0, sizeof(*mode));
+	mode->clock = t->clock;
+	mode->hdisplay = t->hdisplay;
+	mode->hsync_start = t->hsync_start;
+	mode->hsync_end = t->hsync_end;
+	mode->htotal = t->htotal;
+	mode->vdisplay = t->vdisplay;
+	mode->vsync_start = t->vsync_start;
+	mode->vsync_end = t->vsync_end;
+	mode->vtotal = t->vtotal;
+	mode->vrefresh = t->vrefresh;
+	mode->flags = KMS_MODE_PHSYNC | KMS_MODE_PVSYNC;
+	mode->type = KMS_MODE_DRIVER;
+	snprintf(mode->name, sizeof(mode->name), "%ux%u", t->hdisplay,
+	    t->vdisplay);
+}
+
+/* Needs all that page flips need.  It is no error if it does not work. */
+static void
+kms_modeset_init(struct kms_softc *sc)
+{
+	u_int i;
+
+	if (kms_modeset == 0)
+		return;
+	if (sc->width != kms_timings[0].hdisplay ||
+	    sc->height != kms_timings[0].vdisplay ||
+	    !kms_mode_is_set(sc, &kms_timings[0])) {
+		printf("rpi_kms: no other modes: the display is not at %ux%u, "
+		    "%u Hz\n", kms_timings[0].hdisplay,
+		    kms_timings[0].vdisplay, KMS_RATE);
+		return;
+	}
+	for (i = 0; i < KMS_MODES; i++)
+		kms_mode_convert(&sc->modes[i], &kms_timings[i]);
+	sc->modes[0].type |= KMS_MODE_PREFERRED;
+	kms_mode_store(sc, 0);
+	sc->modeset = true;
+	if (kms_modeset == 1 && !sc->has_720p)
+		printf("rpi_kms: the display does not know %s\n",
+		    sc->modes[1].name);
+}
+
+/*
  * Gets the registers, the interrupt and the second framebuffer.  It is no error
  * if that does not work.
  */
@@ -1910,8 +2297,12 @@ kms_hw_init(struct kms_softc *sc)
 	uint32_t val;
 	int i;
 
-	if (kms_vblank == 0)
+	if (kms_vblank == 0) {
+		if (kms_modeset != 0)
+			printf("rpi_kms: no other modes: hw.rpi_kms.vblank is "
+			    "0\n");
 		return;
+	}
 	why = NULL;
 	psc = NULL;
 	dev = NULL;
@@ -1979,6 +2370,7 @@ kms_hw_init(struct kms_softc *sc)
 	}
 	bus_topo_unlock();
 	printf("rpi_kms: HDMI%d, page flips at the refresh\n", sc->port);
+	kms_modeset_init(sc);
 	return;
 fail:
 	kms_regs_unmap(&sc->hvs);
@@ -2000,8 +2392,9 @@ kms_hw_free(struct kms_softc *sc)
 		    sc->second_pa);
 	else
 		kmem_free(sc->second, round_page(
-		    (vm_size_t)sc->info->fb_stride * sc->height));
+		    (vm_size_t)sc->info->fb_stride * sc->info->fb_height));
 	sc->second = NULL;
+	sc->modeset = false;
 	kms_regs_unmap(&sc->hvs);
 }
 
@@ -2011,12 +2404,20 @@ kms_fb_detect(struct kms_softc *sc)
 	return (sc->connected ? KMS_CONNECTED : KMS_DISCONNECTED);
 }
 
+/* The console has the first mode. */
+static u_int
+kms_mode_count(struct kms_softc *sc)
+{
+	return (sc->modeset && (sc->has_720p || kms_modeset > 1) ? KMS_MODES :
+	    1);
+}
+
 static int
 kms_fb_get_modes(struct kms_softc *sc, const struct kms_mode **modesp,
     uint32_t *countp, uint32_t *mm_widthp, uint32_t *mm_heightp)
 {
-	*modesp = &sc->mode;
-	*countp = sc->connected ? 1 : 0;
+	*modesp = sc->modeset ? sc->modes : &sc->mode;
+	*countp = sc->connected ? kms_mode_count(sc) : 0;
 	*mm_widthp = sc->mm_width;
 	*mm_heightp = sc->mm_height;
 	return (0);
@@ -2025,17 +2426,71 @@ kms_fb_get_modes(struct kms_softc *sc, const struct kms_mode **modesp,
 static int
 kms_fb_check_mode(struct kms_softc *sc, const struct kms_mode *mode)
 {
-	if (mode->hdisplay != sc->mode.hdisplay ||
-	    mode->vdisplay != sc->mode.vdisplay)
-		return (EINVAL);
-	return (0);
+	const struct kms_mode *modes;
+	u_int i;
+
+	modes = sc->modeset ? sc->modes : &sc->mode;
+	for (i = 0; i < kms_mode_count(sc); i++) {
+		if (mode->hdisplay != modes[i].hdisplay ||
+		    mode->vdisplay != modes[i].vdisplay)
+			continue;
+		/* The rate of the first one has never been checked. */
+		return (i == 0 || mode->vrefresh == 0 ||
+		    mode->vrefresh == KMS_RATE ? 0 : EINVAL);
+	}
+	return (EINVAL);
 }
 
+/*
+ * Changes the mode if it is another one.  The caller holds the lock, nobody is
+ * copying, and the console does not draw.  After an error the display has the
+ * mode of the console, if that is possible at all.
+ */
 static int
-kms_fb_set_mode(struct kms_softc *sc __unused,
-    const struct kms_mode *mode __unused)
+kms_fb_set_mode(struct kms_softc *sc, const struct kms_mode *mode)
 {
-	return (0);
+	const char *why;
+	u_int i, target;
+	int tries;
+
+	sx_assert(&sc->lock, SA_XLOCKED);
+
+	if (mode->hdisplay == sc->width && mode->vdisplay == sc->height)
+		return (0);
+	if (!sc->modeset)
+		return (EINVAL);
+	for (target = 0; target < KMS_MODES; target++) {
+		if (mode->hdisplay == sc->modes[target].hdisplay &&
+		    mode->vdisplay == sc->modes[target].vdisplay)
+			break;
+	}
+	if (target == KMS_MODES)
+		return (EINVAL);
+
+	/* Nobody shall see an old image, or parts of one that is too large. */
+	memset(sc->screen, 0, sc->info->fb_size);
+	wmb();
+	kms_hw_stop(sc);
+	kms_mode_changes++;
+	why = kms_mode_apply(sc, target);
+	if (why == NULL)
+		return (0);
+	kms_mode_errors++;
+	printf("rpi_kms: cannot change to %s: %s\n", sc->modes[target].name,
+	    why);
+	for (tries = 0; why != NULL && tries < KMS_MODE_TRIES; tries++)
+		why = kms_mode_apply(sc, 0);
+	if (why == NULL)
+		return (target == 0 ? 0 : EIO);
+
+	printf("rpi_kms: the mode of the console is lost: %s\n", why);
+	sc->modeset = false;
+	sc->hw_dead = true;
+	for (i = 0; i < KMS_MODES; i++) {
+		if (kms_mode_is_set(sc, &kms_timings[i]))
+			kms_mode_store(sc, i);
+	}
+	return (EIO);
 }
 
 static const struct kms_backend_ops kms_fb_backend_ops = {
@@ -2051,8 +2506,8 @@ static int
 kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
 {
 	struct kms_softc *sc;
-	struct kms_fb *fb;
-	uint32_t connector;
+	struct kms_fb *fb, *old;
+	uint32_t connector, height, width;
 	int error;
 
 	sc = client->sc;
@@ -2080,12 +2535,8 @@ kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
 	fb = arg->fb_id == UINT32_MAX ? sc->fb : kms_fb_find(sc, arg->fb_id);
 	if (fb == NULL)
 		return (arg->fb_id == UINT32_MAX ? EINVAL : ENOENT);
-	/*
-	 * Note: kms_fb_covers() currently validates against the old dimensions
-	 * stored in sc.  When hardware mode switching is implemented, check
-	 * against the new mode dimensions instead.
-	 */
-	if (!kms_fb_covers(sc, fb, arg->x, arg->y))
+	if (!kms_fb_covers(fb, arg->mode.hdisplay, arg->mode.vdisplay, arg->x,
+	    arg->y))
 		return (ENOSPC);
 
 	fb->refs++;
@@ -2094,18 +2545,31 @@ kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
 	if (sc->master != client)
 		error = EACCES;
 	else {
+		width = sc->width;
+		height = sc->height;
+		if (!sc->held)
+			kms_console_hold(sc);
 		error = sc->backend->set_mode(sc, &arg->mode);
+		/* The old image may be too small now. */
+		if (sc->width != width || sc->height != height) {
+			old = sc->fb;
+			sc->fb = NULL;
+			kms_fb_put(sc, old);
+		}
 		if (error == 0) {
 			sc->x = arg->x;
 			sc->y = arg->y;
 			sc->dpms = 0;
-			if (!sc->held) {
-				kms_console_hold(sc);
-				/* Without it, images are copied. */
+		}
+		if (error == 0 || sc->fb != NULL) {
+			/* Without it, images are copied. */
+			if (!sc->hw_on)
 				(void)sc->backend->enable_vblank(sc);
-			}
-			kms_set_next(sc, fb, NULL);
+			kms_set_next(sc, error == 0 ? fb : sc->fb, NULL);
 			kms_wait_idle(sc);
+		} else {
+			sc->dpms = 0;
+			kms_console_release(sc);
 		}
 	}
 	kms_fb_put(sc, fb);
@@ -2131,7 +2595,7 @@ kms_page_flip(struct kms_client *client, struct kms_page_flip *arg)
 		return (ENOENT);
 	if (sc->fb == NULL || sc->next != NULL)
 		return (EBUSY);
-	if (!kms_fb_covers(sc, fb, sc->x, sc->y))
+	if (!kms_fb_covers(fb, sc->width, sc->height, sc->x, sc->y))
 		return (ENOSPC);
 	event = NULL;
 	if ((arg->flags & KMS_PAGE_FLIP_EVENT) != 0) {
@@ -3131,6 +3595,7 @@ kms_load(struct kms_softc *sc)
 	sc->backend = &kms_fb_backend_ops;
 	kms_mode_init(sc);
 	sx_init(&sc->lock, "rpi_kms");
+	sx_init(&sc->mode_lock, "rpi_kms mode");
 	mtx_init(&sc->event_mtx, "rpi_kms events", NULL, MTX_DEF);
 	mtx_init(&sc->dma_mtx, "rpi_kms DMA", NULL, MTX_DEF);
 	mtx_init(&sc->hw_mtx, "rpi_kms vblank", NULL, MTX_SPIN);
@@ -3176,6 +3641,7 @@ fail:
 	mtx_destroy(&sc->hw_mtx);
 	mtx_destroy(&sc->dma_mtx);
 	mtx_destroy(&sc->event_mtx);
+	sx_destroy(&sc->mode_lock);
 	sx_destroy(&sc->lock);
 	pmap_unmapdev(sc->screen, sc->info->fb_size);
 	return (error);
@@ -3208,6 +3674,7 @@ kms_unload(struct kms_softc *sc)
 	mtx_destroy(&sc->hw_mtx);
 	mtx_destroy(&sc->dma_mtx);
 	mtx_destroy(&sc->event_mtx);
+	sx_destroy(&sc->mode_lock);
 	sx_destroy(&sc->lock);
 	pmap_unmapdev(sc->screen, sc->info->fb_size);
 	return (0);

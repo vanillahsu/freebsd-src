@@ -104,7 +104,9 @@ struct kms_mode {
 	uint16_t	vscan;
 	uint32_t	vrefresh;
 	uint32_t	flags;
+#define	KMS_MODE_PHSYNC		0x01
 #define	KMS_MODE_NHSYNC		0x02
+#define	KMS_MODE_PVSYNC		0x04
 #define	KMS_MODE_NVSYNC		0x08
 	uint32_t	type;
 #define	KMS_MODE_PREFERRED	0x08

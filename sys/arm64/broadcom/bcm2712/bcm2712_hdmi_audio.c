@@ -40,6 +40,7 @@
 #include <sys/module.h>
 #include <sys/rman.h>
 #include <sys/sbuf.h>
+#include <sys/sx.h>
 #include <sys/sysctl.h>
 
 #include <machine/bus.h>
@@ -57,6 +58,7 @@
 
 #include <arm/broadcom/bcm2835/bcm2835_firmware.h>
 #include <arm64/broadcom/bcm2712/bcm2712_dma40.h>
+#include <arm64/broadcom/bcm2712/bcm2712_hdmi.h>
 
 #include "mixer_if.h"
 
@@ -186,8 +188,14 @@ struct hdmi_audio_softc {
 	struct intr_config_hook	hook;
 	struct sysctl_ctx_list	sysctl_ctx;
 
+	/* Protects the registers from a change of the mode */
+	struct sx		sx;
+	eventhandler_tag	mode_tag;
+	bool			ready;		/* There is a device. */
+	bool			changing;	/* Don't read registers. */
+
 	uint32_t		tmds_rate;
-	const char		*tmds_source;
+	char			tmds_source[32];
 
 	/* Protected by the lock of the channel */
 	struct pcm_channel	*chan;
@@ -195,7 +203,10 @@ struct hdmi_audio_softc {
 	struct bcm_dma40_chan	*dma;
 	const struct hdmi_audio_rate *rate;
 	const char		*refused;	/* Reason, already logged */
+	const char		*down;		/* After a change of the mode */
 	bool			running;
+	bool			paused;		/* During such a change */
+	bool			resume;		/* Start after it */
 	bool			dead;		/* After the shutdown */
 
 	uint32_t		n;
@@ -399,6 +410,14 @@ hdmi_audio_check_link(struct hdmi_audio_softc *sc)
 	return (NULL);
 }
 
+static void
+hdmi_audio_set_rate(struct hdmi_audio_softc *sc, uint32_t rate,
+    const char *source)
+{
+	sc->tmds_rate = rate;
+	strlcpy(sc->tmds_source, source, sizeof(sc->tmds_source));
+}
+
 static bool
 hdmi_audio_find_tmds_rate(struct hdmi_audio_softc *sc)
 {
@@ -421,27 +440,28 @@ hdmi_audio_find_tmds_rate(struct hdmi_audio_softc *sc)
 	uint32_t horza, horzb, rate, verta, vertb;
 	int i, val;
 
-	snprintf(name, sizeof(name), "hw.bcm2712_hdmi_audio.%d.tmds_rate",
-	    device_get_unit(sc->dev));
-	if (TUNABLE_INT_FETCH(name, &val) && val != 0) {
-		if (val >= HDMI_TMDS_MIN && val <= HDMI_TMDS_MAX) {
-			sc->tmds_rate = val;
-			sc->tmds_source = "tunable";
-			return (true);
-		}
-		device_printf(sc->dev, "%s is out of range\n", name);
-	}
-
 	horza = RD4(sc, RES_HDMI, HDMI_HORZA);
 	horzb = RD4(sc, RES_HDMI, HDMI_HORZB);
 	verta = RD4(sc, RES_HDMI, HDMI_VERTA0);
 	vertb = RD4(sc, RES_HDMI, HDMI_VERTB0);
+	snprintf(name, sizeof(name), "hw.bcm2712_hdmi_audio.%d.tmds_rate",
+	    device_get_unit(sc->dev));
+	if (TUNABLE_INT_FETCH(name, &val) && val != 0) {
+		if (val < HDMI_TMDS_MIN || val > HDMI_TMDS_MAX)
+			device_printf(sc->dev, "%s is out of range\n", name);
+		else if (!sc->ready || hdmi_audio_rate_plausible(val, horza,
+		    horzb, verta, vertb)) {
+			/* It is for the first mode, maybe not for others. */
+			hdmi_audio_set_rate(sc, val, "tunable");
+			return (true);
+		}
+	}
+
 	rate = hdmi_audio_pll_rate(RD4(sc, RES_PHY, PHY_PLL_REFCLK),
 	    RD4(sc, RES_PHY, PHY_PLL_POST_KDIV), RD4(sc, RES_PHY, PHY_PLL_CFG),
 	    RD4(sc, RES_PHY, PHY_PLL_VCOCLK_DIV), RD4(sc, RES_RM, RM_OFFSET));
 	if (hdmi_audio_rate_plausible(rate, horza, horzb, verta, vertb)) {
-		sc->tmds_rate = rate;
-		sc->tmds_source = "PLL";
+		hdmi_audio_set_rate(sc, rate, "PLL");
 		return (true);
 	}
 	if (rate != 0) {
@@ -457,8 +477,7 @@ hdmi_audio_find_tmds_rate(struct hdmi_audio_softc *sc)
 		if (hdmi_audio_fw_clock(clocks[i].tag, clocks[i].id,
 		    &rate) == 0 && hdmi_audio_rate_plausible(rate, horza,
 		    horzb, verta, vertb)) {
-			sc->tmds_rate = rate;
-			sc->tmds_source = clocks[i].name;
+			hdmi_audio_set_rate(sc, rate, clocks[i].name);
 			return (true);
 		}
 	}
@@ -541,8 +560,15 @@ hdmi_audio_start(struct hdmi_audio_softc *sc)
 	CHN_LOCKASSERT(sc->chan);
 	if (sc->dead)
 		return (ENXIO);
+	if (sc->paused) {
+		/* The channel waits much longer for an interrupt. */
+		sc->resume = true;
+		return (0);
+	}
 	/* The state of the main clock can't be read here. */
-	reason = hdmi_audio_check_dvp(sc);
+	reason = sc->down;
+	if (reason == NULL)
+		reason = hdmi_audio_check_dvp(sc);
 	if (reason == NULL)
 		reason = hdmi_audio_check_link(sc);
 	if (reason != NULL) {
@@ -588,6 +614,7 @@ hdmi_audio_stop(struct hdmi_audio_softc *sc)
 	int port;
 
 	CHN_LOCKASSERT(sc->chan);
+	sc->resume = false;
 	if (!sc->running)
 		return;
 	sc->running = false;
@@ -648,6 +675,7 @@ hdmi_audio_chan_init(kobj_t obj, void *devinfo, struct snd_dbuf *b,
 	}
 	sc->chan = c;
 	sc->buf = b;
+	sc->paused = sc->changing;
 	sc->rate = &hdmi_audio_rates[nitems(hdmi_audio_rates) - 1];
 	error = bcm_dma40_alloc_cyclic(dma, sc->dma_spec,
 	    rman_get_start(sc->res[RES_HD]) + HD_MAI_DATA(sc->port),
@@ -918,7 +946,9 @@ hdmi_audio_regs_sysctl(SYSCTL_HANDLER_ARGS)
 	    hdmi_audio_dvp_read(sc, DVP_SW_INIT));
 	sbuf_printf(sb, "DVP_MISC_CONFIG: 0x%08x\n",
 	    hdmi_audio_dvp_read(sc, DVP_MISC_CONFIG));
-	reason = hdmi_audio_check_clock();
+	sx_slock(&sc->sx);
+	reason = sc->changing ? "the mode is being changed" :
+	    hdmi_audio_check_clock();
 	if (reason == NULL)
 		reason = hdmi_audio_check_dvp(sc);
 	if (reason != NULL)
@@ -928,6 +958,7 @@ hdmi_audio_regs_sysctl(SYSCTL_HANDLER_ARGS)
 		sbuf_printf(sb, "%s: 0x%08x\n", regs[i].name,
 		    RD4(sc, regs[i].block, regs[i].reg[sc->port]) &
 		    ~regs[i].undefined);
+	sx_sunlock(&sc->sx);
 	error = sbuf_finish(sb);
 	sbuf_delete(sb);
 	return (error);
@@ -948,8 +979,8 @@ hdmi_audio_add_sysctls(struct hdmi_audio_softc *sc)
 	    hdmi_audio_regs_sysctl, "A", "Clocks and registers of the port");
 	SYSCTL_ADD_U32(ctx, tree, OID_AUTO, "tmds_rate", CTLFLAG_RD,
 	    &sc->tmds_rate, 0, "Clock rate of the link (Hz)");
-	SYSCTL_ADD_CONST_STRING(ctx, tree, OID_AUTO, "tmds_source", CTLFLAG_RD,
-	    sc->tmds_source, "Where the clock rate is from");
+	SYSCTL_ADD_STRING(ctx, tree, OID_AUTO, "tmds_source", CTLFLAG_RD,
+	    sc->tmds_source, 0, "Where the clock rate is from");
 	SYSCTL_ADD_U32(ctx, tree, OID_AUTO, "n", CTLFLAG_RD, &sc->n, 0,
 	    "N of the last playback");
 	SYSCTL_ADD_U32(ctx, tree, OID_AUTO, "cts", CTLFLAG_RD, &sc->cts, 0,
@@ -979,6 +1010,49 @@ hdmi_audio_setup(struct hdmi_audio_softc *sc)
 	return (NULL);
 }
 
+/*
+ * rpi_kms(4) changes the mode.  The playback stops for that time, and then
+ * needs the new clock rate.
+ */
+static void
+hdmi_audio_mode(void *arg, int port, bool begin)
+{
+	struct hdmi_audio_softc *sc;
+	const char *reason;
+	bool resume;
+
+	sc = arg;
+	if (port != sc->port)
+		return;
+	sx_xlock(&sc->sx);
+	if (begin) {
+		if (sc->chan != NULL) {
+			CHN_LOCK(sc->chan);
+			resume = sc->running || sc->resume;
+			hdmi_audio_stop(sc);
+			sc->resume = resume;
+			sc->paused = true;
+			CHN_UNLOCK(sc->chan);
+		}
+		sc->changing = true;
+	} else {
+		sc->changing = false;
+		reason = sc->ready ? hdmi_audio_setup(sc) : NULL;
+		if (sc->chan != NULL) {
+			CHN_LOCK(sc->chan);
+			sc->down = reason;
+			sc->paused = false;
+			/* If it is down, the mode may change once more. */
+			if (sc->resume && reason == NULL) {
+				sc->resume = false;
+				(void)hdmi_audio_start(sc);
+			}
+			CHN_UNLOCK(sc->chan);
+		}
+	}
+	sx_xunlock(&sc->sx);
+}
+
 /* The firmware can be used without polling once the interrupts are enabled. */
 static void
 hdmi_audio_init(void *arg)
@@ -987,7 +1061,11 @@ hdmi_audio_init(void *arg)
 	const char *reason;
 
 	sc = arg;
-	reason = hdmi_audio_setup(sc);
+	sx_xlock(&sc->sx);
+	reason = sc->changing ? "the mode is being changed" :
+	    hdmi_audio_setup(sc);
+	sc->ready = reason == NULL;
+	sx_xunlock(&sc->sx);
 	hdmi_audio_add_sysctls(sc);
 	if (reason != NULL)
 		device_printf(sc->dev, "HDMI%d has no audio, %s (details: "
@@ -1089,12 +1167,13 @@ hdmi_audio_attach(device_t dev)
 	sc->dev = dev;
 	sc->port = ofw_bus_search_compatible(dev,
 	    hdmi_audio_compat_data)->ocd_data - 1;
-	sc->tmds_source = "none";
+	strlcpy(sc->tmds_source, "none", sizeof(sc->tmds_source));
+	sx_init(&sc->sx, "HDMI audio");
 	node = ofw_bus_get_node(dev);
 
 	if (hdmi_audio_parse_dma(sc, node) != 0) {
 		device_printf(dev, "unknown DMA request\n");
-		return (ENXIO);
+		goto fail;
 	}
 	for (i = 0; i < RES_COUNT; i++) {
 		if (ofw_bus_find_string_index(node, "reg-names",
@@ -1119,10 +1198,13 @@ hdmi_audio_attach(device_t dev)
 	sc->hook.ich_arg = sc;
 	if (config_intrhook_establish(&sc->hook) != 0)
 		goto fail;
+	sc->mode_tag = EVENTHANDLER_REGISTER(bcm2712_hdmi_mode,
+	    hdmi_audio_mode, sc, EVENTHANDLER_PRI_ANY);
 	return (0);
 
 fail:
 	hdmi_audio_release(sc);
+	sx_destroy(&sc->sx);
 	return (ENXIO);
 }
 
@@ -1135,14 +1217,22 @@ hdmi_audio_detach(device_t dev)
 	sc = device_get_softc(dev);
 	/* It may still have to add the child. */
 	config_intrhook_drain(&sc->hook);
+	/* The channel must not go away while the mode changes. */
+	sx_xlock(&sc->sx);
 	error = bus_generic_detach(dev);
+	if (error == 0)
+		sc->ready = false;
+	sx_xunlock(&sc->sx);
 	if (error != 0)
 		return (error);
+	EVENTHANDLER_DEREGISTER(bcm2712_hdmi_mode, sc->mode_tag);
 	sysctl_ctx_free(&sc->sysctl_ctx);
-	if (sc->tmds_rate != 0 && hdmi_audio_check_clock() == NULL &&
+	if (sc->tmds_rate != 0 && !sc->changing &&
+	    hdmi_audio_check_clock() == NULL &&
 	    hdmi_audio_check_dvp(sc) == NULL)
 		hdmi_audio_enable_packet(sc, false);
 	hdmi_audio_release(sc);
+	sx_destroy(&sc->sx);
 	return (0);
 }
 
