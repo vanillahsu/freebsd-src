@@ -758,6 +758,22 @@ rpi5-desktop disable            # 開機時不再啟動
 - **文字畫面:** 仍然可以使用,`Ctrl+Alt+F1` 切換過去,`Ctrl+Alt+F9` 回到登入畫面,`Ctrl+Alt+F10` 回到桌面。SSH 不受影響。
 - **電源:** 登入畫面右上角可以重開機和關機,不需要密碼。
 - **桌面設定:** `labwc` 用使用者自己的 `~/.config/labwc/`。沒有 `autostart` 時會開一個終端機。在桌面按滑鼠右鍵開啟選單(終端機、相機),選 Exit 登出。
+- **中文輸入(還沒有放進任何映像):** 登入後自動執行 `gcin` 與 `gcin-wayland`,登出時一起結束。Ctrl+空白鍵切換中英文,右鍵選單的 Chinese Input 開啟設定。不要自動執行時,建立空檔案 `~/.config/rpi5-desktop/no-input-method` 後重新登入。Wayland 程式經 `gcin-wayland`,X11 的 GTK3、GTK4、Qt5、Qt6 程式經 gcin 的模組(等於 port `gcin-gtk3`、`gcin-gtk4`、`gcin-qt5`、`gcin-qt6`),其他 X11 程式經 XIM。環境變數由 `rpi5-desktop-session` 設定。
+  - 製作:在 Mac 執行 `rpi5-desktop/build-gcin.sh`,再到 FreeBSD arm64 執行它做出的 `gcin/tables.sh`,得到 `gcin.txz`。Qt 模組要先在 FreeBSD 執行 `moc`,見腳本開頭的說明;沒有做這一步時,`gcin.txz` 不含 Qt 模組。GTK4 與 Qt5 模組另外需要官方套件 `gtk4`、`qt5-gui`、`qt5-core`、`qt5-buildtools` 與相依套件(22 個,41 MB),只用來編譯,不放進映像,目錄是腳本的第四個參數。放在 `rpi5-test-kernel/gcin.txz` 時,`build-image.sh -P` 會放進映像;沒有這個檔案時,映像沒有中文輸入。字型是套件 `noto-sans-tc`。
+  - gcin `e10af1fe828` 要先修九處才能用:
+    - `set_no_focus()` 沒有設定視窗類型,`labwc` 把鍵盤焦點交給 gcin 的組字視窗,打第一個注音後按鍵就不再進入程式。
+    - `gcin-wayland.c` 的 `TI_HINT_SENSITIVE_DATA`、`TI_PURPOSE_PASSWORD`、`TI_PURPOSE_PIN` 應為 `0x80`、8、9,否則密碼欄的按鍵也會送到 gcin。
+    - `gcin-endian.h` 在 FreeBSD 誤判為大端序,程式設定的旗標傳不到 gcin,組字與候選字因此在螢幕左上角再出現一次。
+    - `gcin-wayland` 比 gcin 早啟動時,把還沒連上當成已經連上,旗標也會遺失。
+    - `gcin-tools.cpp` 少了 `<sys/wait.h>`,不能編譯。
+    - GTK3 模組在 FreeBSD 上略過把按鍵轉成文字的步驟,X11 程式的英文字母會不見。
+    - Qt 模組只認得標示「隱藏文字」的密碼欄,Qt Quick 的密碼欄只標示「敏感資料」,因此仍會輸入中文。
+    - GTK4 模組沒有檢查密碼欄。
+    - `gcin-user-setup` 複製詞庫給使用者時保留唯讀的權限,映像裡的檔案是 `0444`,gcin 因此改用空的詞庫,「工程」會變成「工成」。
+  - 不要設定 `GTK_IM_MODULE`:GTK3 在 X11 也會照清單選到 `wayland`,連英文都不能輸入。GTK3 改用我們的模組清單 `/usr/local/lib/gcin/immodules.cache`,X11 程式預設用 gcin。
+  - 2027-01-01 在 VM 以修好的 gcin 測過:在 `foot`、GTK3、GTK4、Qt6 程式(各有 X11 與 Wayland)與 Qt5 程式(只有 X11)輸入「工程」、密碼欄不經過 gcin、倉頡、選字、長按按鍵、XIM(`C.UTF-8` 與 `zh_TW.UTF-8`)、關閉自動執行、gcin 結束後仍能輸入英文、登出後沒有留下程式。
+  - 2027-01-01 在實機的 desktop-16 以測試包測過:GTK3 與 Qt6 程式(各有 X11 與 Wayland)輸入中文、X11 的密碼欄不經過 gcin、候選字的位置正常。GTK4 與 Qt5 只在 VM 測過。
+  - 沒有測過 Wayland 的 Qt5 程式,那需要套件 `qt5-wayland`。
 - 啟動後才用 `enable` 加入的帳號,要 `stop` 再 `try`,或重新開機後才會列出。
 - 登入畫面不能和下面的 `desktop.sh` 同時使用,也不要設定 `sddm_enable`。
 - 其他 SDDM 設定寫在 `/usr/local/etc/sddm.conf`。`/usr/local/etc` 在記憶體裡,要保留的檔案請加到 `/etc/keep.list`。

@@ -15,8 +15,18 @@ else
 fi
 # The menu with the camera, unless the user has an own one.
 export XDG_CONFIG_DIRS="/usr/local/share/rpi5-desktop/xdg:${XDG_CONFIG_DIRS:-/usr/local/etc/xdg:/etc/xdg}"
-# A terminal to begin with, until the user has an own configuration.
-set --
-[ -e "${XDG_CONFIG_HOME:-$HOME/.config}/labwc/autostart" ] ||
-    set -- -s "foot -t xterm-256color -f monospace:size=14"
-exec dbus-run-session -- /usr/local/bin/labwc "$@"
+# Chinese input, see rpi5-input-method.  Programs for Wayland get it from labwc,
+# those for X11 from the modules of gcin, or by XIM.  Qt 6 reads QT_IM_MODULES,
+# Qt 5 only the other one.  GTK 3 chooses by its list of modules; GTK_IM_MODULE
+# would be for both kinds.  The modules must not start gcin themselves, and GTK 4
+# uses its module without being asked.
+export GCIN_IM_CLIENT_NO_AUTO_EXEC=1
+if [ -x /usr/local/bin/gcin ] &&
+    [ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/rpi5-desktop/no-input-method" ]; then
+	export XMODIFIERS="${XMODIFIERS:-@im=gcin}"
+	export QT_IM_MODULES="${QT_IM_MODULES:-wayland;gcin}"
+	export QT_IM_MODULE="${QT_IM_MODULE:-gcin}"
+	c=/usr/local/lib/gcin/immodules.cache
+	[ ! -f $c ] || export GTK_IM_MODULE_FILE="${GTK_IM_MODULE_FILE:-$c}"
+fi
+exec dbus-run-session -- /usr/local/bin/labwc -s /usr/local/libexec/rpi5-desktop-startup

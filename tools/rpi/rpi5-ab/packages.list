@@ -8,3 +8,5 @@ seatd
 dejavu
 # The login screen
 sddm
+# Chinese characters
+noto-sans-tc

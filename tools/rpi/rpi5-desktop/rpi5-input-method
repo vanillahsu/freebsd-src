@@ -1,0 +1,24 @@
+#!/bin/sh
+# Chinese input for the desktop, started by rpi5-desktop-startup.  gcin is a
+# program for X11, gcin-wayland connects it with the programs for Wayland.
+# Both end with the desktop.
+C=${XDG_CONFIG_HOME:-$HOME/.config}/rpi5-desktop
+[ -x /usr/local/bin/gcin ] && [ -x /usr/local/bin/gcin-wayland ] &&
+    [ ! -e "$C/no-input-method" ] || exit 0
+# The programs for X11 take C.UTF-8 for en_US, gcin has to offer the same name.
+[ -n "$LC_ALL" ] || case ${LC_CTYPE:-$LANG} in
+C.UTF-8) export LC_CTYPE=en_US.UTF-8 ;;
+esac
+# Without the accessibility service, which would outlive the desktop.
+NO_AT_BRIDGE=1 /usr/local/bin/gcin &
+gcin=$!
+# It is ready some time later, until then gcin-wayland gives up at once.
+export GCIN_IM_CLIENT_NO_AUTO_EXEC=1
+i=0
+while [ $i -lt 120 ] && kill -0 $gcin 2> /dev/null; do
+	/usr/local/bin/gcin-wayland 2> /dev/null && exit 0
+	i=$((i + 1))
+	sleep 0.5
+done
+echo "rpi5-input-method: gcin-wayland does not start" >&2
+exit 1

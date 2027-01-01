@@ -42,6 +42,7 @@ desktop_files() {
 	d=$HERE/rpi5-desktop s=usr/local/share/rpi5-desktop
 	for f in etc/rc.d/rpi5_desktop sbin/rpi5-desktop \
 	    libexec/rpi5-desktop-greeter libexec/rpi5-desktop-session \
+	    libexec/rpi5-desktop-startup libexec/rpi5-input-method \
 	    libexec/rpi5-camera; do
 		cp "$d/${f##*/}" "$dest/usr/local/$f"
 		put usr/local/$f 0555
@@ -56,6 +57,27 @@ desktop_files() {
 	    xdg/labwc/menu.xml; do
 		put $s/$f 0444
 	done
+	gcin=$ROOT/rpi5-test-kernel/gcin.txz
+	if [ -f "$gcin" ]; then
+		echo "installing gcin"
+		tar tf "$gcin" > "$work/gcin.list" && tar xf "$gcin" -C "$dest" ||
+		    die "cannot unpack $gcin"
+		sed 's|/$||' "$work/gcin.list" | while read -r f; do
+			if [ -L "$dest/$f" ]; then
+				echo "./$f type=link uname=root gname=wheel mode=0755 link=$(readlink "$dest/$f")" >> "$meta"
+			elif [ -d "$dest/$f" ]; then
+				dir "$f" 0755
+			elif [ -x "$dest/$f" ]; then
+				put "$f" 0555
+			else
+				put "$f" 0444
+			fi
+		done
+	else
+		echo "without Chinese input, there is no $gcin"
+		sed -i.orig '/label="Chinese Input"/,/<\/item>/d' "$dest/$s/xdg/labwc/menu.xml"
+		rm "$dest/$s/xdg/labwc/menu.xml.orig"
+	fi
 	echo "building rp1view"
 	sh "$d/build-rp1view.sh" "$pkgs" "$work/view" >> "$log" 2>&1 ||
 	    die "building rp1view failed, see $log"
