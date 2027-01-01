@@ -479,15 +479,37 @@ vt_fb_invalidate_text(struct vt_device *vd, const term_rect_t *area)
 	}
 }
 
+/* Callers of an enter function, or about to call it */
+static u_int vt_fb_entering;
+
 void
 vt_fb_postswitch(struct vt_device *vd)
 {
 	struct fb_info *info;
+	fb_enter_t *enter;
 
 	info = vd->vd_softc;
 
-	if (info->enter != NULL)
-		info->enter(info->fb_priv);
+	/* No locks: this also runs in the debugger and after a panic. */
+	atomic_add_int(&vt_fb_entering, 1);
+	atomic_thread_fence_seq_cst();
+	enter = atomic_load_ptr(&info->enter);
+	if (enter != NULL)
+		enter(info->fb_priv);
+	atomic_subtract_rel_int(&vt_fb_entering, 1);
+}
+
+/*
+ * Waits until nobody uses an enter function that has been replaced, so that its
+ * module can be unloaded.
+ */
+void
+vt_fb_postswitch_drain(void)
+{
+
+	atomic_thread_fence_seq_cst();
+	while (atomic_load_acq_int(&vt_fb_entering) != 0)
+		pause("vtfbsw", 1);
 }
 
 static int

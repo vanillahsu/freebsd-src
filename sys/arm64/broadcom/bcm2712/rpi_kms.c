@@ -72,7 +72,6 @@
 #include <sys/rman.h>
 #include <sys/rwlock.h>
 #include <sys/selinfo.h>
-#include <sys/smp.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/taskqueue.h>
@@ -94,6 +93,7 @@
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
 #include <dev/vt/vt.h>
+#include <dev/vt/hw/fb/vt_fb.h>
 
 #include <arm/broadcom/bcm2835/bcm2835_firmware.h>
 #include <arm64/broadcom/bcm2712/bcm2712_dma40.h>
@@ -567,9 +567,9 @@ kms_console_hook(struct kms_softc *sc)
 static void
 kms_console_unhook(struct kms_softc *sc)
 {
-	sc->info->enter = sc->old_enter;
+	atomic_store_ptr(&sc->info->enter, sc->old_enter);
 	/* Somebody may be about to call it, and this can be a module. */
-	(void)quiesce_all_cpus("kmshook", 0);
+	vt_fb_postswitch_drain();
 }
 
 /*
