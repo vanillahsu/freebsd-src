@@ -74,9 +74,10 @@ A program that draws into an image that is already on the display has to
 announce this with the request
 .Dv DIRTYFB .
 .It
-There are no hardware cursor, no overlays, no gamma table and no atomic
-requests.
-Programs can only remove the cursor.
+There are no overlays, no gamma table and no atomic requests.
+.It
+There is no hardware cursor, and programs can only remove it.
+See below for a way to get one.
 .El
 .Pp
 If the tunable
@@ -110,6 +111,16 @@ of the console are visible, without their right part.
 While the mode changes,
 .Xr bcm2712_hdmi_audio 4
 is silent.
+.Pp
+If the tunable
+.Va hw.rpi_kms.cursor
+is 1 and page flips work, there is a hardware cursor with up to 64x64 pixels.
+The display hardware puts it over the image, so that it can move without a new
+one.
+The driver uses a free entry in the display list of the firmware for it, and
+offers no cursor if it does not find one.
+If the cursor fails later, the driver says so and draws it into each new image
+until the program sets up the display again.
 .Pp
 The firmware also reads the description of the display
 .Pq EDID
@@ -172,6 +183,11 @@ mode, or to 2 to offer it always.
 This needs
 .Va hw.rpi_kms.vblank .
 The default is 0.
+.It Va hw.rpi_kms.cursor
+Set to 1 to offer a hardware cursor.
+This needs
+.Va hw.rpi_kms.vblank .
+The default is 0.
 .El
 .Sh SYSCTL VARIABLES
 .Bl -tag -width "hw.rpi_kms.dma_copies"
@@ -212,6 +228,11 @@ After the first one, they are not used until the module is loaded again.
 Number of changes of the mode, including those back to that of the console.
 .It Va hw.rpi_kms.mode_errors
 Number of changes of the mode that failed.
+.It Va hw.rpi_kms.cursor_writes
+Number of changes of the hardware cursor.
+.It Va hw.rpi_kms.cursor_errors
+Number of failures of the hardware cursor, including those when the driver was
+loaded.
 .It Va hw.rpi_kms.front
 Physical address of the framebuffer that is displayed.
 .It Va hw.dri.1.busid , hw.dri.1.compatible

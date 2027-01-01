@@ -77,6 +77,7 @@ static int failures;
 static uint32_t crtc, connector;
 static struct kms_mode mode;
 static u_int mode_number;
+static bool has_cursor;
 static uint32_t format;
 /* What the display shows, mapped through the console */
 static volatile uint32_t *screen;
@@ -434,7 +435,7 @@ test_objects(int fd)
 	struct kms_crtc c;
 	char name[16];
 	uint64_t value;
-	uint32_t encoder, formats[8], id, plane_id;
+	uint32_t encoder, formats[8], id, plane_ids[4];
 	int error;
 
 	memset(name, 0, sizeof(name));
@@ -486,12 +487,14 @@ test_objects(int fd)
 	    .cap = KMS_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1 }) == 0 &&
 	    req(fd, KMS_SET_CLIENT_CAP, &(struct kms_client_cap){
 	    .cap = 3, .value = 1 }) == EOPNOTSUPP, "client capabilities");
-	planes.count_planes = 1;
-	planes.plane_id_ptr = (uintptr_t)&plane_id;
+	planes.count_planes = nitems(plane_ids);
+	planes.plane_id_ptr = (uintptr_t)plane_ids;
 	error = req(fd, KMS_GETPLANERESOURCES, &planes);
-	check(error == 0 && planes.count_planes == 1, "one plane");
+	has_cursor = planes.count_planes == 2;
+	check(error == 0 && (planes.count_planes == 1 || has_cursor),
+	    "%u planes", planes.count_planes);
 	memset(&plane, 0, sizeof(plane));
-	plane.plane_id = plane_id;
+	plane.plane_id = plane_ids[0];
 	plane.count_format_types = nitems(formats);
 	plane.format_type_ptr = (uintptr_t)formats;
 	error = req(fd, KMS_GETPLANE, &plane);
@@ -499,7 +502,7 @@ test_objects(int fd)
 	check(error == 0 && plane.count_format_types == 2, "format %.4s",
 	    (char *)&format);
 	memset(&props, 0, sizeof(props));
-	props.obj_id = plane_id;
+	props.obj_id = plane_ids[0];
 	props.obj_type = KMS_OBJECT_PLANE;
 	props.count_props = 1;
 	props.props_ptr = (uintptr_t)&id;
@@ -511,6 +514,17 @@ test_objects(int fd)
 		error = req(fd, KMS_GETPROPERTY, &prop);
 	check(error == 0 && strcmp(prop.name, "type") == 0 && value == 1,
 	    "it is the primary plane");
+	if (!has_cursor)
+		return;
+	plane.plane_id = plane_ids[1];
+	plane.count_format_types = nitems(formats);
+	error = req(fd, KMS_GETPLANE, &plane);
+	check(error == 0 && plane.count_format_types == 1 &&
+	    formats[0] == (format & 0xffffff00) + 'A',
+	    "format of the cursor %.4s", (char *)&formats[0]);
+	props.obj_id = plane_ids[1];
+	error = req(fd, KMS_OBJ_GETPROPERTIES, &props);
+	check(error == 0 && value == 2, "it is the cursor plane");
 }
 
 static void
@@ -690,20 +704,62 @@ cursor_set(int fd, uint32_t flags, uint32_t id, uint32_t handle)
 }
 
 /* None in hardware, but it can be removed */
+/* The handle of a framebuffer is a new one for the same memory. */
+static void
+test_getfb(int fd)
+{
+	struct kms_fb_cmd arg = { .fb_id = 9999 };
+	struct kms_create_dumb d;
+	uint32_t *p, *q;
+	int error, fd2;
+
+	check(req(fd, KMS_GETFB, &arg) == ENOENT, "unknown framebuffer");
+	if (dumb_create(fd, 64, 64, &d) != 0 ||
+	    fb_add(fd, d.handle, 64, 64, d.pitch, 0, &arg.fb_id) != 0 ||
+	    (p = dumb_map(fd, d.handle, d.size)) == MAP_FAILED)
+		err(1, "buffer");
+	error = req(fd, KMS_GETFB, &arg);
+	check(error == 0 && arg.width == 64 && arg.height == 64 &&
+	    arg.pitch == d.pitch && arg.bpp == 32 && arg.depth == 24 &&
+	    arg.handle != 0 && arg.handle != d.handle, "framebuffer");
+	dumb_destroy(fd, d.handle);
+	p[5] = 0x12345678;
+	q = dumb_map(fd, arg.handle, d.size);
+	check(q != MAP_FAILED && q[5] == 0x12345678, "its handle");
+	dumb_destroy(fd, arg.handle);
+	if (q != MAP_FAILED)
+		munmap(q, d.size);
+	munmap(p, d.size);
+	fd2 = dev_open(card);
+	error = req(fd2, KMS_GETFB, &arg);
+	check(error == 0 && arg.handle == 0,
+	    "no handle for a second program");
+	close(fd2);
+	check(req(fd, KMS_RMFB, &arg.fb_id) == 0, "it is removed");
+}
+
 static void
 test_cursor(int fd)
 {
 	struct kms_create_dumb d;
-	int fd2;
+	int error, fd2;
 
 	check(cursor_set(fd, KMS_CURSOR_BO, crtc, 0) == 0 &&
 	    cursor_set(fd, KMS_CURSOR_BO | KMS_CURSOR_MOVE, crtc, 0) == 0,
 	    "the cursor is removed");
 	if (dumb_create(fd, 64, 64, &d) != 0)
 		err(1, "buffer");
-	check(cursor_set(fd, KMS_CURSOR_BO, crtc, d.handle) == ENXIO &&
-	    cursor_set(fd, KMS_CURSOR_MOVE, crtc, 0) == ENXIO,
-	    "no hardware cursor");
+	error = has_cursor ? 0 : ENXIO;
+	check(cursor_set(fd, KMS_CURSOR_BO, crtc, d.handle) == error &&
+	    cursor_set(fd, KMS_CURSOR_MOVE, crtc, 0) == error,
+	    has_cursor ? "hardware cursor" : "no hardware cursor");
+	if (has_cursor)
+		check(cursor_set(fd, KMS_CURSOR_BO, crtc, 9999) == ENOENT &&
+		    req(fd, KMS_CURSOR, &(struct kms_cursor){
+		    .flags = KMS_CURSOR_BO, .crtc_id = crtc, .width = 65,
+		    .height = 64, .handle = d.handle }) == EINVAL &&
+		    cursor_set(fd, KMS_CURSOR_BO, crtc, 0) == 0,
+		    "bad images for the cursor");
 	check(cursor_set(fd, 0, crtc, 0) == EINVAL &&
 	    cursor_set(fd, 0x5, crtc, 0) == EINVAL &&
 	    cursor_set(fd, KMS_CURSOR_BO, crtc + 1, 0) == ENOENT,
@@ -1114,6 +1170,7 @@ main(int argc, char **argv)
 	test_master(fd);
 	test_display(fd);
 	test_position(fd);
+	test_getfb(fd);
 	test_cursor(fd);
 	test_flips(fd);
 	test_prime(fd);

@@ -152,19 +152,42 @@
 #define	 HVS_STATUS_LINE(x)	((x) & 0x1fff)
 #define	HVS_LIST(ch)		(0x11c + (ch) * 0x40)
 #define	 HVS_LIST_WORD(x)	((x) & 0xfff)
+#define	HVS_CHANNELS		3
 #define	HVS_LISTS		0x4000
 #define	HVS_LISTS_SIZE		0x4000
 #define	PLANE_CTL0		0
 #define	 PLANE_CTL0_END		(1u << 31)
 #define	 PLANE_CTL0_VALID	(1u << 30)
+#define	 PLANE_CTL0_NEXT_MASK	(0x3fu << 24)	/* Words to the next entry */
+#define	 PLANE_CTL0_NEXT(x)	((x) >> 24 & 0x3f)
+#define	 PLANE_CTL0_OPAQUE	(3u << 18)	/* Ignore alpha */
+#define	 PLANE_CTL0_UNITY	(1u << 15)	/* Not scaled */
+#define	 PLANE_CTL0_ARGB	(2u << 13 | 7)	/* ARGB8888 */
 #define	PLANE_POS0		1
+#define	PLANE_CTL2		2
+#define	 PLANE_CTL2_PREMULT	(1u << 29)	/* Alpha is in the colors. */
+#define	 PLANE_CTL2_ALPHA	(0xfffu << 4)	/* For all pixels */
 #define	PLANE_SIZE		3
 #define	PLANE_CONTEXT		4	/* The scaler writes it. */
 #define	PLANE_PTR0		5
 #define	 PLANE_PTR0_UPPER	0xff	/* Address bits 39:32 */
+#define	 PLANE_PTR0_BUF(x)	((x) >> 16 & 0x1fff) /* See below */
+#define	 PLANE_PTR0_HANDLE(x)	((x) >> 10 & 0x1f)
 #define	PLANE_PTR1		6	/* Address bits 31:0 */
 #define	PLANE_PITCH		7
 #define	PLANE_WORDS		8
+
+/*
+ * The scaler reads each plane into a part of its own memory, which has a number
+ * and is counted in units of 256 bytes.  The firmware leaves most of it unused:
+ * the largest image needs KMS_BUF_PLANE, and each channel has much more.
+ */
+#define	HVS_BUF_SIZE		1024
+#define	HVS_BUF_HANDLES		32
+#define	KMS_BUF_PLANE		128
+#define	KMS_BUF_CURSOR		4	/* One more than needed */
+#define	KMS_BUF_OFFSET		256	/* From that of the console */
+#define	KMS_BUF_HANDLE		7	/* The same with numbers */
 
 /*
  * The pixel valve, which takes the image from the scaler to a port.  On
@@ -186,6 +209,11 @@
 #define	KMS_SAFE_LINES		32	/* See kms_hw_show() */
 #define	KMS_LISTS		4	/* The firmware uses two. */
 #define	KMS_LISTS_TIME		(5 * KMS_PERIOD) /* To see all of them */
+#define	KMS_CURSOR_SIZE		64	/* Pixels of a line, and lines */
+#define	KMS_CURSOR_PITCH	(KMS_CURSOR_SIZE * KMS_BYTES)
+#define	KMS_CURSOR_BYTES	(KMS_CURSOR_SIZE * KMS_CURSOR_PITCH)
+#define	KMS_CURSOR_IMAGES	4	/* One is displayed. */
+#define	KMS_CURSOR_TRIES	40	/* More than a frame */
 #define	KMS_MODE_TRIES		3
 #define	KMS_MODE_SETTLE		(SBT_1S)
 #define	KMS_MODE_TIMEOUT	(SBT_1S)	/* After that */
@@ -199,6 +227,7 @@ enum kms_id {
 	KMS_ID_PROP_TYPE,
 	KMS_ID_PROP_DPMS,
 	KMS_ID_PROP_EDID,
+	KMS_ID_CURSOR,		/* Its plane */
 	KMS_ID_FIRST_FB = 64
 };
 
@@ -208,6 +237,7 @@ static const struct kms_prop_enum kms_plane_types[] = {
 	{ 2, "Cursor" },
 };
 #define	KMS_PLANE_PRIMARY	1
+#define	KMS_PLANE_CURSOR	2
 
 static const struct kms_prop_enum kms_dpms_states[] = {
 	{ 0, "On" },
@@ -236,6 +266,7 @@ struct kms_fb {
 	uint32_t		height;
 	uint32_t		pitch;
 	uint32_t		offset;
+	uint32_t		depth;	/* 32: with alpha */
 };
 
 struct kms_queued {
@@ -417,6 +448,22 @@ struct kms_softc {
 	sbintime_t		vbl_time;
 	u_int			vbl_waiters; /* Protected by the lock */
 
+	/* The cursor.  The worker may draw it without the lock. */
+	char			*cursor_mem; /* NULL: there is none */
+	uint32_t		cursor_pa;
+	u_int			cursor_image; /* The one in use */
+	uint32_t		*cursor_pixels; /* A copy of it */
+	uint32_t		*cursor_tmp;
+	bool			cursor_set; /* The program wants it. */
+	int			cursor_x;
+	int			cursor_y;
+	bool			cursor_soft; /* Draw it into the images. */
+	/* Protected by hw_mtx */
+	bool			cursor_on; /* It is in the lists. */
+	uint32_t		cursor_free; /* First word without it */
+	uint32_t		cursor_buf; /* Word with its part of the buffer */
+	uint32_t		cursor_words[PLANE_WORDS];
+
 	/* The display.  Only kms_display_update() changes the rest. */
 	int			port;	/* HDMI port, -1: not known */
 	struct kms_regs		hdmi;
@@ -494,6 +541,19 @@ static u_int kms_hw_errors;
 SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, hw_errors, CTLFLAG_RD, &kms_hw_errors, 0,
     "Failures of page flips, after which they are not used any more");
 
+static int kms_cursor = 0;
+SYSCTL_INT(_hw_rpi_kms, OID_AUTO, cursor, CTLFLAG_RDTUN, &kms_cursor, 0,
+    "Offer a hardware cursor");
+
+static u_int kms_cursor_writes;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, cursor_writes, CTLFLAG_RD,
+    &kms_cursor_writes, 0, "Changes of the hardware cursor");
+
+static u_int kms_cursor_errors;
+SYSCTL_UINT(_hw_rpi_kms, OID_AUTO, cursor_errors, CTLFLAG_RD,
+    &kms_cursor_errors, 0,
+    "Failures of the cursor, after which it is drawn into the images");
+
 static int kms_modeset = 0;
 SYSCTL_INT(_hw_rpi_kms, OID_AUTO, modeset, CTLFLAG_RDTUN, &kms_modeset, 0,
     "Offer 1280x720, 1: if the display knows it, 2: always");
@@ -543,6 +603,12 @@ kms_hvs_read(struct kms_softc *sc, bus_size_t reg)
 	return (bus_space_read_4(sc->hvs.bst, sc->hvs.bsh, reg));
 }
 
+static void
+kms_hvs_write(struct kms_softc *sc, bus_size_t reg, uint32_t val)
+{
+	bus_space_write_4(sc->hvs.bst, sc->hvs.bsh, reg, val);
+}
+
 static uint32_t
 kms_hw_list(struct kms_softc *sc)
 {
@@ -588,8 +654,7 @@ kms_hw_set_addr(struct kms_softc *sc, uint32_t addr)
 
 	sc->hw_addr = addr;
 	for (n = 0; n < sc->hw_nplanes; n++)
-		bus_space_write_4(sc->hvs.bst, sc->hvs.bsh,
-		    sc->hw_planes[n] + PLANE_PTR1 * 4, addr);
+		kms_hvs_write(sc, sc->hw_planes[n] + PLANE_PTR1 * 4, addr);
 }
 
 static bool
@@ -615,6 +680,50 @@ kms_hw_unshift(struct kms_softc *sc)
 		kms_hw_set_addr(sc, sc->info->fb_pbase);
 	sc->hw_shifted = false;
 	mtx_unlock_spin(&sc->hw_mtx);
+}
+
+/* The entry of the cursor in a list, which is the one after the console */
+static bus_size_t
+kms_cursor_entry(struct kms_softc *sc, u_int n)
+{
+	return (sc->hw_planes[n] +
+	    PLANE_CTL0_NEXT(sc->hw_words[PLANE_CTL0]) * 4);
+}
+
+/* Is the cursor in all lists as it was written? */
+static bool
+kms_cursor_same(struct kms_softc *sc)
+{
+	u_int i, n;
+
+	for (n = 0; n < sc->hw_nplanes; n++) {
+		for (i = 0; i < PLANE_WORDS; i++) {
+			if (i != PLANE_CONTEXT && kms_hvs_read(sc,
+			    kms_cursor_entry(sc, n) + i * 4) !=
+			    sc->cursor_words[i])
+				return (false);
+		}
+	}
+	return (true);
+}
+
+/* Also for a panic.  Leaves entries alone that are not its own any more. */
+static void
+kms_cursor_hide(struct kms_softc *sc)
+{
+	bus_size_t entry;
+	u_int n;
+
+	if (!sc->cursor_on)
+		return;
+	for (n = 0; n < sc->hw_nplanes; n++) {
+		entry = kms_cursor_entry(sc, n);
+		if (kms_hvs_read(sc, entry) == sc->cursor_words[PLANE_CTL0] &&
+		    kms_hvs_read(sc, entry + PLANE_PTR1 * 4) ==
+		    sc->cursor_words[PLANE_PTR1])
+			kms_hvs_write(sc, entry, sc->cursor_free);
+	}
+	sc->cursor_on = false;
 }
 
 static void
@@ -683,6 +792,7 @@ kms_console_enter(void *arg __unused)
 	atomic_clear_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
 	memset(sc->screen, 0, sc->info->fb_size);
 	wmb();
+	kms_cursor_hide(sc);
 	hidden = sc->info->fb_height - sc->height;
 	if ((sc->hw_on || hidden != 0) && kms_hw_same(sc)) {
 		kms_hw_set_addr(sc, sc->info->fb_pbase +
@@ -993,6 +1103,39 @@ kms_front(struct kms_softc *sc)
 	    sc->screen);
 }
 
+/* Draws a part of the cursor over an image, if the hardware does not. */
+static void
+kms_cursor_draw(struct kms_softc *sc, char *screen, int x1, int y1, int x2,
+    int y2)
+{
+	volatile uint32_t *dst;
+	uint32_t alpha, even, odd, pixel;
+	int cx, cy, x, y;
+
+	if (!sc->cursor_set || (!sc->cursor_soft && !sc->hw_dead))
+		return;
+	cx = sc->cursor_x;
+	cy = sc->cursor_y;
+	for (y = MAX(y1, cy); y < MIN(y2, cy + KMS_CURSOR_SIZE); y++) {
+		dst = (volatile uint32_t *)(screen +
+		    (size_t)y * sc->info->fb_stride);
+		for (x = MAX(x1, cx); x < MIN(x2, cx + KMS_CURSOR_SIZE); x++) {
+			pixel = sc->cursor_pixels[(y - cy) * KMS_CURSOR_SIZE +
+			    x - cx];
+			alpha = 256 - (pixel >> 24) - (pixel >> 31);
+			if (alpha == 256)
+				continue;
+			if (alpha != 0) {
+				even = (dst[x] & 0xff00ff) * alpha >> 8;
+				odd = (dst[x] >> 8 & 0xff) * alpha;
+				pixel += (even & 0xff00ff) | (odd & 0xff00);
+			}
+			dst[x] = pixel;
+		}
+	}
+	wmb();
+}
+
 /*
  * Copies a part of the display to one of the framebuffers, with the limits x2
  * and y2 outside.
@@ -1010,15 +1153,16 @@ kms_copy(struct kms_softc *sc, char *screen, struct kms_fb *fb, uint32_t x1,
 	    (size_t)(sc->y + y1) * fb->pitch + (sc->x + x1) * KMS_BYTES;
 	dst = screen + (size_t)y1 * sc->info->fb_stride + x1 * KMS_BYTES;
 	pa = screen == sc->screen ? sc->info->fb_pbase : sc->second_pa;
-	if (kms_dma_copy(sc, pa + (dst - screen), src, fb->pitch,
-	    (x2 - x1) * KMS_BYTES, y2 - y1))
-		return;
-	for (y = y1; y < y2; y++) {
-		memcpy(dst, src, (x2 - x1) * KMS_BYTES);
-		src += fb->pitch;
-		dst += sc->info->fb_stride;
+	if (!kms_dma_copy(sc, pa + (dst - screen), src, fb->pitch,
+	    (x2 - x1) * KMS_BYTES, y2 - y1)) {
+		for (y = y1; y < y2; y++) {
+			memcpy(dst, src, (x2 - x1) * KMS_BYTES);
+			src += fb->pitch;
+			dst += sc->info->fb_stride;
+		}
+		wmb();
 	}
-	wmb();
+	kms_cursor_draw(sc, screen, x1, y1, x2, y2);
 }
 
 /*
@@ -1189,6 +1333,209 @@ kms_hw_check(struct kms_softc *sc)
 	return (NULL);
 }
 
+/*
+ * The cursor.  The lists of the firmware have entries of the same size for more
+ * planes, and those without a plane are skipped.  The one after the console is
+ * displayed above it.
+ */
+
+/* Is a plane in this list, other than the console or the cursor? */
+static const char *
+kms_cursor_check_list(struct kms_softc *sc, bus_size_t entry, bool own)
+{
+	uint32_t buf, ctl0, used;
+	int i;
+
+	for (i = 0; i < HVS_LISTS_SIZE / 4 / PLANE_WORDS; i++) {
+		if (entry + PLANE_WORDS * 4 > HVS_LISTS + HVS_LISTS_SIZE)
+			break;
+		ctl0 = kms_hvs_read(sc, entry);
+		if ((ctl0 & PLANE_CTL0_END) != 0)
+			return (NULL);
+		if ((ctl0 & PLANE_CTL0_VALID) != 0) {
+			if (own)
+				return ("there are other planes");
+			/* With scaling, there is one more word before it. */
+			used = kms_hvs_read(sc, entry + (PLANE_PTR0 +
+			    ((ctl0 & PLANE_CTL0_UNITY) == 0)) * 4);
+			buf = PLANE_PTR0_BUF(sc->cursor_buf);
+			if (PLANE_PTR0_HANDLE(used) ==
+			    PLANE_PTR0_HANDLE(sc->cursor_buf) ||
+			    (PLANE_PTR0_BUF(used) < buf + KMS_BUF_CURSOR &&
+			    buf < PLANE_PTR0_BUF(used) + KMS_BUF_PLANE))
+				return ("its buffer is in use");
+		}
+		if (PLANE_CTL0_NEXT(ctl0) < PLANE_WORDS)
+			break;
+		entry += PLANE_CTL0_NEXT(ctl0) * 4;
+	}
+	return ("a display list has no end");
+}
+
+/* Finds the entries.  Returns what is wrong, or NULL. */
+static const char *
+kms_cursor_find(struct kms_softc *sc)
+{
+	const char *why;
+	bus_size_t entry;
+	uint32_t buf, ctl0, handle, word;
+	u_int ch, n;
+
+	ctl0 = sc->hw_words[PLANE_CTL0];
+	if ((ctl0 & ~PLANE_CTL0_NEXT_MASK) != (PLANE_CTL0_VALID |
+	    PLANE_CTL0_OPAQUE | PLANE_CTL0_UNITY | PLANE_CTL0_ARGB) ||
+	    sc->hw_words[PLANE_CTL2] != PLANE_CTL2_ALPHA)
+		return ("the console has an unknown format");
+	if (PLANE_CTL0_NEXT(ctl0) < PLANE_WORDS)
+		return ("no space in the display list");
+	buf = PLANE_PTR0_BUF(sc->hw_words[PLANE_PTR0]) + KMS_BUF_OFFSET;
+	handle = PLANE_PTR0_HANDLE(sc->hw_words[PLANE_PTR0]) + KMS_BUF_HANDLE;
+	if (buf + KMS_BUF_CURSOR > HVS_BUF_SIZE || handle >= HVS_BUF_HANDLES)
+		return ("no buffer");
+	sc->cursor_buf = buf << 16 | handle << 10;
+	for (n = 0; n < sc->hw_nplanes; n++) {
+		entry = kms_cursor_entry(sc, n);
+		if (entry + PLANE_WORDS * 4 > HVS_LISTS + HVS_LISTS_SIZE)
+			return ("no space in the display list");
+		word = kms_hvs_read(sc, entry);
+		if ((word & (PLANE_CTL0_VALID | PLANE_CTL0_END)) != 0 ||
+		    PLANE_CTL0_NEXT(word) < PLANE_WORDS)
+			return ("no free entry in the display list");
+		if (n != 0 && word != sc->cursor_free)
+			return ("the display lists differ");
+		sc->cursor_free = word;
+		why = kms_cursor_check_list(sc, entry, true);
+		if (why != NULL)
+			return (why);
+	}
+	/* The other channels share the buffer. */
+	for (ch = 0; ch < HVS_CHANNELS; ch++) {
+		if (ch == sc->port ||
+		    (kms_hvs_read(sc, HVS_CTRL0(ch)) & HVS_CTRL0_ENB) == 0)
+			continue;
+		why = kms_cursor_check_list(sc, HVS_LISTS +
+		    HVS_LIST_WORD(kms_hvs_read(sc, HVS_LIST(ch))) * 4, false);
+		if (why != NULL)
+			return (why);
+	}
+	return (NULL);
+}
+
+/* The entry for the part of the cursor that is on the display, if any is. */
+static bool
+kms_cursor_place(struct kms_softc *sc, uint32_t *words)
+{
+	int x1, x2, y1, y2;
+
+	x1 = MAX(sc->cursor_x, 0);
+	y1 = MAX(sc->cursor_y, 0);
+	x2 = MIN(sc->cursor_x + KMS_CURSOR_SIZE, (int)sc->width);
+	y2 = MIN(sc->cursor_y + KMS_CURSOR_SIZE, (int)sc->height);
+	if (x1 >= x2 || y1 >= y2)
+		return (false);
+	words[PLANE_CTL0] = (sc->cursor_free & PLANE_CTL0_NEXT_MASK) |
+	    PLANE_CTL0_VALID | PLANE_CTL0_UNITY | PLANE_CTL0_ARGB;
+	words[PLANE_POS0] = y1 << 16 | x1;
+	words[PLANE_CTL2] = PLANE_CTL2_PREMULT | PLANE_CTL2_ALPHA;
+	words[PLANE_SIZE] = PLANE_DIM(x2 - x1, y2 - y1);
+	words[PLANE_CONTEXT] = 0;
+	words[PLANE_PTR0] = sc->cursor_buf;
+	words[PLANE_PTR1] = sc->cursor_pa +
+	    sc->cursor_image * KMS_CURSOR_BYTES +
+	    (y1 - sc->cursor_y) * KMS_CURSOR_PITCH +
+	    (x1 - sc->cursor_x) * KMS_BYTES;
+	words[PLANE_PITCH] = KMS_CURSOR_PITCH;
+	return (true);
+}
+
+/*
+ * Is the scaler far from the lines of this entry?  While the words are written,
+ * the old position can come with the new size, so this takes the largest one.
+ */
+static bool
+kms_cursor_far(const uint32_t *words, uint32_t line)
+{
+	uint32_t first;
+
+	first = words[PLANE_POS0] >> 16;
+	return (line + KMS_SAFE_LINES / 2 < first ||
+	    line > first + KMS_CURSOR_SIZE + KMS_SAFE_LINES / 2);
+}
+
+/*
+ * Brings the lists up to date.  Nobody knows when the scaler reads which word,
+ * so this waits until it is neither at the cursor nor near the start of a
+ * frame.  EAGAIN: try again soon.
+ */
+static int
+kms_cursor_write(struct kms_softc *sc, bool wait)
+{
+	uint32_t line, status, words[PLANE_WORDS];
+	u_int i, n;
+
+	mtx_assert(&sc->hw_mtx, MA_OWNED);
+
+	if (!sc->hw_on || sc->hw_broken || sc->cursor_soft)
+		return (0);
+	if (!kms_hw_same(sc) || (sc->cursor_on && !kms_cursor_same(sc)))
+		return (EIO);
+	if (!sc->cursor_set || sc->dpms != 0 || sc->fb == NULL ||
+	    !kms_cursor_place(sc, words)) {
+		kms_cursor_hide(sc);
+		return (0);
+	}
+	if (sc->cursor_on &&
+	    memcmp(words, sc->cursor_words, sizeof(words)) == 0)
+		return (0);
+	status = kms_hvs_read(sc, HVS_STATUS(sc->port));
+	line = HVS_STATUS_LINE(status);
+	if (wait && (HVS_STATUS_MODE(status) != HVS_MODE_RUN ||
+	    line < KMS_SAFE_LINES || line + KMS_SAFE_LINES >= sc->height ||
+	    !kms_cursor_far(words, line) ||
+	    (sc->cursor_on && !kms_cursor_far(sc->cursor_words, line))))
+		return (EAGAIN);
+	for (n = 0; n < sc->hw_nplanes; n++) {
+		/* The first word, which makes the entry valid, is the last. */
+		for (i = PLANE_WORDS; i-- > 0;) {
+			if (!sc->cursor_on || words[i] != sc->cursor_words[i])
+				kms_hvs_write(sc, kms_cursor_entry(sc, n) +
+				    i * 4, words[i]);
+		}
+	}
+	memcpy(sc->cursor_words, words, sizeof(words));
+	sc->cursor_on = true;
+	kms_cursor_writes++;
+	return (0);
+}
+
+static void
+kms_cursor_update(struct kms_softc *sc)
+{
+	int error, tries;
+
+	sx_assert(&sc->lock, SA_XLOCKED);
+
+	if (sc->cursor_mem == NULL)
+		return;
+	for (tries = 0;; tries++) {
+		mtx_lock_spin(&sc->hw_mtx);
+		error = kms_cursor_write(sc, tries < KMS_CURSOR_TRIES);
+		if (error == EIO) {
+			kms_cursor_hide(sc);
+			sc->cursor_soft = true;
+		}
+		mtx_unlock_spin(&sc->hw_mtx);
+		if (error != EAGAIN)
+			break;
+		pause_sbt("kmscur", SBT_1MS / 2, 0, 0);
+	}
+	if (error == EIO) {
+		kms_cursor_errors++;
+		printf("rpi_kms: the hardware cursor does not work, from now "
+		    "on it is drawn into the images\n");
+	}
+}
+
 /* Starts the interrupts.  The framebuffer of the console is displayed. */
 static int
 kms_hw_start(struct kms_softc *sc)
@@ -1207,6 +1554,14 @@ kms_hw_start(struct kms_softc *sc)
 		kms_hw_errors++;
 		sc->hw_dead = true;
 		return (ENXIO);
+	}
+	if (sc->cursor_mem != NULL) {
+		why = kms_cursor_find(sc);
+		sc->cursor_soft = why != NULL;
+		if (why != NULL) {
+			printf("rpi_kms: no hardware cursor: %s\n", why);
+			kms_cursor_errors++;
+		}
 	}
 	seq = kms_seq(sc);
 	mtx_lock_spin(&sc->hw_mtx);
@@ -1234,6 +1589,7 @@ kms_hw_stop(struct kms_softc *sc)
 	mtx_lock_spin(&sc->hw_mtx);
 	bus_write_4(sc->pv_mem, PV_INTEN, 0);
 	bus_write_4(sc->pv_mem, PV_INTSTAT, PV_INT_VFP_START);
+	kms_cursor_hide(sc);
 	second = sc->hw_addr == sc->second_pa;
 	moved = sc->hw_addr != sc->info->fb_pbase;
 	if (moved && kms_hw_same(sc))
@@ -1420,6 +1776,7 @@ kms_redraw(struct kms_softc *sc)
 		atomic_set_32(&sc->info->fb_flags, FB_FLAG_NOWRITE);
 	sc->shown = false;
 	kms_hw_unshift(sc);
+	kms_cursor_update(sc);
 	fb = sc->fb;
 	/* The next image covers all, and the position may be for that one. */
 	if (fb == NULL || (sc->next != NULL && sc->dpms == 0))
@@ -1541,6 +1898,8 @@ kms_off(struct kms_softc *sc)
 	fb = sc->fb;
 	sc->fb = NULL;
 	sc->dpms = 0;
+	sc->cursor_set = false;
+	kms_cursor_update(sc);
 	/* All of the text has to be visible. */
 	if (sc->modeset)
 		(void)sc->backend->set_mode(sc, &sc->modes[0]);
@@ -1623,7 +1982,7 @@ kms_get_cap(struct v3d_drm_get_cap *arg)
 		return (0);
 	case KMS_CAP_CURSOR_WIDTH:
 	case KMS_CAP_CURSOR_HEIGHT:
-		arg->value = 64;
+		arg->value = KMS_CURSOR_SIZE;
 		return (0);
 	case V3D_DRM_CAP_PRIME:
 		arg->value = V3D_DRM_PRIME_IMPORT | V3D_DRM_PRIME_EXPORT;
@@ -2185,8 +2544,8 @@ kms_mode_resize(struct kms_softc *sc)
 			why = kms_hw_check_words(sc, words);
 			if (why == NULL && words[PLANE_SIZE] !=
 			    PLANE_DIM(sc->width, sc->height))
-				bus_space_write_4(sc->hvs.bst, sc->hvs.bsh,
-				    sc->hw_planes[n] + PLANE_SIZE * 4,
+				kms_hvs_write(sc, sc->hw_planes[n] +
+				    PLANE_SIZE * 4,
 				    PLANE_DIM(sc->width, sc->height));
 		}
 		if (why == NULL)
@@ -2281,6 +2640,47 @@ kms_modeset_init(struct kms_softc *sc)
 		    sc->modes[1].name);
 }
 
+/* This also needs page flips, and it is no error if it does not work. */
+static void
+kms_cursor_init(struct kms_softc *sc)
+{
+	const char *why;
+
+	if (kms_cursor == 0)
+		return;
+	why = kms_cursor_find(sc);
+	if (why == NULL) {
+		sc->cursor_mem = kmem_alloc_contig(KMS_CURSOR_IMAGES *
+		    KMS_CURSOR_BYTES, M_NOWAIT | M_ZERO, 0,
+		    BUS_SPACE_MAXADDR_32BIT, PAGE_SIZE, 0,
+		    VM_MEMATTR_WRITE_COMBINING);
+		if (sc->cursor_mem == NULL)
+			why = "no memory";
+	}
+	if (why != NULL) {
+		printf("rpi_kms: no hardware cursor: %s\n", why);
+		kms_cursor_errors++;
+		return;
+	}
+	sc->cursor_pa = pmap_kextract((vm_offset_t)sc->cursor_mem);
+	sc->cursor_pixels = malloc(KMS_CURSOR_BYTES, M_KMS, M_WAITOK | M_ZERO);
+	sc->cursor_tmp = malloc(KMS_CURSOR_BYTES, M_KMS, M_WAITOK);
+	printf("rpi_kms: hardware cursor\n");
+}
+
+static void
+kms_cursor_free(struct kms_softc *sc)
+{
+	if (sc->cursor_mem == NULL)
+		return;
+	/* The scaler may read it until the end of the frame. */
+	pause_sbt("kmshvs", 2 * KMS_PERIOD, 0, 0);
+	kmem_free(sc->cursor_mem, KMS_CURSOR_IMAGES * KMS_CURSOR_BYTES);
+	sc->cursor_mem = NULL;
+	free(sc->cursor_pixels, M_KMS);
+	free(sc->cursor_tmp, M_KMS);
+}
+
 /*
  * Gets the registers, the interrupt and the second framebuffer.  It is no error
  * if that does not work.
@@ -2301,6 +2701,9 @@ kms_hw_init(struct kms_softc *sc)
 		if (kms_modeset != 0)
 			printf("rpi_kms: no other modes: hw.rpi_kms.vblank is "
 			    "0\n");
+		if (kms_cursor != 0)
+			printf("rpi_kms: no hardware cursor: hw.rpi_kms.vblank "
+			    "is 0\n");
 		return;
 	}
 	why = NULL;
@@ -2370,6 +2773,7 @@ kms_hw_init(struct kms_softc *sc)
 	}
 	bus_topo_unlock();
 	printf("rpi_kms: HDMI%d, page flips at the refresh\n", sc->port);
+	kms_cursor_init(sc);
 	kms_modeset_init(sc);
 	return;
 fail:
@@ -2387,6 +2791,7 @@ kms_hw_free(struct kms_softc *sc)
 		return;
 	KASSERT(!sc->hw_on, ("rpi_kms: vblank is on"));
 	bus_teardown_intr(sc->pv_dev, sc->pv_irq, sc->pv_ih);
+	kms_cursor_free(sc);
 	if (sc->hw_lost)
 		printf("rpi_kms: the display may use %#x, which is not freed\n",
 		    sc->second_pa);
@@ -2567,6 +2972,7 @@ kms_set_crtc(struct kms_client *client, struct kms_crtc *arg)
 				(void)sc->backend->enable_vblank(sc);
 			kms_set_next(sc, error == 0 ? fb : sc->fb, NULL);
 			kms_wait_idle(sc);
+			kms_cursor_update(sc);
 		} else {
 			sc->dpms = 0;
 			kms_console_release(sc);
@@ -2674,22 +3080,98 @@ kms_dirty(struct kms_client *client, struct kms_dirty *arg)
 	return (error);
 }
 
+/* Takes over an image.  The colors are already multiplied by alpha. */
+static int
+kms_cursor_load(struct kms_client *client, uint32_t handle, uint32_t width,
+    uint32_t height)
+{
+	struct v3d_fence *fence;
+	struct kms_softc *sc;
+	struct kms_bo *bo;
+	uint32_t *swap, y;
+	int error;
+
+	sc = client->sc;
+	if (width == 0 || width > KMS_CURSOR_SIZE || height == 0 ||
+	    height > KMS_CURSOR_SIZE)
+		return (EINVAL);
+	bo = v3d_handle_find(&client->handles, handle);
+	if (bo == NULL)
+		return (ENOENT);
+	if (width * height * KMS_BYTES > ptoa((uint64_t)bo->npages))
+		return (EINVAL);
+	error = kms_bo_map(bo);
+	if (error != 0)
+		return (error);
+	bo->refs++;
+	fence = v3d_dmabuf_get_fence(bo->db);
+	if (fence != NULL) {
+		sx_xunlock(&sc->lock);
+		error = v3d_fence_wait(fence, SBT_MAX);
+		v3d_fence_put(fence);
+		sx_xlock(&sc->lock);
+		if (error == 0 && sc->master != client)
+			error = EACCES;
+	}
+	if (error == 0) {
+		memset(sc->cursor_tmp, 0, KMS_CURSOR_BYTES);
+		for (y = 0; y < height; y++)
+			memcpy(sc->cursor_tmp + y * KMS_CURSOR_SIZE,
+			    bo->kva + y * width * KMS_BYTES, width * KMS_BYTES);
+		/* Programs set the same image again and again. */
+		if (memcmp(sc->cursor_tmp, sc->cursor_pixels,
+		    KMS_CURSOR_BYTES) != 0) {
+			sc->cursor_image = (sc->cursor_image + 1) %
+			    KMS_CURSOR_IMAGES;
+			memcpy(sc->cursor_mem + sc->cursor_image *
+			    KMS_CURSOR_BYTES, sc->cursor_tmp, KMS_CURSOR_BYTES);
+			wmb();
+			swap = sc->cursor_pixels;
+			sc->cursor_pixels = sc->cursor_tmp;
+			sc->cursor_tmp = swap;
+		}
+	}
+	kms_bo_put(sc, bo);
+	return (error);
+}
+
 /*
- * There is no hardware cursor.  Removing it works nevertheless: wlroots does
- * so with each image, and gives up if that fails.
+ * Removing the cursor works even if there is none: wlroots does so with each
+ * image, and gives up if that fails.  For the same reason it is no error if the
+ * hardware cursor has failed: then it is in the next image.
  */
 static int
 kms_set_cursor(struct kms_client *client, struct kms_cursor *arg)
 {
-	if (client->sc->master != client)
+	struct kms_softc *sc;
+	int error;
+
+	sc = client->sc;
+	if (sc->master != client)
 		return (EACCES);
 	if (arg->flags == 0 ||
 	    (arg->flags & ~(KMS_CURSOR_BO | KMS_CURSOR_MOVE)) != 0)
 		return (EINVAL);
 	if (arg->crtc_id != KMS_ID_CRTC)
 		return (ENOENT);
-	if ((arg->flags & KMS_CURSOR_BO) == 0 || arg->handle != 0)
-		return (ENXIO);
+	if (sc->cursor_mem == NULL)
+		return ((arg->flags & KMS_CURSOR_BO) == 0 || arg->handle != 0 ?
+		    ENXIO : 0);
+	if ((arg->flags & KMS_CURSOR_BO) != 0) {
+		if (arg->handle != 0) {
+			error = kms_cursor_load(client, arg->handle,
+			    arg->width, arg->height);
+			if (error != 0)
+				return (error);
+		}
+		sc->cursor_set = arg->handle != 0;
+	}
+	if ((arg->flags & KMS_CURSOR_MOVE) != 0) {
+		/* Farther away it is not visible either. */
+		sc->cursor_x = MAX(MIN(arg->x, KMS_MAX_SIZE), -KMS_MAX_SIZE);
+		sc->cursor_y = MAX(MIN(arg->y, KMS_MAX_SIZE), -KMS_MAX_SIZE);
+	}
+	kms_cursor_update(sc);
 	return (0);
 }
 
@@ -2842,9 +3324,11 @@ kms_obj_get_properties(struct kms_softc *sc,
 		valuep = values;
 		break;
 	case KMS_ID_PLANE:
+	case KMS_ID_CURSOR:
 		type = KMS_OBJECT_PLANE;
 		prop = KMS_ID_PROP_TYPE;
-		value = KMS_PLANE_PRIMARY;
+		value = arg->obj_id == KMS_ID_PLANE ? KMS_PLANE_PRIMARY :
+		    KMS_PLANE_CURSOR;
 		break;
 	default:
 		return (ENOENT);
@@ -2872,7 +3356,8 @@ kms_set_property(struct kms_client *client, uint32_t obj, uint32_t prop,
 	if (sc->master != client)
 		return (EACCES);
 	if (obj != KMS_ID_CONNECTOR || prop != KMS_ID_PROP_DPMS)
-		return ((obj == KMS_ID_PLANE && prop == KMS_ID_PROP_TYPE) ||
+		return (((obj == KMS_ID_PLANE || obj == KMS_ID_CURSOR) &&
+		    prop == KMS_ID_PROP_TYPE) ||
 		    (obj == KMS_ID_CONNECTOR && prop == KMS_ID_PROP_EDID) ?
 		    EINVAL : ENOENT);
 	if (value >= nitems(kms_dpms_states))
@@ -2884,6 +3369,7 @@ kms_set_property(struct kms_client *client, uint32_t obj, uint32_t prop,
 		return (0);
 	}
 	sc->dpms = value;
+	kms_cursor_update(sc);
 	fb = sc->fb;
 	fb->refs++;
 	kms_copy_begin(sc);
@@ -2897,8 +3383,35 @@ kms_set_property(struct kms_client *client, uint32_t obj, uint32_t prop,
 }
 
 static int
+kms_get_planes(struct kms_client *client, struct kms_plane_resources *arg)
+{
+	static const uint32_t planes[] = { KMS_ID_PLANE, KMS_ID_CURSOR };
+	struct kms_softc *sc;
+	uint32_t n;
+
+	sc = client->sc;
+	if (!client->planes)
+		n = 0;
+	else if (sc->cursor_mem == NULL || sc->cursor_soft || sc->hw_dead)
+		n = 1;
+	else
+		n = 2;
+	return (kms_array_out(arg->plane_id_ptr, &arg->count_planes, planes, n,
+	    sizeof(planes[0])));
+}
+
+static int
 kms_get_plane(struct kms_softc *sc, struct kms_plane *arg)
 {
+	if (arg->plane_id == KMS_ID_CURSOR) {
+		arg->crtc_id = sc->cursor_set ? KMS_ID_CRTC : 0;
+		arg->fb_id = 0;
+		arg->possible_crtcs = 1;
+		arg->gamma_size = 0;
+		return (kms_array_out(arg->format_type_ptr,
+		    &arg->count_format_types, &sc->formats[1], 1,
+		    sizeof(sc->formats[1])));
+	}
 	if (arg->plane_id != KMS_ID_PLANE)
 		return (ENOENT);
 	arg->crtc_id = sc->fb != NULL ? KMS_ID_CRTC : 0;
@@ -2947,6 +3460,7 @@ kms_add_fb(struct kms_client *client, uint32_t handle, uint32_t width,
 	fb->height = height;
 	fb->pitch = pitch;
 	fb->offset = offset;
+	fb->depth = format == sc->formats[1] ? 32 : 24;
 	do {
 		if (++sc->last_id < KMS_ID_FIRST_FB || sc->last_id > INT32_MAX)
 			sc->last_id = KMS_ID_FIRST_FB;
@@ -2986,6 +3500,31 @@ kms_add_fb2(struct kms_client *client, struct kms_fb_cmd2 *arg)
 	}
 	return (kms_add_fb(client, arg->handles[0], arg->width, arg->height,
 	    arg->pitches[0], arg->offsets[0], arg->pixel_format, &arg->fb_id));
+}
+
+/* Who may change the display also gets a new handle for the buffer. */
+static int
+kms_get_fb(struct kms_client *client, struct kms_fb_cmd *arg)
+{
+	struct kms_fb *fb;
+
+	fb = kms_fb_find(client->sc, arg->fb_id);
+	if (fb == NULL)
+		return (ENOENT);
+	arg->width = fb->width;
+	arg->height = fb->height;
+	arg->pitch = fb->pitch;
+	arg->bpp = KMS_BYTES * NBBY;
+	arg->depth = fb->depth;
+	arg->handle = 0;
+	if (client->sc->master != client)
+		return (0);
+	if (client->nbos >= KMS_MAX_HANDLES)
+		return (ENOMEM);
+	client->nbos++;
+	fb->bo->refs++;
+	arg->handle = v3d_handle_alloc(&client->handles, fb->bo);
+	return (0);
 }
 
 static int
@@ -3098,11 +3637,9 @@ static int
 kms_ioctl_locked(struct kms_client *client, u_long cmd, caddr_t data)
 {
 	struct kms_connector_set_property *cprop;
-	struct kms_plane_resources *planes;
 	struct kms_obj_set_property *oprop;
 	struct kms_client_cap *cap;
 	struct kms_softc *sc;
-	uint32_t plane;
 
 	sc = client->sc;
 	switch (cmd) {
@@ -3164,6 +3701,8 @@ kms_ioctl_locked(struct kms_client *client, u_long cmd, caddr_t data)
 		return (kms_add_fb1(client, (struct kms_fb_cmd *)data));
 	case KMS_ADDFB2:
 		return (kms_add_fb2(client, (struct kms_fb_cmd2 *)data));
+	case KMS_GETFB:
+		return (kms_get_fb(client, (struct kms_fb_cmd *)data));
 	case KMS_RMFB:
 		return (kms_rm_fb(client, *(uint32_t *)data));
 	case KMS_PAGE_FLIP:
@@ -3171,11 +3710,8 @@ kms_ioctl_locked(struct kms_client *client, u_long cmd, caddr_t data)
 	case KMS_DIRTYFB:
 		return (kms_dirty(client, (struct kms_dirty *)data));
 	case KMS_GETPLANERESOURCES:
-		planes = (struct kms_plane_resources *)data;
-		plane = KMS_ID_PLANE;
-		return (kms_array_out(planes->plane_id_ptr,
-		    &planes->count_planes, &plane, client->planes ? 1 : 0,
-		    sizeof(plane)));
+		return (kms_get_planes(client,
+		    (struct kms_plane_resources *)data));
 	case KMS_GETPLANE:
 		return (kms_get_plane(sc, (struct kms_plane *)data));
 	default:

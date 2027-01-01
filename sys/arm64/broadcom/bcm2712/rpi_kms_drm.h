@@ -342,6 +342,7 @@ struct kms_destroy_dumb {
 #define	KMS_SETPROPERTY							\
 	_IOWR('d', 0xab, struct kms_connector_set_property)
 #define	KMS_GETPROPBLOB		_IOWR('d', 0xac, struct kms_get_blob)
+#define	KMS_GETFB		_IOWR('d', 0xad, struct kms_fb_cmd)
 #define	KMS_ADDFB		_IOWR('d', 0xae, struct kms_fb_cmd)
 #define	KMS_RMFB		_IOWR('d', 0xaf, unsigned int)
 #define	KMS_PAGE_FLIP		_IOWR('d', 0xb0, struct kms_page_flip)
