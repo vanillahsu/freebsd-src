@@ -46,8 +46,6 @@ int
 memrw(struct cdev *dev, struct uio *uio, int flags)
 {
 	struct iovec *iov;
-	struct vm_page m;
-	vm_page_t marr;
 	vm_offset_t off, v;
 	vm_prot_t prot;
 	u_int cnt;
@@ -108,10 +106,11 @@ memrw(struct cdev *dev, struct uio *uio, int flags)
 				break;
 			}
 
-			/* Have uiomove_fromphys handle the data */
-			m.phys_addr = trunc_page(v);
-			marr = &m;
-			uiomove_fromphys(&marr, off, cnt, uio);
+			/*
+			 * Device memory, or memory that the firmware has kept
+			 * for itself.  Programs can use mmap() for it.
+			 */
+			error = EFAULT;
 			break;
 		}
 	}
