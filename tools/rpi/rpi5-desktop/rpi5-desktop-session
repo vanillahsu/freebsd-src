@@ -13,6 +13,9 @@ if [ -w /dev/dri/renderD128 ]; then
 else
 	export WLR_RENDERER=pixman
 fi
+# Programs for X11 are drawn by the CPU: with the GPU, parts of their windows
+# stayed black on the board, and switching gcin on and off was slow.
+export XWAYLAND_NO_GLAMOR="${XWAYLAND_NO_GLAMOR:-1}"
 # The menu with the camera, unless the user has an own one.
 export XDG_CONFIG_DIRS="/usr/local/share/rpi5-desktop/xdg:${XDG_CONFIG_DIRS:-/usr/local/etc/xdg:/etc/xdg}"
 # Chinese input, see rpi5-input-method.  Programs for Wayland get it from labwc,

@@ -238,7 +238,7 @@ compositor() {	# name default-time user command...
 	env -i PATH="/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin:$D/bin" \
 	    XDG_RUNTIME_DIR="$run" LANG=C.UTF-8 WLR_RENDERER=gles2 \
 	    WLR_BACKENDS=libinput,drm WLR_DRM_DEVICES=/dev/dri/card1 \
-	    LIBSEAT_BACKEND=seatd \
+	    LIBSEAT_BACKEND=seatd XWAYLAND_NO_GLAMOR=1 \
 	    HOME="$uh" USER="$u" LOGNAME="$u" SHELL="${us:-/bin/sh}" \
 	    ENV="$uh/.shrc" \
 	    LD_LIBRARY_PATH="$D/lib/glvnd" GBM_BACKENDS_PATH="$D/lib/gbm" \
